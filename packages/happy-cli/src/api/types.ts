@@ -158,6 +158,11 @@ export const MachineMetadataSchema = z.object({
     happyAgentAuthenticated: z.boolean(),
     detectedAt: z.number(),
   }).optional(),
+  // What the sessions of this daemon do for the app. An app checks it before
+  // it starts a session with input that an older CLI drops.
+  capabilities: z.object({
+    fileAttachments: z.boolean().optional(),
+  }).optional(),
 })
 
 export type MachineMetadata = z.infer<typeof MachineMetadataSchema>
@@ -345,6 +350,14 @@ export type Metadata = {
   archivedBy?: string,
   archiveReason?: string,
   flavor?: string
+  /**
+   * What this CLI does for the app. An app reads it before it sends input
+   * that an older CLI drops.
+   */
+  capabilities?: {
+    /** The CLI saves attached files that are not images and gives the agent their paths. */
+    fileAttachments?: boolean
+  }
   sandbox?: SandboxConfig | null
   dangerouslySkipPermissions?: boolean | null
   /** Lineage for sessions created via the fork / duplicate flow. */

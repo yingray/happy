@@ -4,7 +4,10 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 
 import { configuration } from '@/configuration';
 import { logger } from '@/ui/logger';
+import { fileAttachmentNote, sanitizePathSegment, saveFileAttachments } from '@/utils/fileAttachments';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
+
+import { wrapHappySystem } from '../codexPrompt';
 
 import type { InputItem } from '../codexAppServerTypes';
 
@@ -66,7 +69,7 @@ export function resolveCodexImageCacheDir(opts: {
     cacheRootDir?: string;
 }): string {
     const cacheRoot = resolve(opts.cacheRootDir ?? join(configuration.happyHomeDir, 'codex-image-cache'));
-    const sessionKey = sanitizeCachePathSegment(opts.sessionId);
+    const sessionKey = sanitizePathSegment(opts.sessionId, 'unknown-session');
     const cacheDir = resolve(cacheRoot, sessionKey);
     const relativePath = relative(cacheRoot, cacheDir);
     if (relativePath.startsWith('..') || isAbsolute(relativePath)) {
@@ -75,21 +78,12 @@ export function resolveCodexImageCacheDir(opts: {
     return cacheDir;
 }
 
-function sanitizeCachePathSegment(value: string): string {
-    const sanitized = value
-        .trim()
-        .replace(/[\\/]+/g, '_')
-        .replace(/\.+/g, '_')
-        .replace(/[^a-zA-Z0-9._-]/g, '_')
-        .replace(/^_+|_+$/g, '');
-    return sanitized.length > 0 ? sanitized : 'unknown-session';
-}
-
 export async function prepareCodexImageInputItems(
     attachments: PendingAttachment[] | undefined,
     opts: {
         sessionId: string;
         cacheRootDir?: string;
+        fileRootDir?: string;
     },
 ): Promise<PreparedCodexImageInputs> {
     if (!attachments || attachments.length === 0) {
@@ -98,16 +92,14 @@ export async function prepareCodexImageInputItems(
 
     const cacheDir = resolveCodexImageCacheDir(opts);
     const inputItems: InputItem[] = [];
+    const files: PendingAttachment[] = [];
     let skipped = 0;
 
     for (const attachment of attachments) {
         const detected = detectSupportedImageType(attachment.data);
         if (!detected) {
-            logger.debug('[Codex] Skipping unsupported image attachment', {
-                mimeType: attachment.mimeType,
-                size: attachment.data.length,
-            });
-            skipped += 1;
+            // Codex takes only raster images as input. Other files go to disk below.
+            files.push(attachment);
             continue;
         }
 
@@ -124,6 +116,15 @@ export async function prepareCodexImageInputItems(
                 errorName: error instanceof Error ? error.name : typeof error,
             });
             skipped += 1;
+        }
+    }
+
+    if (files.length > 0) {
+        const saved = await saveFileAttachments(files, { sessionId: opts.sessionId, rootDir: opts.fileRootDir });
+        skipped += saved.failed;
+        if (saved.files.length > 0) {
+            // The wrapper keeps the note out of the chat when a thread is rebuilt from Codex history.
+            inputItems.push({ type: 'text', text: wrapHappySystem(fileAttachmentNote(saved.files)) });
         }
     }
 

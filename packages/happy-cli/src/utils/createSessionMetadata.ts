@@ -111,6 +111,8 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
         lifecycleState: 'running',
         lifecycleStateSince: Date.now(),
         flavor: opts.flavor,
+        // Only the Codex runner saves attached files that are not images. See src/utils/fileAttachments.ts.
+        ...(opts.flavor === 'codex' ? { capabilities: { fileAttachments: true } } : {}),
         sandbox: opts.sandbox?.enabled ? opts.sandbox : null,
         dangerouslySkipPermissions: opts.dangerouslySkipPermissions ?? null,
         ...(gitBranch ? { gitBranch } : {}),

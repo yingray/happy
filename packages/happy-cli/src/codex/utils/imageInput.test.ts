@@ -111,23 +111,33 @@ describe('prepareCodexImageInputItems', () => {
         expect((await stat(result.inputItems[0].path)).mode & 0o777).toBe(0o600);
     });
 
-    it('skips unsupported images without writing fallback files', async () => {
+    it('saves other files to disk and adds a hidden path note instead of image input', async () => {
         const cacheRootDir = await makeTempDir();
+        const fileRootDir = await makeTempDir();
         const sensitiveName = 'https://upload.example.test/presigned?token=secret';
+        const pdf = new TextEncoder().encode('%PDF-1.4 sample');
 
-        const result = await prepareCodexImageInputItems([{
-            data: new TextEncoder().encode('not an image'),
-            mimeType: 'image/png',
-            name: sensitiveName,
-        }], {
+        const result = await prepareCodexImageInputItems([
+            { data: pdf, mimeType: 'application/pdf', name: 'report.pdf' },
+            { data: new TextEncoder().encode('not an image'), mimeType: 'image/png', name: sensitiveName },
+        ], {
             cacheRootDir,
+            fileRootDir,
             sessionId: 'session-2',
         });
 
-        expect(result).toEqual({
-            inputItems: [],
-            skipped: 1,
-        });
+        expect(result.skipped).toBe(0);
+        expect(result.inputItems).toHaveLength(1);
+        const note = result.inputItems[0];
+        if (note.type !== 'text') throw new Error('expected a text input item');
+        expect(note.text.startsWith('<happy-system>\n')).toBe(true);
+        expect(note.text.endsWith('\n</happy-system>')).toBe(true);
+        const paths = [...note.text.matchAll(/^- (.+) \(/gm)].map((match) => match[1]);
+        expect(paths).toHaveLength(2);
+        expect(paths[0].startsWith(join(fileRootDir, 'session-2') + sep)).toBe(true);
+        expect(paths[0].endsWith(`${sep}report.pdf`)).toBe(true);
+        expect(paths[1].endsWith(`${sep}presigned_token=secret`)).toBe(true);
+        expect(await readFile(paths[0])).toEqual(Buffer.from(pdf));
         expect(JSON.stringify(vi.mocked(logger.debug).mock.calls)).not.toContain(sensitiveName);
     });
 

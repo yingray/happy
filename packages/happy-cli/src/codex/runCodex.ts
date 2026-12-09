@@ -40,6 +40,7 @@ import { emitReadyIfIdle } from './emitReadyIfIdle';
 import { enqueueCodexUserText, isCodexClearText } from './codexClearCommand';
 import { downloadCodexFileEventAttachment } from './utils/attachmentEvents';
 import { prepareCodexImageInputItems } from './utils/imageInput';
+import { failedAttachmentsMessage } from '@/utils/fileAttachments';
 import { createSerialAsyncHandler } from './utils/serialAsyncHandler';
 import { buildCodexThreadBackfillEnvelopes } from './utils/threadImageBackfill';
 import { startTurnSteering, type TurnSteering } from './turnSteering';
@@ -230,6 +231,7 @@ export async function runCodex(opts: {
     session = initialSession;
 
     // On reconnect, un-archive the session and skip replaying old messages.
+    // The stored metadata can come from an older CLI, so set the file capability again.
     if (reconnectSessionId) {
         session.suppressNextArchiveSignal();
         session.skipExistingMessages();
@@ -237,6 +239,7 @@ export async function runCodex(opts: {
             ...meta,
             lifecycleState: 'running',
             archivedBy: undefined,
+            capabilities: { ...meta.capabilities, fileAttachments: true },
         }));
     }
 
@@ -999,10 +1002,13 @@ export async function runCodex(opts: {
                     });
                 }
                 const hasUserText = message.message.trim().length > 0;
+                if (imageInputs.skipped > 0) {
+                    session.sendSessionEvent({ type: 'message', message: failedAttachmentsMessage(imageInputs.skipped) });
+                }
                 if ((message.attachments?.length ?? 0) > 0 && imageInputs.inputItems.length === 0 && !hasUserText) {
                     session.sendSessionEvent({
                         type: 'message',
-                        message: 'No supported images were available to send to Codex.',
+                        message: 'No attachments were available to send to Codex.',
                     });
                     continue;
                 }
@@ -1027,6 +1033,9 @@ export async function runCodex(opts: {
                         const steerImages = await prepareCodexImageInputItems(batch.attachments, {
                             sessionId: session.sessionId,
                         });
+                        if (steerImages.skipped > 0) {
+                            session.sendSessionEvent({ type: 'message', message: failedAttachmentsMessage(steerImages.skipped) });
+                        }
                         if (batch.message.trim().length === 0 && steerImages.inputItems.length === 0) {
                             // Same rule as a new turn: nothing to send.
                             return true;

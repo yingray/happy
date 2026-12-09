@@ -57,6 +57,8 @@ export const initialMachineMetadata: MachineMetadata = {
   happyLibDir: projectPath(),
   cliAvailability: detectCLIAvailability(),
   resumeSupport: { ...detectResumeSupport(), rpcAvailable: true },
+  // Claude and Codex sessions save attached files that are not images. See src/utils/fileAttachments.ts.
+  capabilities: { fileAttachments: true },
 };
 
 export async function startDaemon(): Promise<void> {

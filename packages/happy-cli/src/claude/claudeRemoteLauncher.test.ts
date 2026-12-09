@@ -4,6 +4,7 @@ import { claudeRemoteLauncher } from './claudeRemoteLauncher';
 import { closeClaudeTurnWithStatus, mapClaudeLogMessageToSessionEnvelopes, type ClaudeSessionProtocolState } from './utils/sessionProtocolMapper';
 import { CLAUDE_LOGIN_EXPIRED_MESSAGE } from './utils/providerAuth';
 import type { SessionEnvelope } from '@slopus/happy-wire';
+import { saveFileAttachments } from '@/utils/fileAttachments';
 
 // Exercise the real outgoing queue, SDK converter and protocol mapper without
 // a terminal, credential store, provider process, relay or push service.
@@ -14,6 +15,14 @@ vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn() } }));
 vi.mock('@/ui/messageFormatterInk', () => ({ formatClaudeMessageForInk: vi.fn() }));
 vi.mock('@/utils/terminalStdinCleanup', () => ({ cleanupStdinAfterInk: vi.fn() }));
 vi.mock('node:child_process', () => ({ execSync: () => 'fixture-branch' }));
+// Never write fixture files into the real Happy home folder.
+vi.mock('@/utils/fileAttachments', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@/utils/fileAttachments')>(),
+    saveFileAttachments: vi.fn(async (files: Array<{ name: string; data: Uint8Array }>) => ({
+        files: files.map((file, index) => ({ path: `/fixture/attachments/${index}/${file.name}`, name: file.name, size: file.data.length })),
+        failed: 0,
+    })),
+}));
 vi.mock('./utils/permissionHandler', () => ({
     PermissionHandler: class {
         reset = vi.fn();
@@ -144,5 +153,74 @@ describe('claudeRemoteLauncher model switches', () => {
         });
         await claudeRemoteLauncher(session as any);
         expect(queries).toEqual([['opus'], ['fable'], ['sonnet']]);
+    });
+});
+describe('claudeRemoteLauncher file attachments', () => {
+    beforeEach(() => { vi.mocked(claudeRemote).mockReset(); });
+
+    it('sends images as image blocks and gives saved paths for other files without an empty text block', async () => {
+        const { session, stop } = fixture();
+        const pdf = Buffer.from('%PDF-1.4');
+        const sent = [{
+            message: '', mode: { permissionMode: 'default' }, hash: 'default', isolate: false,
+            attachments: [
+                { name: 'report.pdf', mimeType: 'application/pdf', data: pdf },
+                { name: 'image.png', mimeType: 'image/png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+            ],
+        }];
+        (session.queue as any).waitForMessagesAndGetAsString = vi.fn(async () => sent.shift() ?? null);
+        const received: unknown[] = [];
+        vi.mocked(claudeRemote).mockImplementation(async opts => {
+            for (let next = await opts.nextMessage(); next; next = await opts.nextMessage()) received.push(next.message);
+            stop();
+        });
+        await claudeRemoteLauncher(session as any);
+        expect(saveFileAttachments).toHaveBeenCalledWith(
+            [expect.objectContaining({ name: 'report.pdf' })], { sessionId: 'fixture-happy-session' });
+        expect(received).toEqual([[
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+            { type: 'text', text: [
+                'The user attached these files to the message. Happy saved them on this computer:',
+                `- /fixture/attachments/0/report.pdf (${pdf.length} B)`,
+                'Open them from these paths when the request needs their content.',
+            ].join('\n') },
+        ]]);
+    });
+
+    it('puts the user text before the file note, so that commands still parse', async () => {
+        const { session, stop } = fixture();
+        const sent = [{
+            message: '/compact', mode: { permissionMode: 'default' }, hash: 'default', isolate: false,
+            attachments: [{ name: 'notes.txt', mimeType: 'text/plain', data: Buffer.from('notes') }],
+        }];
+        (session.queue as any).waitForMessagesAndGetAsString = vi.fn(async () => sent.shift() ?? null);
+        const received: any[] = [];
+        vi.mocked(claudeRemote).mockImplementation(async opts => {
+            for (let next = await opts.nextMessage(); next; next = await opts.nextMessage()) received.push(next.message);
+            stop();
+        });
+        await claudeRemoteLauncher(session as any);
+        expect(received[0][0]).toEqual({ type: 'text', text: '/compact' });
+        expect(received[0][1].text).toContain('/fixture/attachments/0/notes.txt');
+    });
+
+    it('reports files that could not be saved and waits for the next message when nothing is left', async () => {
+        const { session, stop } = fixture();
+        vi.mocked(saveFileAttachments).mockResolvedValueOnce({ files: [], failed: 1 });
+        const sent = [
+            { message: '', mode: { permissionMode: 'default' }, hash: 'default', isolate: false,
+                attachments: [{ name: 'report.pdf', mimeType: 'application/pdf', data: Buffer.from('%PDF-1.4') }] },
+            { message: 'Next question', mode: { permissionMode: 'default' }, hash: 'default', isolate: false },
+        ];
+        (session.queue as any).waitForMessagesAndGetAsString = vi.fn(async () => sent.shift() ?? null);
+        const received: unknown[] = [];
+        vi.mocked(claudeRemote).mockImplementation(async opts => {
+            for (let next = await opts.nextMessage(); next; next = await opts.nextMessage()) received.push(next.message);
+            stop();
+        });
+        await claudeRemoteLauncher(session as any);
+        expect(session.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message',
+            message: 'Happy could not save 1 attached file on this computer, so the agent did not get it. Send it again.' });
+        expect(received).toEqual(['Next question']);
     });
 });

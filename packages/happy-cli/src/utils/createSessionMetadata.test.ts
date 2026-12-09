@@ -117,6 +117,14 @@ describe('createSessionMetadata', () => {
         expect(metadata.isSideChat).toBeUndefined();
     });
 
+    it('advertises file attachments only for the Codex runner', () => {
+        const codex = createSessionMetadata({ flavor: 'codex', machineId: 'machine-codex' }).metadata;
+        const gemini = createSessionMetadata({ flavor: 'gemini', machineId: 'machine-gemini' }).metadata;
+
+        expect(codex.capabilities).toEqual({ fileAttachments: true });
+        expect(gemini.capabilities).toBeUndefined();
+    });
+
     it('sets metadata.gitBranch when a git branch is detected', () => {
         mockedExecSync.mockReturnValue('fix/session-status\n');
 

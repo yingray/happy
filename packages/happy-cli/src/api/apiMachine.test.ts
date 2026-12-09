@@ -261,4 +261,68 @@ describe('ApiMachineClient socket reconnection', () => {
 
         client.shutdown();
     });
+
+    it('publishes the file attachment capability when the stored metadata of the same version lacks it', () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(() => new Promise(() => {}));
+        const machine = makeMachine();
+        const storedMetadata = { ...machine.metadata, happyCliVersion: 'test' };
+        const client = new ApiMachineClient('fake-token', { ...machine, metadata: storedMetadata });
+        let publishedMetadata: Machine['metadata'] | null = null;
+        vi.spyOn(client, 'updateMachineMetadata').mockImplementation(async (handler) => {
+            publishedMetadata = handler(storedMetadata);
+        });
+        client.connect();
+
+        emitSocketEvent('connect');
+
+        expect(publishedMetadata).toEqual(expect.objectContaining({ capabilities: { fileAttachments: true } }));
+
+        client.shutdown();
+    });
+
+    it('publishes the file attachment capability again on the next keepalive after a failed write', async () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(() => new Promise(() => {}));
+        const machine = makeMachine();
+        const storedMetadata = { ...machine.metadata, happyCliVersion: 'test' };
+        const client = new ApiMachineClient('fake-token', { ...machine, metadata: storedMetadata });
+        const writes: Array<Machine['metadata']> = [];
+        vi.spyOn(client, 'updateMachineMetadata').mockImplementation(async (handler) => {
+            const updated = handler(storedMetadata);
+            writes.push(updated);
+            if (writes.length === 1) throw new Error('Server error');
+            (client as any).machine.metadata = updated;
+        });
+        client.connect();
+
+        emitSocketEvent('connect');
+        await vi.advanceTimersByTimeAsync(20000);
+        await vi.advanceTimersByTimeAsync(20000);
+
+        expect(writes).toHaveLength(2);
+        expect(writes[1]).toEqual(expect.objectContaining({ capabilities: { fileAttachments: true } }));
+
+        client.shutdown();
+    });
+
+    it('starts no second metadata write while the first one waits for its acknowledgement', async () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(() => new Promise(() => {}));
+        const machine = makeMachine();
+        const storedMetadata = { ...machine.metadata, happyCliVersion: 'test' };
+        const client = new ApiMachineClient('fake-token', { ...machine, metadata: storedMetadata });
+        const update = vi.spyOn(client, 'updateMachineMetadata').mockImplementation(() => new Promise(() => {}));
+        client.connect();
+
+        emitSocketEvent('connect');
+        await vi.advanceTimersByTimeAsync(40000);
+
+        expect(update).toHaveBeenCalledTimes(1);
+        // A lost acknowledgement does not block the next write for good.
+        await vi.advanceTimersByTimeAsync(40000);
+        expect(update).toHaveBeenCalledTimes(2);
+
+        client.shutdown();
+    });
 });

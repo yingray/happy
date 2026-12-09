@@ -149,6 +149,8 @@ export class ApiMachineClient {
     private keepAliveInterval: NodeJS.Timeout | null = null;
     private lastKnownCLIAvailability: CLIAvailability | null = null;
     private lastKnownResumeSupport: ResumeSupport | null = null;
+    // The start time of a keepalive metadata write in flight, or 0. A later keepalive waits, so writes do not overlap.
+    private metadataWriteSince = 0;
     private rpcHandlerManager: RpcHandlerManager;
     private resumeSessionHandler: ((sessionId: string, options?: ResumeSessionOptions) => Promise<SpawnSessionResult>) | null = null;
     private reconnectInterval: NodeJS.Timeout | null = null;
@@ -593,7 +595,10 @@ export class ApiMachineClient {
         }
         this.socket.emit('machine-alive', payload);
 
-        // Re-detect CLI availability and push metadata update if changed
+        // Re-detect CLI availability and push metadata update if changed.
+        // The checks below compare with the last write, so a skipped check runs again on the next keepalive.
+        // An acknowledgement can be lost when the socket drops, so a write older than 60 s no longer blocks.
+        if (this.metadataWriteSince && Date.now() - this.metadataWriteSince < 60_000) return;
         const newAvailability = detectCLIAvailability();
         const prev = this.lastKnownCLIAvailability;
         const newResumeSupport = detectResumeSupport();
@@ -619,16 +624,24 @@ export class ApiMachineClient {
         // are preserved.
         const cliVersionChanged = this.machine.metadata?.happyCliVersion !== configuration.currentCliVersion;
 
-        if (cliAvailabilityChanged || resumeSupportChanged || cliVersionChanged) {
+        // The first check after a start always publishes. A failed write leaves the
+        // flag out of the confirmed metadata, so a later check tries again.
+        const capabilityMissing = this.machine.metadata?.capabilities?.fileAttachments !== true;
+        if (cliAvailabilityChanged || resumeSupportChanged || cliVersionChanged || capabilityMissing) {
             this.lastKnownCLIAvailability = newAvailability;
             this.lastKnownResumeSupport = newResumeSupport;
+            const started = Date.now();
+            this.metadataWriteSince = started;
             this.updateMachineMetadata((metadata) => ({
                 ...(metadata || {} as any),
                 happyCliVersion: configuration.currentCliVersion,
                 cliAvailability: newAvailability,
                 resumeSupport: { ...newResumeSupport, rpcAvailable: !!this.resumeSessionHandler },
+                capabilities: { ...(metadata?.capabilities ?? {}), fileAttachments: true },
             })).catch((err) => {
                 logger.debug('[API MACHINE] Failed to update machine capabilities:', err);
+            }).finally(() => {
+                if (this.metadataWriteSince === started) this.metadataWriteSince = 0;
             });
         }
     }

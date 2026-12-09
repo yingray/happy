@@ -20,6 +20,8 @@ import { getAskUserQuestionToolCallIds } from "./utils/questionNotification";
 import { launchFailureMessage } from "./utils/launchFailureMessage";
 import { cleanupStdinAfterInk } from "@/utils/terminalStdinCleanup";
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
+import { failedAttachmentsMessage, fileAttachmentNote, saveFileAttachments } from '@/utils/fileAttachments';
+import type { PendingAttachment } from '@/utils/MessageQueue2';
 
 interface PermissionsField {
     date: number;
@@ -320,6 +322,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         return permissionHandler.isAborted(toolCallId);
                     },
                     nextMessage: async () => {
+                      // A send whose files all failed to save, with no text, has nothing for Claude. Wait for the next one.
+                      for (;;) {
                         // A held batch already crossed its query boundary. It
                         // still needs the same image conversion as a fresh one.
                         const held = pending;
@@ -343,17 +347,19 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             const attachments = msg.attachments ?? [];
                             if (attachments.length > 0) {
                                 const contentBlocks: ContentBlockParam[] = [];
+                                const files: PendingAttachment[] = [];
                                 for (const att of attachments) {
                                     // Detect media type from the decrypted bytes' magic header
                                     // rather than trusting the wire-supplied mimeType. iOS image
                                     // pickers happily report things like "image/heic" or no
                                     // mimeType at all, which the Anthropic API rejects with a
                                     // strict enum validation error. If the bytes look like one
-                                    // of the four formats Claude accepts, send that label —
-                                    // otherwise skip the attachment with a debug log.
+                                    // of the four formats Claude accepts, send that label.
+                                    // Other files (documents, audio, video, other images) go to
+                                    // disk, and the prompt gives Claude their paths.
                                     const detected = detectClaudeImageMime(att.data);
                                     if (!detected) {
-                                        logger.debug(`[remote] Skipping unsupported attachment (no magic-byte match): ${att.name}, claimed mimeType=${att.mimeType}`);
+                                        files.push(att);
                                         continue;
                                     }
                                     contentBlocks.push({
@@ -365,8 +371,21 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                         },
                                     });
                                 }
-                                contentBlocks.push({ type: 'text' as const, text: msg.message });
-                                logger.debug(`[remote] Combined ${contentBlocks.length - 1} image(s) with text message`);
+                                const saved = await saveFileAttachments(files, { sessionId: session.client.sessionId });
+                                // An abort during the save stops here, as an abort during the wait does.
+                                if (controller.signal.aborted) return null;
+                                if (saved.failed > 0) {
+                                    session.client.sendSessionEvent({ type: 'message', message: failedAttachmentsMessage(saved.failed) });
+                                }
+                                // The user text comes first, so that /clear and /compact still work. The API rejects an empty text block.
+                                if (msg.message.trim().length > 0) {
+                                    contentBlocks.push({ type: 'text' as const, text: msg.message });
+                                }
+                                if (saved.files.length > 0) {
+                                    contentBlocks.push({ type: 'text' as const, text: fileAttachmentNote(saved.files) });
+                                }
+                                if (contentBlocks.length === 0) continue;
+                                logger.debug(`[remote] Sending ${contentBlocks.length} content block(s) with attachments`);
                                 return {
                                     message: contentBlocks,
                                     mode: msg.mode,
@@ -381,6 +400,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
 
                         // Exit
                         return null;
+                      }
                     },
                     onSessionFound: (sessionId) => {
                         // Update converter's session ID when new session is found
