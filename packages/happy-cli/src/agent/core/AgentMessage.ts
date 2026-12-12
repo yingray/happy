@@ -50,6 +50,8 @@ export interface StatusMessage {
 export interface ToolCallMessage {
   type: 'tool-call';
   toolName: string;
+  /** Optional human-readable title provided by ACP tool_call updates */
+  title?: string;
   args: Record<string, unknown>;
   callId: ToolCallId;
 }

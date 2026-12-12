@@ -21,6 +21,7 @@ import {
 } from '@agentclientprotocol/sdk';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { AcpBackend, type AcpPermissionHandler } from '@/agent/acp/AcpBackend';
+import type { McpServerConfig } from '@/agent/core';
 import { DefaultTransport } from '@/agent/transport';
 import { BasePermissionHandler, type PermissionResult } from '@/utils/BasePermissionHandler';
 import { logger } from '@/ui/logger';
@@ -28,10 +29,16 @@ import { resolveAgyAcpMode, resolveAgyBin } from './constants';
 
 export class AgyPermissionHandler extends BasePermissionHandler implements AcpPermissionHandler {
   private autoApproveAll: boolean;
+  private onPermissionRequest?: (toolCallId: string, toolName: string, input: unknown) => void;
 
-  constructor(session: ApiSessionClient, autoApproveAll = false) {
+  constructor(
+    session: ApiSessionClient,
+    autoApproveAll = false,
+    onPermissionRequest?: (toolCallId: string, toolName: string, input: unknown) => void,
+  ) {
     super(session);
     this.autoApproveAll = autoApproveAll;
+    this.onPermissionRequest = onPermissionRequest;
   }
 
   protected getLogPrefix(): string {
@@ -56,6 +63,7 @@ export class AgyPermissionHandler extends BasePermissionHandler implements AcpPe
         input,
       });
       this.addPendingRequestToState(toolCallId, toolName, input);
+      this.onPermissionRequest?.(toolCallId, toolName, input);
       logger.debug(`[agy] Permission requested for tool ${toolName} (${toolCallId})`);
     });
   }
@@ -64,8 +72,10 @@ export class AgyPermissionHandler extends BasePermissionHandler implements AcpPe
 export interface CreateAgyAcpBackendOptions {
   cwd: string;
   permissionHandler: AgyPermissionHandler;
+  mcpServers?: Record<string, McpServerConfig>;
   resumeSessionId?: string;
   appendSystemPrompt?: string;
+  turnScopedLifecycle?: boolean;
   verbose?: boolean;
   command?: string;
 }
@@ -76,10 +86,12 @@ export function createAgyAcpBackend(opts: CreateAgyAcpBackendOptions): AcpBacken
     cwd: opts.cwd,
     command: opts.command ?? resolveAgyBin(),
     args: ['acp', '--stdio', '--add-dir', opts.cwd],
+    mcpServers: opts.mcpServers,
     permissionHandler: opts.permissionHandler,
     transportHandler: new DefaultTransport('agy'),
     resumeSessionId: opts.resumeSessionId,
     appendSystemPrompt: opts.appendSystemPrompt,
+    turnScopedLifecycle: opts.turnScopedLifecycle ?? true,
     verbose: opts.verbose,
   });
 }

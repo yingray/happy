@@ -114,8 +114,11 @@ import {
 type ExtendedRequestPermissionRequest = RequestPermissionRequest & {
   toolCall?: {
     id?: string;
+    toolCallId?: string;
+    title?: string;
     kind?: string;
     toolName?: string;
+    rawInput?: Record<string, unknown>;
     input?: Record<string, unknown>;
     arguments?: Record<string, unknown>;
     content?: Record<string, unknown>;
@@ -209,6 +212,12 @@ export interface AcpBackendOptions {
 
   /** Optional system prompt text appended via ACP _meta when supported */
   appendSystemPrompt?: string;
+
+  /**
+   * When true, tie running/idle status to the ACP `session/prompt` RPC lifecycle
+   * instead of chunk idle timeouts or individual tool call completions.
+   */
+  turnScopedLifecycle?: boolean;
 
   /** Log raw session updates to console */
   verbose?: boolean;
@@ -574,16 +583,16 @@ export class AcpBackend implements AgentBackend {
           
           const extendedParams = params as ExtendedRequestPermissionRequest;
           const toolCall = extendedParams.toolCall;
-          let toolName = toolCall?.kind || toolCall?.toolName || extendedParams.kind || 'Unknown tool';
+          let toolName = toolCall?.title || toolCall?.kind || toolCall?.toolName || extendedParams.kind || 'Unknown tool';
           // Use toolCallId as the single source of truth for permission ID
           // This ensures mobile app sends back the same ID that we use to store pending requests
-          const toolCallId = toolCall?.id || randomUUID();
+          const toolCallId = toolCall?.toolCallId || toolCall?.id || randomUUID();
           const permissionId = toolCallId; // Use same ID for consistency!
           
           // Extract input/arguments from various possible locations FIRST (before checking toolName)
           let input: Record<string, unknown> = {};
           if (toolCall) {
-            input = toolCall.input || toolCall.arguments || toolCall.content || {};
+            input = toolCall.rawInput || toolCall.input || toolCall.arguments || toolCall.content || {};
           } else {
             // If no toolCall, try to extract from params directly
             input = extendedParams.input || extendedParams.arguments || extendedParams.content || {};
@@ -666,14 +675,16 @@ export class AcpBackend implements AgentBackend {
                   optionId = options[0].optionId || 'proceed_once';
                 }
                 
-                // Emit tool-result with permissionId so UI can close the timer
-                // This is needed because tool_call_update comes with a different ID
-                this.emit({
-                  type: 'tool-result',
-                  toolName,
-                  result: { status: 'approved', decision: result.decision },
-                  callId: permissionId,
-                });
+                if (!this.options.turnScopedLifecycle) {
+                  // Emit tool-result with permissionId so UI can close the timer
+                  // This is needed because legacy Gemini tool_call_update comes with a different ID
+                  this.emit({
+                    type: 'tool-result',
+                    toolName,
+                    result: { status: 'approved', decision: result.decision },
+                    callId: permissionId,
+                  });
+                }
               } else {
                 // Denied or aborted - prefer standard ACP reject_once/reject_always, then cancel
                 const cancelOption = options.find((opt: any) =>
@@ -933,6 +944,7 @@ export class AcpBackend implements AgentBackend {
           this.idleTimeout = null;
         }, ms);
       },
+      turnScopedLifecycle: this.options.turnScopedLifecycle,
     };
   }
 
@@ -1048,6 +1060,34 @@ export class AcpBackend implements AgentBackend {
       return;
     }
 
+    if (updateType === 'usage_update') {
+      const used = (update as { used?: unknown }).used;
+      const size = (update as { size?: unknown }).size;
+      if (typeof used === 'number' && Number.isFinite(used) && typeof size === 'number' && Number.isFinite(size) && size > 0) {
+        this.emit({
+          type: 'token-count',
+          used: Math.trunc(used),
+          size: Math.trunc(size),
+          contextWindow: Math.trunc(size),
+        });
+      }
+      return;
+    }
+
+    if (updateType === 'session_info_update') {
+      const title = (update as { title?: unknown }).title;
+      const updatedAt = (update as { updatedAt?: unknown }).updatedAt;
+      this.emit({
+        type: 'event',
+        name: 'session_info_update',
+        payload: {
+          title: typeof title === 'string' ? title : null,
+          updatedAt: typeof updatedAt === 'string' ? updatedAt : null,
+        },
+      });
+      return;
+    }
+
     // Handle legacy and auxiliary update types
     handleLegacyMessageChunk(update as SessionUpdate, ctx);
     handlePlanUpdate(update as SessionUpdate, ctx);
@@ -1064,6 +1104,8 @@ export class AcpBackend implements AgentBackend {
       'config_option_update',
       'config_options_update',
       'current_mode_update',
+      'usage_update',
+      'session_info_update',
     ];
     if (updateType &&
         !handledTypes.includes(updateType) &&
@@ -1120,11 +1162,36 @@ export class AcpBackend implements AgentBackend {
       };
 
       logger.debug(`[AcpBackend] Prompt request:`, JSON.stringify(promptRequest, null, 2));
-      await this.connection.prompt(promptRequest);
+      const promptResponse = await this.connection.prompt(promptRequest);
       logger.debug('[AcpBackend] Prompt request sent to ACP connection');
-      
-      // Don't emit 'idle' here - it will be emitted after all message chunks are received
-      // The idle timeout in handleSessionUpdate will emit 'idle' after the last chunk
+
+      const usage = (promptResponse as { usage?: Record<string, unknown> | null } | undefined)?.usage;
+      if (usage && typeof usage === 'object') {
+        const inputTokens = typeof usage.inputTokens === 'number' && Number.isFinite(usage.inputTokens) ? Math.trunc(usage.inputTokens) : undefined;
+        const outputTokens = typeof usage.outputTokens === 'number' && Number.isFinite(usage.outputTokens) ? Math.trunc(usage.outputTokens) : undefined;
+        const cachedReadTokens = typeof usage.cachedReadTokens === 'number' && Number.isFinite(usage.cachedReadTokens) ? Math.trunc(usage.cachedReadTokens) : undefined;
+        const cachedWriteTokens = typeof usage.cachedWriteTokens === 'number' && Number.isFinite(usage.cachedWriteTokens) ? Math.trunc(usage.cachedWriteTokens) : undefined;
+        if (inputTokens !== undefined || outputTokens !== undefined) {
+          this.emit({
+            type: 'token-count',
+            ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+            ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+          });
+        }
+      }
+
+      if (this.options.turnScopedLifecycle) {
+        if (this.idleTimeout) {
+          clearTimeout(this.idleTimeout);
+          this.idleTimeout = null;
+        }
+        this.waitingForResponse = false;
+        this.emitIdleStatus();
+      }
+      // For legacy backends (turnScopedLifecycle !== true), don't emit 'idle' here -
+      // the idle timeout in handleSessionUpdate emits 'idle' after the last chunk.
 
     } catch (error) {
       logger.debug('[AcpBackend] Error sending prompt:', error);

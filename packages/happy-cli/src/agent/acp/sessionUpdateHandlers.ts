@@ -31,6 +31,9 @@ export interface SessionUpdate {
   toolCallId?: string;
   status?: string;
   kind?: string | unknown;
+  title?: string;
+  rawInput?: unknown;
+  rawOutput?: unknown;
   content?: {
     text?: string;
     error?: string | { message?: string };
@@ -71,6 +74,12 @@ export interface HandlerContext {
   clearIdleTimeout: () => void;
   /** Set idle timeout helper */
   setIdleTimeout: (callback: () => void, ms: number) => void;
+  /**
+   * When true, turn completion is signaled by ACP `session/prompt` returning
+   * rather than chunk idle timeouts or individual tool call completion.
+   * Also disables legacy Gemini `**heading**` thinking heuristics.
+   */
+  turnScopedLifecycle?: boolean;
 }
 
 /**
@@ -165,8 +174,10 @@ export function handleAgentMessageChunk(
     return { handled: false };
   }
 
-  // Filter out "thinking" messages (start with **...**)
-  const isThinking = /^\*\*[^*]+\*\*\n/.test(text);
+  // Legacy Gemini CLI heuristic: treat chunks starting with **...**\n as thinking.
+  // Modern ACP agents (like agy) send explicit `agent_thought_chunk` updates, so skip
+  // this heuristic under turnScopedLifecycle to avoid swallowing bold markdown replies.
+  const isThinking = !ctx.turnScopedLifecycle && /^\*\*[^*]+\*\*\n/.test(text);
 
   if (isThinking) {
     ctx.emit({
@@ -181,19 +192,21 @@ export function handleAgentMessageChunk(
       textDelta: text,
     });
 
-    // Reset idle timeout - more chunks are coming
-    ctx.clearIdleTimeout();
+    if (!ctx.turnScopedLifecycle) {
+      // Reset idle timeout - more chunks are coming
+      ctx.clearIdleTimeout();
 
-    // Set timeout to emit 'idle' after a short delay when no more chunks arrive
-    const idleTimeoutMs = ctx.transport.getIdleTimeout?.() ?? DEFAULT_IDLE_TIMEOUT_MS;
-    ctx.setIdleTimeout(() => {
-      if (ctx.activeToolCalls.size === 0) {
-        logger.debug('[AcpBackend] No more chunks received, emitting idle status');
-        ctx.emitIdleStatus();
-      } else {
-        logger.debug(`[AcpBackend] Delaying idle status - ${ctx.activeToolCalls.size} active tool calls`);
-      }
-    }, idleTimeoutMs);
+      // Set timeout to emit 'idle' after a short delay when no more chunks arrive
+      const idleTimeoutMs = ctx.transport.getIdleTimeout?.() ?? DEFAULT_IDLE_TIMEOUT_MS;
+      ctx.setIdleTimeout(() => {
+        if (ctx.activeToolCalls.size === 0) {
+          logger.debug('[AcpBackend] No more chunks received, emitting idle status');
+          ctx.emitIdleStatus();
+        } else {
+          logger.debug(`[AcpBackend] Delaying idle status - ${ctx.activeToolCalls.size} active tool calls`);
+        }
+      }, idleTimeoutMs);
+    }
   }
 
   return { handled: true };
@@ -222,6 +235,9 @@ export function handleAgentThoughtChunk(
     const activeToolCallsList = Array.from(ctx.activeToolCalls);
     logger.debug(`[AcpBackend] 💭 Thinking chunk received (${text.length} chars) during active tool calls: ${activeToolCallsList.join(', ')}`);
   }
+
+  // Clear any pending idle timeout while the model is actively thinking.
+  ctx.clearIdleTimeout();
 
   ctx.emit({
     type: 'event',
@@ -275,7 +291,7 @@ export function startToolCall(
       ctx.toolCallStartTimes.delete(toolCallId);
       ctx.toolCallTimeouts.delete(toolCallId);
 
-      if (ctx.activeToolCalls.size === 0) {
+      if (!ctx.turnScopedLifecycle && ctx.activeToolCalls.size === 0) {
         logger.debug('[AcpBackend] No more active tool calls after timeout, emitting idle status');
         ctx.emitIdleStatus();
       }
@@ -293,8 +309,10 @@ export function startToolCall(
   // Emit running status
   ctx.emit({ type: 'status', status: 'running' });
 
-  // Parse args and emit tool-call event
-  const args = parseArgsFromContent(update.content);
+  // Parse args: prefer ACP `rawInput` when present, else fall back to `content`.
+  const args = update.rawInput !== undefined
+    ? parseArgsFromContent(update.rawInput)
+    : parseArgsFromContent(update.content);
 
   // Extract locations if present
   if (update.locations && Array.isArray(update.locations)) {
@@ -306,9 +324,12 @@ export function startToolCall(
     logger.debug(`[AcpBackend] 🔍 Investigation tool objective: ${String(args.objective).substring(0, 100)}...`);
   }
 
+  const title = typeof update.title === 'string' && update.title.trim() ? update.title.trim() : undefined;
+
   ctx.emit({
     type: 'tool-call',
-    toolName: toolKindStr || 'unknown',
+    toolName: realToolName,
+    ...(title ? { title } : {}),
     args,
     callId: toolCallId,
   });
@@ -345,8 +366,8 @@ export function completeToolCall(
     callId: toolCallId,
   });
 
-  // If no more active tool calls, emit idle
-  if (ctx.activeToolCalls.size === 0) {
+  // If no more active tool calls, emit idle (legacy chunk-based backends only)
+  if (!ctx.turnScopedLifecycle && ctx.activeToolCalls.size === 0) {
     ctx.clearIdleTimeout();
     logger.debug('[AcpBackend] All tool calls completed, emitting idle status');
     ctx.emitIdleStatus();
@@ -423,8 +444,8 @@ export function failToolCall(
     callId: toolCallId,
   });
 
-  // If no more active tool calls, emit idle
-  if (ctx.activeToolCalls.size === 0) {
+  // If no more active tool calls, emit idle (legacy chunk-based backends only)
+  if (!ctx.turnScopedLifecycle && ctx.activeToolCalls.size === 0) {
     ctx.clearIdleTimeout();
     logger.debug('[AcpBackend] All tool calls completed/failed, emitting idle status');
     ctx.emitIdleStatus();
@@ -457,9 +478,9 @@ export function handleToolCallUpdate(
       logger.debug(`[AcpBackend] Tool call ${toolCallId} already tracked, status: ${status}`);
     }
   } else if (status === 'completed') {
-    completeToolCall(toolCallId, toolKind, update.content, ctx);
+    completeToolCall(toolCallId, toolKind, update.rawOutput !== undefined ? update.rawOutput : update.content, ctx);
   } else if (status === 'failed' || status === 'cancelled') {
-    failToolCall(toolCallId, status, toolKind, update.content, ctx);
+    failToolCall(toolCallId, status, toolKind, update.rawOutput !== undefined ? update.rawOutput : update.content, ctx);
   }
 
   return { handled: true, toolCallCountSincePrompt };

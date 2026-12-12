@@ -200,6 +200,61 @@ describe('AcpSessionManager tool mapping', () => {
     expect(envelopes[0].turn).toBe(start.turn);
   });
 
+  it('uses explicit ACP tool title when provided on tool-call messages', () => {
+    const mapper = new AcpSessionManager();
+    mapper.startTurn();
+
+    const envelopes = mapper.mapMessage({
+      type: 'tool-call',
+      callId: 'acp-call-title',
+      toolName: 'read',
+      title: 'Read src/app.ts',
+      args: { path: 'src/app.ts' },
+    });
+
+    expect(envelopes).toHaveLength(1);
+    expect(envelopes[0].ev).toMatchObject({
+      t: 'tool-call-start',
+      name: 'read',
+      title: 'Read src/app.ts',
+      description: 'Read src/app.ts',
+      args: { path: 'src/app.ts' },
+    });
+  });
+
+  it('maps ACP usage_update and turn usage token-count events to usage envelopes', () => {
+    const mapper = new AcpSessionManager();
+    mapper.startTurn();
+
+    const windowUpdate = mapper.mapMessage({
+      type: 'token-count',
+      used: 24000,
+      size: 200000,
+      contextWindow: 200000,
+    });
+    expect(windowUpdate).toHaveLength(1);
+    expect(windowUpdate[0].ev).toEqual({ t: 'service', text: '' });
+    expect(windowUpdate[0].usage).toEqual({
+      input_tokens: 24000,
+      output_tokens: 0,
+      context_window: 200000,
+    });
+
+    const turnUsage = mapper.mapMessage({
+      type: 'token-count',
+      inputTokens: 12000,
+      outputTokens: 800,
+      cachedReadTokens: 15000,
+    });
+    expect(turnUsage).toHaveLength(1);
+    expect(turnUsage[0].usage).toEqual({
+      input_tokens: 12000,
+      output_tokens: 800,
+      cache_read_input_tokens: 15000,
+      context_window: 200000,
+    });
+  });
+
   it('maps tool-result to paired tool-call-end', () => {
     const mapper = new AcpSessionManager();
     mapper.startTurn();

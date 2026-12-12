@@ -1,5 +1,5 @@
 import { createId } from '@paralleldrive/cuid2';
-import { createEnvelope, type CreateEnvelopeOptions, type SessionEnvelope } from '@slopus/happy-wire';
+import { createEnvelope, type CreateEnvelopeOptions, type SessionEnvelope, type SessionUsage } from '@slopus/happy-wire';
 import type { AgentMessage } from '@/agent/core';
 
 function turnOptions(turnId: string | null, time: number): CreateEnvelopeOptions {
@@ -38,6 +38,7 @@ export class AcpSessionManager {
   /** Pending text waiting to be flushed when the stream type changes */
   private pendingText = '';
   private pendingType: 'thinking' | 'output' | null = null;
+  private lastContextWindow: number | undefined;
 
   private nextTime(): number {
     this.lastTime = Math.max(this.lastTime + 1, Date.now());
@@ -156,14 +157,20 @@ export class AcpSessionManager {
     if (msg.type === 'tool-call') {
       const flushed = this.flush();
       const call = this.ensureSessionCallId(msg.callId);
+      const title = typeof msg.title === 'string' && msg.title.trim()
+        ? msg.title.trim()
+        : buildToolTitle(msg.toolName);
+      const description = typeof msg.title === 'string' && msg.title.trim()
+        ? msg.title.trim()
+        : buildToolDescription(msg.toolName);
       return [
         ...flushed,
         createEnvelope('agent', {
           t: 'tool-call-start',
           call,
           name: msg.toolName,
-          title: buildToolTitle(msg.toolName),
-          description: buildToolDescription(msg.toolName),
+          title,
+          description,
           args: msg.args,
         }, turnOptions(this.currentTurnId, this.nextTime())),
       ];
@@ -176,6 +183,51 @@ export class AcpSessionManager {
         ...flushed,
         createEnvelope('agent', { t: 'tool-call-end', call }, turnOptions(this.currentTurnId, this.nextTime())),
       ];
+    }
+
+    if (msg.type === 'token-count') {
+      const nonNegInt = (v: unknown) =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined;
+      const contextWindow = nonNegInt(msg.contextWindow ?? msg.size);
+      if (contextWindow && contextWindow > 0) {
+        this.lastContextWindow = contextWindow;
+      }
+      const used = nonNegInt(msg.used);
+      const inputTokens = nonNegInt(msg.inputTokens);
+      const outputTokens = nonNegInt(msg.outputTokens);
+      const cachedReadTokens = nonNegInt(msg.cachedReadTokens);
+      const cachedWriteTokens = nonNegInt(msg.cachedWriteTokens);
+      const effectiveWindow = contextWindow && contextWindow > 0 ? contextWindow : this.lastContextWindow;
+
+      if (used !== undefined && effectiveWindow && effectiveWindow > 0) {
+        const usage: SessionUsage = {
+          input_tokens: used,
+          output_tokens: 0,
+          context_window: effectiveWindow,
+        };
+        return [
+          createEnvelope('agent', { t: 'service', text: '' }, {
+            ...turnOptions(this.currentTurnId, this.nextTime()),
+            usage,
+          }),
+        ];
+      }
+
+      if (inputTokens !== undefined || outputTokens !== undefined) {
+        const usage: SessionUsage = {
+          input_tokens: inputTokens ?? 0,
+          output_tokens: outputTokens ?? 0,
+          ...(cachedReadTokens !== undefined ? { cache_read_input_tokens: cachedReadTokens } : {}),
+          ...(cachedWriteTokens !== undefined ? { cache_creation_input_tokens: cachedWriteTokens } : {}),
+          ...(effectiveWindow && effectiveWindow > 0 ? { context_window: effectiveWindow } : {}),
+        };
+        return [
+          createEnvelope('agent', { t: 'service', text: '' }, {
+            ...turnOptions(this.currentTurnId, this.nextTime()),
+            usage,
+          }),
+        ];
+      }
     }
 
     return [];
