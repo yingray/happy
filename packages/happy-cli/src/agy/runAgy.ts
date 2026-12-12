@@ -1,24 +1,32 @@
 /**
- * Agy Session Runner
+ * Agy Session Runner (ACP)
  *
- * Entry point for agy (Antigravity CLI) agent sessions, following the runOpenClaw.ts
- * pattern. The daemon spawns this as:
+ * Entry point for agy (Antigravity CLI) agent sessions.
+ * The daemon spawns this as:
  *   `node dist/index.mjs agy --happy-starting-mode remote --started-by daemon`
  *
- * agy is a plain-text streaming CLI (no ACP), so this drives an AgyBackend that
- * spawns `agy --print` per turn, and forwards its AgentMessage stream through the
- * same session pipeline used by the other backends.
+ * Uses `agy acp --stdio` via Happy's AcpBackend + AcpSessionManager for full
+ * streaming text, thinking, tool calls, interactive permission prompts,
+ * model/effort/mode switching, image/file attachments, and session resume.
  */
 
 import { randomUUID } from 'node:crypto';
 import React from 'react';
 import { render, type Instance as InkInstance } from 'ink';
+import type { ContentBlock } from '@agentclientprotocol/sdk';
 import { ApiClient } from '@/api/api';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { AcpSessionManager } from '@/agent/acp/AcpSessionManager';
+import {
+  extractConfigOptionsFromPayload,
+  extractCurrentModeIdFromPayload,
+  extractModeStateFromPayload,
+  extractModelStateFromPayload,
+  mergeAcpSessionConfigIntoMetadata,
+} from '@/agent/acp/sessionConfigMetadata';
 import type { SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
-import { MessageQueue2 } from '@/utils/MessageQueue2';
+import { MessageQueue2, type PendingAttachment } from '@/utils/MessageQueue2';
 import { Credentials, readSettings } from '@/persistence';
 import { initialMachineMetadata } from '@/daemon/run';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
@@ -30,19 +38,26 @@ import { connectionState } from '@/utils/serverConnectionErrors';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { AgyDisplay } from '@/ui/ink/AgyDisplay';
 import type { AgentMessage } from '@/agent/core';
+import type { Metadata, PermissionMode } from '@/api/types';
 import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
-import { AgyBackend } from './AgyBackend';
 import {
+  failedAttachmentsMessage,
+  fileAttachmentNote,
+  saveFileAttachments,
+} from '@/utils/fileAttachments';
+import {
+  AgyPermissionHandler,
+  applyAgyMode,
+  createAgyAcpBackend,
+  isAgyInlineImage,
+} from './AgyAcpBackend';
+import {
+  AGY_GEMINI_4_NEON_MODEL,
   DEFAULT_AGY_EFFORT,
-  DEFAULT_AGY_MODEL,
   FALLBACK_AGY_MODEL_OPTIONS,
-  discoverAgyModelOptions,
   normalizeAgyEffort,
-  normalizeAgyModelAlias,
-  pickDefaultAgyModel,
-  resolveAgyModelName,
+  resolveAgyAcpModelCode,
 } from './constants';
-import type { PermissionMode } from '@/api/types';
 
 export interface RunAgyOptions {
   credentials: Credentials;
@@ -51,6 +66,25 @@ export interface RunAgyOptions {
   model?: string;
   effort?: string;
   permissionMode?: PermissionMode;
+  resume?: string;
+}
+
+type AgyTurnMode = {
+  model?: string;
+  effort?: string;
+  permissionMode?: PermissionMode;
+};
+
+function ensureYoloOperatingMode(metadata: Metadata): Metadata {
+  const modes = Array.isArray(metadata.operatingModes) ? [...metadata.operatingModes] : [];
+  if (!modes.some((m) => m.code === 'bypassPermissions' || m.code === 'yolo')) {
+    modes.push({
+      code: 'bypassPermissions',
+      value: 'Yolo',
+      description: 'Auto-approve all tool permission requests without prompting.',
+    });
+  }
+  return { ...metadata, operatingModes: modes };
 }
 
 export async function runAgy(opts: RunAgyOptions): Promise<void> {
@@ -76,20 +110,42 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     metadata: initialMachineMetadata,
   });
 
-  let selectedModel = opts.model ? normalizeAgyModelAlias(opts.model) : DEFAULT_AGY_MODEL;
-  let selectedEffort = opts.effort ? normalizeAgyEffort(opts.effort) : DEFAULT_AGY_EFFORT;
-  let displayedModel = resolveAgyModelName(selectedModel, selectedEffort);
-  // Started now, answered after the session is up: `agy models` can take seconds.
-  const modelDiscovery = discoverAgyModelOptions();
-  let availableModels = [...FALLBACK_AGY_MODEL_OPTIONS];
+  const resumeConversationId = (opts.resume ?? process.env.HAPPY_FORK_AGY_CONVERSATION_ID)?.trim() || undefined;
+  let selectedModel = opts.model
+    ? resolveAgyAcpModelCode(opts.model)
+    : resolveAgyAcpModelCode(AGY_GEMINI_4_NEON_MODEL);
+  let selectedEffort = opts.effort ? normalizeAgyEffort(opts.effort) : 'high';
+  let selectedPermissionMode: PermissionMode = opts.permissionMode ?? 'default';
 
   const { state, metadata } = createSessionMetadata({
     flavor: 'agy',
     machineId: settings.machineId,
     startedBy: opts.startedBy,
   });
-  metadata.models = availableModels;
+  metadata.models = FALLBACK_AGY_MODEL_OPTIONS.map((m) => ({
+    code: resolveAgyAcpModelCode(m.code),
+    value: m.value,
+  }));
   metadata.currentModelCode = selectedModel;
+  metadata.currentThoughtLevelCode = selectedEffort;
+  metadata.currentOperatingModeCode = selectedPermissionMode;
+  metadata.capabilities = {
+    ...(metadata.capabilities ?? {}),
+    fileAttachments: true,
+  };
+  if (resumeConversationId) {
+    metadata.agyConversationId = resumeConversationId;
+  }
+  if (process.env.HAPPY_SIDE_CHAT === '1') {
+    metadata.isSideChat = true;
+  }
+  if (process.env.HAPPY_PARENT_SESSION_ID) {
+    metadata.parentSessionId = process.env.HAPPY_PARENT_SESSION_ID;
+  }
+  if (process.env.HAPPY_FORKED_FROM_MESSAGE_ID) {
+    metadata.forkedFromMessageId = process.env.HAPPY_FORKED_FROM_MESSAGE_ID;
+  }
+
   const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
   if (response) {
     log(`Happy Session ID: ${response.id}`);
@@ -123,18 +179,25 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   }
 
   const sessionManager = new AcpSessionManager();
-  const messageQueue = new MessageQueue2<Record<string, never>>(() => '');
+  const messageQueue = new MessageQueue2<AgyTurnMode>((mode) =>
+    JSON.stringify([mode.model ?? '', mode.effort ?? '', mode.permissionMode ?? '']),
+  );
   let shouldExit = false;
   let abortController = new AbortController();
   let thinking = false;
   let errorReportedForCurrentTurn = false;
+  let availableModelCodes: string[] = (metadata.models ?? []).map((item) => item.code);
 
-  const backend = new AgyBackend({
+  const permissionHandler = new AgyPermissionHandler(
+    session,
+    selectedPermissionMode === 'bypassPermissions' || selectedPermissionMode === 'yolo',
+  );
+
+  const backend = createAgyAcpBackend({
     cwd: process.cwd(),
-    permissionMode: opts.permissionMode ?? 'default',
-    model: selectedModel,
-    effort: selectedEffort,
-    log,
+    permissionHandler,
+    resumeSessionId: resumeConversationId,
+    verbose,
   });
 
   // Terminal UI (only with a real TTY; the daemon runs headless).
@@ -148,9 +211,47 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     }
   };
 
+  const applyAcpConfigEvent = (payload: unknown) => {
+    const configOptions = extractConfigOptionsFromPayload(payload);
+    const modes = extractModeStateFromPayload(payload);
+    const models = extractModelStateFromPayload(payload);
+    const currentModeId = extractCurrentModeIdFromPayload(payload);
+    if (!configOptions && !modes && !models && !currentModeId) return;
+
+    session.updateMetadata((curr) => {
+      const merged = ensureYoloOperatingMode(
+        mergeAcpSessionConfigIntoMetadata(curr, {
+          configOptions,
+          modes,
+          models,
+          currentModeId,
+        }),
+      );
+      if (Array.isArray(merged.models) && merged.models.length > 0) {
+        availableModelCodes = merged.models.map((item) => item.code);
+      }
+      if (selectedPermissionMode === 'bypassPermissions' || selectedPermissionMode === 'yolo') {
+        merged.currentOperatingModeCode = selectedPermissionMode;
+      }
+      return merged;
+    });
+    inkInstance?.rerender(React.createElement(DisplayComponent));
+  };
+
   const onBackendMessage = (msg: AgentMessage) => {
     if (verbose) {
       log(`Backend message: ${JSON.stringify(msg).slice(0, 200)}`);
+    }
+
+    if (
+      msg.type === 'event' &&
+      (msg.name === 'session_metadata' ||
+        msg.name === 'config_options_update' ||
+        msg.name === 'config_option_update' ||
+        msg.name === 'current_mode_update')
+    ) {
+      applyAcpConfigEvent(msg.payload);
+      return;
     }
 
     if (msg.type === 'model-output' && msg.textDelta) {
@@ -181,45 +282,40 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
 
   backend.onMessage(onBackendMessage);
 
-  let availableModelCodes = availableModels.map((item) => item.code);
-  let lastRemoteModel: string | undefined = undefined;
-  let lastRemoteEffort: string | null | undefined = undefined;
-
-  const publishModelMetadata = () => {
-    try {
-      session.updateMetadata((curr) => ({
-        ...curr,
-        models: availableModels,
-        currentModelCode: selectedModel,
-      }));
-    } catch {
-      // Ignore metadata update race before first flush.
+  const applyModelAndEffort = async (nextModel: string, nextEffort?: string) => {
+    const resolvedModel = resolveAgyAcpModelCode(nextModel);
+    const resolvedEffort = nextEffort ? normalizeAgyEffort(nextEffort) : selectedEffort;
+    if (resolvedModel !== selectedModel) {
+      selectedModel = resolvedModel;
+      const ok = await backend.setSessionConfigOption('model', resolvedModel);
+      if (!ok) {
+        await backend.setSessionModel(resolvedModel);
+      }
     }
-  };
-
-  const syncDisplayedModel = (nextModel: string, nextEffort?: string) => {
-    selectedModel = normalizeAgyModelAlias(nextModel);
-    if (nextEffort !== undefined) {
-      selectedEffort = normalizeAgyEffort(nextEffort);
-      backend.setEffort(selectedEffort);
+    if (nextEffort !== undefined && resolvedEffort !== selectedEffort) {
+      selectedEffort = resolvedEffort;
+      await backend.setSessionConfigOption('thought_level', resolvedEffort);
     }
-    backend.setModel(selectedModel);
-    displayedModel = resolveAgyModelName(selectedModel, selectedEffort);
+    session.updateMetadata((curr) => ({
+      ...curr,
+      currentModelCode: selectedModel,
+      currentThoughtLevelCode: selectedEffort,
+    }));
     if (hasTTY) {
-      messageBuffer.addMessage(`[MODEL:${displayedModel}]`, 'system');
+      messageBuffer.addMessage(`[MODEL:${selectedModel} (${selectedEffort})]`, 'system');
     }
-    publishModelMetadata();
   };
 
   const DisplayComponent = () =>
     React.createElement(AgyDisplay, {
       messageBuffer,
       logPath: process.env.DEBUG ? logger.getLogPath() : undefined,
-      currentModel: displayedModel,
+      currentModel: `${selectedModel} (${selectedEffort})`,
       availableModels: availableModelCodes,
       onSelectModel: (chosen: string) => {
-        syncDisplayedModel(chosen);
-        messageBuffer.addMessage(`Switched model to ${displayedModel}`, 'status');
+        void applyModelAndEffort(chosen).then(() => {
+          messageBuffer.addMessage(`Switched model to ${selectedModel}`, 'status');
+        });
       },
       onExit: async () => {
         logger.debug('[agy] Exiting agent via Ctrl-C');
@@ -233,7 +329,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
       exitOnCtrlC: false,
       patchConsole: false,
     });
-    messageBuffer.addMessage(`[MODEL:${displayedModel}]`, 'system');
+    messageBuffer.addMessage(`[MODEL:${selectedModel} (${selectedEffort})]`, 'system');
 
     process.stdin.resume();
     if (process.stdin.isTTY) {
@@ -242,100 +338,104 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     process.stdin.setEncoding('utf8');
   }
 
-  // The default model is swapped when the account doesn't list it, even when
-  // an app sent it: the app's own default is the same model, picked before
-  // this list reached it. Only `--model` is left alone.
-  const modelsReady = modelDiscovery.then((discovered) => {
-    if (!discovered) return;
-    availableModels = discovered;
-    availableModelCodes = discovered.map((item) => item.code);
-    const fallback = pickDefaultAgyModel(availableModelCodes);
-    if (!opts.model && selectedModel === DEFAULT_AGY_MODEL && fallback !== selectedModel) {
-      log(`${selectedModel} is not in agy models; defaulting to ${fallback}`);
-      syncDisplayedModel(fallback);
-    } else {
-      publishModelMetadata();
-    }
-    inkInstance?.rerender(React.createElement(DisplayComponent));
-  }).catch((error) => {
-    logger.debug('[agy] Applying agy models failed:', error);
-  });
+  let lastRemoteModel: string | undefined;
+  let lastRemoteEffort: string | null | undefined;
+  let lastRemotePermissionMode: PermissionMode | undefined;
 
   session.onUserMessage((message) => {
-    if (!message.content.text) return;
+    void (async () => {
+      const attachments = await session.drainAttachmentsForUserMessage();
+      const text = message.content.text ?? '';
+      if (!text && attachments.length === 0) return;
 
-    if (message.meta?.permissionMode) {
-      const mode = normalizeRemotePermissionMode(message.meta.permissionMode);
-      if (mode) {
-        backend.setPermissionMode(mode);
-      }
-    }
-
-    const incomingModel = message.meta?.hasOwnProperty('model') ? message.meta.model : undefined;
-    const incomingEffort = message.meta?.hasOwnProperty('effort') ? message.meta.effort : undefined;
-    const remoteModelChanged = incomingModel && incomingModel !== lastRemoteModel;
-    const remoteEffortChanged = incomingEffort !== undefined && incomingEffort !== lastRemoteEffort;
-
-    if (incomingModel !== undefined) {
-      lastRemoteModel = incomingModel ?? undefined;
-    }
-    if (incomingEffort !== undefined) {
-      lastRemoteEffort = incomingEffort;
-    }
-
-    if (remoteModelChanged || remoteEffortChanged) {
-      const nextModel = incomingModel ? normalizeAgyModelAlias(incomingModel) : selectedModel;
-      const nextEffort = incomingEffort !== undefined ? normalizeAgyEffort(incomingEffort) : selectedEffort;
-      syncDisplayedModel(nextModel, nextEffort);
-    }
-
-    const trimmedText = message.content.text.trim();
-    if (/^\/models$/i.test(trimmedText)) {
-      const listText = availableModelCodes
-        .map((code, idx) => `${idx + 1}. ${code}${code === selectedModel ? ` ✓ (current: ${displayedModel})` : ''}`)
-        .join('\n');
-      const reply = `Available Antigravity models:\n${listText}\n\nUse \`/model <number or name>\` (e.g. \`/model argon high\` or \`/model 1\`) or the model picker to switch.`;
-      messageBuffer.addMessage(reply, 'status');
-      session.sendSessionEvent({ type: 'message', message: reply });
-      session.sendSessionEvent({ type: 'ready' });
-      return;
-    }
-
-    const slashModelMatch = /^\/model\s+(.+)$/i.exec(trimmedText);
-    if (slashModelMatch) {
-      const rawArg = slashModelMatch[1].trim();
-      const numericIndex = /^\d+$/.test(rawArg) ? Number(rawArg) - 1 : -1;
-      if (numericIndex >= 0 && numericIndex < availableModelCodes.length) {
-        syncDisplayedModel(availableModelCodes[numericIndex]);
-      } else {
-        const parts = rawArg.split(/\s+/);
-        const maybeEffort = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
-        if (['low', 'medium', 'high', 'xhigh'].includes(maybeEffort)) {
-          syncDisplayedModel(parts.slice(0, -1).join(' '), maybeEffort);
-        } else {
-          syncDisplayedModel(rawArg);
+      let nextPermissionMode = selectedPermissionMode;
+      if (message.meta?.permissionMode) {
+        const mode = normalizeRemotePermissionMode(message.meta.permissionMode);
+        if (mode && mode !== lastRemotePermissionMode) {
+          lastRemotePermissionMode = mode;
+          nextPermissionMode = mode;
         }
       }
-      const confirmMsg = `Switched Antigravity model to: ${displayedModel}`;
-      messageBuffer.addMessage(confirmMsg, 'status');
-      session.sendSessionEvent({ type: 'message', message: confirmMsg });
-      session.sendSessionEvent({ type: 'ready' });
-      return;
-    }
 
-    messageBuffer.addMessage(message.content.text, 'user');
-    messageQueue.push(message.content.text, {});
+      const incomingModel = Object.prototype.hasOwnProperty.call(message.meta ?? {}, 'model')
+        ? message.meta?.model
+        : undefined;
+      const incomingEffort = Object.prototype.hasOwnProperty.call(message.meta ?? {}, 'effort')
+        ? message.meta?.effort
+        : undefined;
+
+      let nextModel = selectedModel;
+      let nextEffort = selectedEffort;
+      if (incomingModel && incomingModel !== lastRemoteModel) {
+        lastRemoteModel = incomingModel;
+        nextModel = resolveAgyAcpModelCode(incomingModel);
+      }
+      if (incomingEffort !== undefined && incomingEffort !== lastRemoteEffort) {
+        lastRemoteEffort = incomingEffort;
+        if (typeof incomingEffort === 'string' && incomingEffort) {
+          nextEffort = normalizeAgyEffort(incomingEffort);
+        }
+      }
+
+      const trimmedText = text.trim();
+      if (/^\/models$/i.test(trimmedText)) {
+        const listText = availableModelCodes
+          .map((code, idx) => `${idx + 1}. ${code}${code === selectedModel ? ` ✓` : ''}`)
+          .join('\n');
+        const reply = `Available Antigravity models:\n${listText}\n\nUse \`/model <number or name>\` or the model picker to switch.`;
+        messageBuffer.addMessage(reply, 'status');
+        session.sendSessionEvent({ type: 'message', message: reply });
+        session.sendSessionEvent({ type: 'ready' });
+        return;
+      }
+
+      const slashModelMatch = /^\/model\s+(.+)$/i.exec(trimmedText);
+      if (slashModelMatch) {
+        const rawArg = slashModelMatch[1].trim();
+        const numericIndex = /^\d+$/.test(rawArg) ? Number(rawArg) - 1 : -1;
+        if (numericIndex >= 0 && numericIndex < availableModelCodes.length) {
+          await applyModelAndEffort(availableModelCodes[numericIndex]);
+        } else {
+          const parts = rawArg.split(/\s+/);
+          const maybeEffort = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
+          if (['low', 'medium', 'high', 'xhigh'].includes(maybeEffort)) {
+            await applyModelAndEffort(parts.slice(0, -1).join(' '), maybeEffort);
+          } else {
+            await applyModelAndEffort(rawArg);
+          }
+        }
+        const confirmMsg = `Switched Antigravity model to: ${selectedModel} (${selectedEffort})`;
+        messageBuffer.addMessage(confirmMsg, 'status');
+        session.sendSessionEvent({ type: 'message', message: confirmMsg });
+        session.sendSessionEvent({ type: 'ready' });
+        return;
+      }
+
+      messageBuffer.addMessage(text || `[${attachments.length} attachment(s)]`, 'user');
+      messageQueue.push(
+        text,
+        { model: nextModel, effort: nextEffort, permissionMode: nextPermissionMode },
+        attachments,
+      );
+    })().catch((error) => {
+      logger.debug('[agy] Failed to handle user message:', error);
+    });
   });
-  session.keepAlive(thinking, 'remote');
 
+  session.keepAlive(thinking, 'remote');
   const keepAliveInterval = setInterval(() => {
     session.keepAlive(thinking, 'remote');
   }, 2000);
 
+  let acpSessionId: string | null = null;
+
   async function handleAbort() {
     log('Abort requested');
+    permissionHandler.reset('Aborted');
     try {
-      await backend.cancel();
+      if (acpSessionId) {
+        await backend.cancel(acpSessionId);
+      }
     } catch (error) {
       logger.debug('[agy] Abort failed:', error);
     }
@@ -354,7 +454,27 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
 
   try {
     await backend.startSession();
-    log('Backend ready');
+    acpSessionId = backend.getAcpSessionId();
+    log(`ACP backend ready (sessionId=${acpSessionId ?? 'unknown'})`);
+
+    if (acpSessionId) {
+      session.updateMetadata((curr) => ({
+        ...curr,
+        agyConversationId: acpSessionId!,
+      }));
+    }
+
+    // Apply initial CLI/spawn options to the live ACP session.
+    if (opts.model) {
+      const ok = await backend.setSessionConfigOption('model', selectedModel);
+      if (!ok) await backend.setSessionModel(selectedModel);
+    }
+    if (opts.effort) {
+      await backend.setSessionConfigOption('thought_level', selectedEffort);
+    }
+    if (opts.permissionMode) {
+      await applyAgyMode(backend, permissionHandler, opts.permissionMode);
+    }
 
     while (!shouldExit) {
       const waitSignal = abortController.signal;
@@ -365,14 +485,33 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
         break;
       }
 
-      log(`Incoming prompt: ${batch.message.slice(0, 200)}`);
+      const turnMode = batch.mode;
+      if (turnMode.permissionMode && turnMode.permissionMode !== selectedPermissionMode) {
+        selectedPermissionMode = turnMode.permissionMode;
+        await applyAgyMode(backend, permissionHandler, selectedPermissionMode);
+        session.updateMetadata((curr) => ({
+          ...curr,
+          currentOperatingModeCode: selectedPermissionMode,
+        }));
+      }
+      if (turnMode.model && turnMode.model !== selectedModel) {
+        await applyModelAndEffort(turnMode.model, turnMode.effort);
+      } else if (turnMode.effort && turnMode.effort !== selectedEffort) {
+        await applyModelAndEffort(selectedModel, turnMode.effort);
+      }
+
+      const { text: promptText, imageBlocks } = await prepareAgyPrompt(
+        batch.message,
+        batch.attachments,
+        session,
+      );
+
+      log(`Incoming prompt: ${promptText.slice(0, 200)}`);
       errorReportedForCurrentTurn = false;
-      // The first turn waits (at most agy models' timeout) so a default the
-      // account lacks is swapped before it fails.
-      await modelsReady;
       sendEnvelopes(sessionManager.startTurn());
       try {
-        await backend.sendPrompt(process.cwd(), batch.message);
+        await backend.sendPrompt(acpSessionId ?? process.cwd(), promptText, imageBlocks);
+        await backend.waitForResponseComplete();
         sendEnvelopes(sessionManager.endTurn('completed'));
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -390,6 +529,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   } finally {
     clearInterval(keepAliveInterval);
     reconnectionHandle?.cancel();
+    permissionHandler.reset('Aborted');
 
     backend.offMessage(onBackendMessage);
     await backend.dispose();
@@ -410,4 +550,49 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
       logger.debug('[agy] Session close failed:', error);
     }
   }
+}
+
+async function prepareAgyPrompt(
+  text: string,
+  attachments: PendingAttachment[] | undefined,
+  session: ApiSessionClient,
+): Promise<{ text: string; imageBlocks: ContentBlock[] }> {
+  if (!attachments || attachments.length === 0) {
+    return { text, imageBlocks: [] };
+  }
+
+  const imageBlocks: ContentBlock[] = [];
+  const otherFiles: PendingAttachment[] = [];
+
+  for (const att of attachments) {
+    if (isAgyInlineImage(att.mimeType)) {
+      imageBlocks.push({
+        type: 'image',
+        data: Buffer.from(att.data).toString('base64'),
+        mimeType: att.mimeType,
+      });
+    } else {
+      otherFiles.push(att);
+    }
+  }
+
+  if (otherFiles.length === 0) {
+    return { text, imageBlocks };
+  }
+
+  const saved = await saveFileAttachments(otherFiles, { sessionId: session.sessionId });
+  if (saved.failed > 0) {
+    session.sendSessionEvent({
+      type: 'message',
+      message: failedAttachmentsMessage(saved.failed),
+    });
+  }
+  if (saved.files.length === 0) {
+    return { text, imageBlocks };
+  }
+  const note = fileAttachmentNote(saved.files);
+  return {
+    text: text ? `${text}\n\n${note}` : note,
+    imageBlocks,
+  };
 }

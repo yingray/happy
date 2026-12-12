@@ -453,6 +453,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       let model: string | undefined = undefined;
       let effort: string | undefined = undefined;
       let permissionMode: StartOptions['permissionMode'] = undefined;
+      let resume: string | undefined = undefined;
       for (let i = 1; i < args.length; i++) {
         if (args[i] === '--started-by' && i + 1 < args.length) {
           startedBy = args[++i] as 'daemon' | 'terminal';
@@ -464,6 +465,8 @@ Conversation history is preserved on the server, but in-flight tool calls are in
           model = args[++i];
         } else if (args[i] === '--effort' && i + 1 < args.length) {
           effort = args[++i];
+        } else if ((args[i] === '--resume' || args[i] === '--conversation' || args[i] === '-r') && i + 1 < args.length) {
+          resume = args[++i];
         } else if (args[i] === '--permission-mode' && i + 1 < args.length) {
           const value = args[++i];
           if (isPermissionMode(value)) {
@@ -486,6 +489,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
         model,
         effort,
         permissionMode,
+        resume,
       });
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')

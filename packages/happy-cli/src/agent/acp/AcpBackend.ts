@@ -204,6 +204,12 @@ export interface AcpBackendOptions {
   /** Optional callback to check if prompt has change_title instruction */
   hasChangeTitleInstruction?: (prompt: string) => boolean;
 
+  /** Existing ACP session ID to resume instead of creating a new session */
+  resumeSessionId?: string;
+
+  /** Optional system prompt text appended via ACP _meta when supported */
+  appendSystemPrompt?: string;
+
   /** Log raw session updates to console */
   verbose?: boolean;
 }
@@ -643,12 +649,12 @@ export class AcpBackend implements AgentBackend {
               
               if (result.decision === 'approved' || result.decision === 'approved_for_session') {
                 // Find the appropriate optionId from the request options
-                // Look for 'proceed_once' or 'proceed_always' in options
-                const proceedOnceOption = options.find((opt: any) => 
-                  opt.optionId === 'proceed_once' || opt.name?.toLowerCase().includes('once')
+                // Prefer standard ACP kind ('allow_once' / 'allow_always'), then legacy optionId/name
+                const proceedOnceOption = options.find((opt: any) =>
+                  opt.kind === 'allow_once' || opt.optionId === 'proceed_once' || opt.name?.toLowerCase().includes('once')
                 );
-                const proceedAlwaysOption = options.find((opt: any) => 
-                  opt.optionId === 'proceed_always' || opt.name?.toLowerCase().includes('always')
+                const proceedAlwaysOption = options.find((opt: any) =>
+                  opt.kind === 'allow_always' || opt.optionId === 'proceed_always' || opt.name?.toLowerCase().includes('always')
                 );
                 
                 if (result.decision === 'approved_for_session' && proceedAlwaysOption) {
@@ -669,9 +675,10 @@ export class AcpBackend implements AgentBackend {
                   callId: permissionId,
                 });
               } else {
-                // Denied or aborted - find cancel option
-                const cancelOption = options.find((opt: any) => 
-                  opt.optionId === 'cancel' || opt.name?.toLowerCase().includes('cancel')
+                // Denied or aborted - prefer standard ACP reject_once/reject_always, then cancel
+                const cancelOption = options.find((opt: any) =>
+                  opt.kind === 'reject_once' || opt.kind === 'reject_always' ||
+                  opt.optionId === 'cancel' || opt.name?.toLowerCase().includes('cancel') || opt.name?.toLowerCase().includes('deny') || opt.name?.toLowerCase().includes('reject')
                 );
                 if (cancelOption) {
                   optionId = cancelOption.optionId || 'cancel';
@@ -789,12 +796,46 @@ export class AcpBackend implements AgentBackend {
           }))
         : [];
 
+      const antigravityMeta = (initializeResponse as any)?.agentCapabilities?._meta?.antigravity;
+      const sessionMeta = this.options.appendSystemPrompt && antigravityMeta?.systemPrompt?.append
+        ? { antigravity: { systemPrompt: { append: this.options.appendSystemPrompt } } }
+        : undefined;
+
       const newSessionRequest: NewSessionRequest = {
         cwd: this.options.cwd,
         mcpServers: mcpServers as unknown as NewSessionRequest['mcpServers'],
+        ...(sessionMeta ? { _meta: sessionMeta } : {}),
       };
 
-      logger.debug(`[AcpBackend] Creating new session...`);
+      const resumeId = this.options.resumeSessionId?.trim();
+      const agentCaps = (initializeResponse as any)?.agentCapabilities;
+      const supportsResume = Boolean(agentCaps?.sessionCapabilities?.resume || agentCaps?.session_capabilities?.resume);
+      const supportsLoad = Boolean(agentCaps?.loadSession || agentCaps?.load_session || agentCaps?.sessionCapabilities?.load);
+
+      const openSession = async (): Promise<NewSessionResponse> => {
+        if (resumeId && supportsResume && typeof this.connection!.resumeSession === 'function') {
+          logger.debug(`[AcpBackend] Resuming ACP session ${resumeId}...`);
+          const resumed = await this.connection!.resumeSession({
+            sessionId: resumeId,
+            cwd: this.options.cwd,
+            mcpServers: mcpServers as unknown as NewSessionRequest['mcpServers'],
+            ...(sessionMeta ? { _meta: sessionMeta } : {}),
+          } as any);
+          return { ...resumed, sessionId: resumeId } as NewSessionResponse;
+        }
+        if (resumeId && supportsLoad && typeof this.connection!.loadSession === 'function') {
+          logger.debug(`[AcpBackend] Loading ACP session ${resumeId}...`);
+          const loaded = await this.connection!.loadSession({
+            sessionId: resumeId,
+            cwd: this.options.cwd,
+            mcpServers: mcpServers as unknown as NewSessionRequest['mcpServers'],
+            ...(sessionMeta ? { _meta: sessionMeta } : {}),
+          } as any);
+          return { ...loaded, sessionId: resumeId } as NewSessionResponse;
+        }
+        logger.debug(`[AcpBackend] Creating new session...`);
+        return this.connection!.newSession(newSessionRequest);
+      };
 
       const sessionResponse = await withRetry(
         async () => {
@@ -802,7 +843,7 @@ export class AcpBackend implements AgentBackend {
           try {
             const result = await Promise.race([
               startupFailurePromise,
-              this.connection!.newSession(newSessionRequest).then((res) => {
+              openSession().then((res) => {
                 if (timeoutHandle) {
                   clearTimeout(timeoutHandle);
                   timeoutHandle = null;
@@ -823,7 +864,7 @@ export class AcpBackend implements AgentBackend {
           }
         },
         {
-          operationName: 'NewSession',
+          operationName: resumeId ? 'ResumeSession' : 'NewSession',
           maxAttempts: RETRY_CONFIG.maxAttempts,
           baseDelayMs: RETRY_CONFIG.baseDelayMs,
           maxDelayMs: RETRY_CONFIG.maxDelayMs,
@@ -1037,7 +1078,12 @@ export class AcpBackend implements AgentBackend {
   private idleResolver: (() => void) | null = null;
   private waitingForResponse = false;
 
-  async sendPrompt(sessionId: SessionId, prompt: string): Promise<void> {
+  /** Return the active ACP session UUID assigned by the agent. */
+  getAcpSessionId(): string | null {
+    return this.acpSessionId;
+  }
+
+  async sendPrompt(sessionId: SessionId, prompt: string, extraBlocks?: ContentBlock[]): Promise<void> {
     // Check if prompt contains change_title instruction (via optional callback)
     const promptHasChangeTitle = this.options.hasChangeTitleInstruction?.(prompt) ?? false;
 
@@ -1063,14 +1109,14 @@ export class AcpBackend implements AgentBackend {
       logger.debug(`[AcpBackend] Sending prompt (length: ${prompt.length}): ${prompt.substring(0, 100)}...`);
       logger.debug(`[AcpBackend] Full prompt: ${prompt}`);
       
-      const contentBlock: ContentBlock = {
-        type: 'text',
-        text: prompt,
-      };
+      const contentBlocks: ContentBlock[] = [
+        ...(extraBlocks ?? []),
+        ...(prompt ? [{ type: 'text' as const, text: prompt }] : []),
+      ];
 
       const promptRequest: PromptRequest = {
         sessionId: this.acpSessionId,
-        prompt: [contentBlock],
+        prompt: contentBlocks,
       };
 
       logger.debug(`[AcpBackend] Prompt request:`, JSON.stringify(promptRequest, null, 2));

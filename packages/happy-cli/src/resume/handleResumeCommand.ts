@@ -40,9 +40,12 @@ export function parseResumeCommandArgs(args: string[]): { showHelp: boolean; ses
     };
 }
 
-function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | null {
+function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | 'agy' | null {
     if (metadata.flavor === 'codex' || metadata.codexThreadId) {
         return 'codex';
+    }
+    if (metadata.flavor === 'agy' || metadata.agyConversationId) {
+        return 'agy';
     }
     if (metadata.flavor === 'claude' || metadata.claudeSessionId) {
         return 'claude';
@@ -53,6 +56,20 @@ function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | null {
 export function buildResumeLaunch(session: ResumableHappySession, options: ResumeLaunchOptions = {}): ResumeLaunch {
     const { metadata } = session;
     const flavor = resolveFlavor(metadata);
+
+    if (flavor === 'agy') {
+        if (!metadata.agyConversationId) {
+            throw new Error(`Happy session ${session.id} is missing its Antigravity conversation ID.`);
+        }
+        const args = ['agy', '--resume', metadata.agyConversationId];
+        if (options.startedBy) {
+            args.push('--started-by', options.startedBy);
+        }
+        return {
+            cwd: metadata.path,
+            args,
+        };
+    }
 
     if (flavor === 'codex') {
         if (!metadata.codexThreadId) {

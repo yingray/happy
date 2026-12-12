@@ -21,8 +21,8 @@
 # or rebase keeps both, so it costs no new review. A reworded message costs
 # a review of the message only.
 
-PRIVACY_MODEL="gpt-6.1-sol"
-PRIVACY_EFFORT="xhigh"
+PRIVACY_MODEL="gemini-4-neon"
+PRIVACY_EFFORT="high"
 PRIVACY_PASS_TOKEN="NO_PRIVACY_FINDINGS"
 PRIVACY_UPSTREAM_REF="upstream/main"
 PRIVACY_PUBLIC_REMOTE="origin"
@@ -107,8 +107,13 @@ $(printf '  %s\n' "$@")
     fi
     [ -n "$items" ] || return 0
 
-    if ! command -v codex >/dev/null 2>&1; then
-        echo "privacy review: codex is not installed." >&2
+    local agy_bin=""
+    if command -v agy >/dev/null 2>&1; then
+        agy_bin="$(command -v agy)"
+    elif [ -x "$HOME/.local/bin/agy" ]; then
+        agy_bin="$HOME/.local/bin/agy"
+    else
+        echo "privacy review: agy is not installed." >&2
         return 1
     fi
 
@@ -125,10 +130,10 @@ noreply address of an AI tool is not a finding. List each finding with file
 message must be exactly
 $PRIVACY_PASS_TOKEN and nothing else."
 
-    echo "privacy review: running $PRIVACY_MODEL ($PRIVACY_EFFORT) on $count..." >&2
-    if ! codex exec -m "$PRIVACY_MODEL" -c "model_reasoning_effort=\"$PRIVACY_EFFORT\"" \
-            -s read-only --ephemeral -o "$result" "$prompt" </dev/null >/dev/null 2>&1; then
-        echo "privacy review: codex failed to run." >&2
+    echo "privacy review: running agy $PRIVACY_MODEL ($PRIVACY_EFFORT) on $count..." >&2
+    if ! "$agy_bin" --model "$PRIVACY_MODEL" --effort "$PRIVACY_EFFORT" \
+            --sandbox --mode auto --disable-slash-commands --print "$prompt" </dev/null >"$result" 2>/dev/null; then
+        echo "privacy review: agy failed to run." >&2
         rm -f "$result"
         return 1
     fi

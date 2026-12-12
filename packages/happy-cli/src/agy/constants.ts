@@ -264,6 +264,51 @@ export function discoverAgyModelOptions(): Promise<AgyMetadataModelOption[] | nu
   });
 }
 
+/**
+ * Map Happy display names or aliases to canonical `agy acp` `configOptions`
+ * model values (`category: "model"`). Slugs pass through unchanged.
+ */
+export const AGY_ACP_MODEL_CODES: Readonly<Record<string, string>> = {
+  [AGY_GEMINI_4_NEON_MODEL]: 'gemini-4-neon',
+  [AGY_GEMINI_4_CARBON_MODEL]: 'gemini-4-carbon',
+  [AGY_GEMINI_4_HYDROGEN_MODEL]: 'gemini-4-hydrogen',
+  [AGY_ORCHESTRATOR_NEON_MODEL]: 'gemini-pro-orchestrator-neon',
+  [AGY_ORCHESTRATOR_CARBON_MODEL]: 'gemini-pro-orchestrator',
+  [AGY_ORCHESTRATOR_ARGON_MODEL]: 'gemini-pro-orchestrator-argon',
+  [AGY_CLAUDE_OPUS_5_5_MODEL]: 'claude-opus-5-5',
+  [AGY_CLAUDE_SONNET_5_5_MODEL]: 'claude-sonnet-5-5',
+};
+
+export function resolveAgyAcpModelCode(model: string): string {
+  const canonical = normalizeAgyModelAlias(agyModelFamily(model));
+  return AGY_ACP_MODEL_CODES[canonical] ?? canonical;
+}
+
+/**
+ * Map Happy permission modes to `agy acp` `mode` config values.
+ * `bypassPermissions` / `yolo` use `auto` on the ACP side while
+ * AgyPermissionHandler auto-approves every tool request.
+ */
+export function resolveAgyAcpMode(mode: string | undefined): { acpMode: string; autoApproveAll: boolean } {
+  switch (mode) {
+    case 'bypassPermissions':
+    case 'yolo':
+      return { acpMode: 'auto', autoApproveAll: true };
+    case 'acceptEdits':
+    case 'accept-edits':
+      return { acpMode: 'accept-edits', autoApproveAll: false };
+    case 'auto':
+      return { acpMode: 'auto', autoApproveAll: false };
+    case 'plan':
+    case 'read-only':
+      return { acpMode: 'plan', autoApproveAll: false };
+    case 'safe-yolo':
+      return { acpMode: 'accept-edits', autoApproveAll: false };
+    default:
+      return { acpMode: 'default', autoApproveAll: false };
+  }
+}
+
 /** Timeout passed to `agy --print-timeout` for a single print turn. */
 export const AGY_PRINT_TIMEOUT = '10m';
 

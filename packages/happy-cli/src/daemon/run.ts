@@ -372,6 +372,9 @@ export async function startDaemon(): Promise<void> {
         if (options.resumeCodexThreadId) {
           extraEnv.HAPPY_FORK_CODEX_THREAD_ID = options.resumeCodexThreadId;
         }
+        if (options.resumeAgyConversationId) {
+          extraEnv.HAPPY_FORK_AGY_CONVERSATION_ID = options.resumeAgyConversationId;
+        }
         logger.debug(`[DAEMON RUN] Environment variable keys (before expansion) (${Object.keys(extraEnv).length}): ${Object.keys(extraEnv).join(', ')}`);
 
         // Expand ${VAR} references from the sanitized daemon environment.
@@ -441,7 +444,9 @@ export async function startDaemon(): Promise<void> {
           const agent = options.agent === 'gemini' ? 'gemini' : (options.agent === 'codex' ? 'codex' : (options.agent === 'openclaw' ? 'openclaw' : (options.agent === 'agy' ? 'agy' : 'claude')));
           const resumeId = agent === 'claude'
             ? options.resumeClaudeSessionId
-            : (agent === 'codex' ? options.resumeCodexThreadId : undefined);
+            : (agent === 'codex'
+              ? options.resumeCodexThreadId
+              : (agent === 'agy' ? options.resumeAgyConversationId : undefined));
           const resumeFragment = resumeId
             ? ` --resume ${shellescape(resumeId)}`
             : '';
@@ -572,6 +577,9 @@ export async function startDaemon(): Promise<void> {
           }
           if (options.resumeCodexThreadId && agentCommand === 'codex') {
             args.push('--resume', options.resumeCodexThreadId);
+          }
+          if (options.resumeAgyConversationId && agentCommand === 'agy') {
+            args.push('--resume', options.resumeAgyConversationId);
           }
 
           // TODO: In future, sessionId could be used with --resume to continue existing sessions
@@ -802,6 +810,8 @@ export async function startDaemon(): Promise<void> {
             metadata = { ...metadata, claudeSessionId: fallback.metadata.claudeSessionId };
           } else if (flavor === 'codex' && !metadata.codexThreadId && fallback.metadata.codexThreadId) {
             metadata = { ...metadata, codexThreadId: fallback.metadata.codexThreadId };
+          } else if (flavor === 'agy' && !metadata.agyConversationId && fallback.metadata.agyConversationId) {
+            metadata = { ...metadata, agyConversationId: fallback.metadata.agyConversationId };
           }
         }
 
@@ -814,7 +824,8 @@ export async function startDaemon(): Promise<void> {
         // The fetch is best effort: it reads the server's 150 most recent
         // sessions, and an older session simply keeps what the client sent.
         const needsFetch = (!metadata.claudeSessionId && (!metadata.flavor || metadata.flavor === 'claude'))
-          || (!metadata.codexThreadId && metadata.flavor === 'codex');
+          || (!metadata.codexThreadId && metadata.flavor === 'codex')
+          || (!metadata.agyConversationId && metadata.flavor === 'agy');
         if (needsFetch) {
           logger.debug(`[DAEMON RUN] Session ${happySessionId} has no agent session ID in the metadata at hand, fetching from server`);
           const serverMetadata = await fetchServerSessionMetadata(happySessionId, encryption.encryptionKey, encryption.encryptionVariant);
