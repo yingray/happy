@@ -65,6 +65,7 @@ describe('sessionEnvironment', () => {
             HAPPY_RECONNECT_AGENT_STATE_VERSION: '14',
         });
         expect(childEnv).not.toHaveProperty('HAPPY_FORK_CODEX_THREAD_ID');
+        expect(childEnv).not.toHaveProperty('HAPPY_FORK_AGY_CONVERSATION_ID');
         expect(childEnv).not.toHaveProperty('CODEX_THREAD_ID');
     });
 

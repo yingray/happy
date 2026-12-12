@@ -14,6 +14,41 @@ function buildToolDescription(toolName: string): string {
   return `Running ${toolName}`;
 }
 
+export type AcpPlanTodo = {
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority?: 'high' | 'medium' | 'low';
+};
+
+const PLAN_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+const PLAN_PRIORITIES = new Set(['high', 'medium', 'low']);
+
+/**
+ * Convert ACP plan entries (`sessionUpdate: "plan"`) to the TodoWrite list that
+ * the Happy apps already show as task progress. Returns null when the payload
+ * has no valid entry list, so a damaged update never clears the shown list.
+ */
+export function acpPlanToTodos(payload: unknown): AcpPlanTodo[] | null {
+  const entries = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object' && Array.isArray((payload as { entries?: unknown }).entries)
+      ? (payload as { entries: unknown[] }).entries
+      : null;
+  if (!entries) return null;
+  const todos: AcpPlanTodo[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') return null;
+    const { content, status, priority } = entry as Record<string, unknown>;
+    if (typeof content !== 'string' || !content.trim() || typeof status !== 'string' || !PLAN_STATUSES.has(status)) return null;
+    todos.push({
+      content: content.trim(),
+      status: status as AcpPlanTodo['status'],
+      ...(typeof priority === 'string' && PLAN_PRIORITIES.has(priority) ? { priority: priority as AcpPlanTodo['priority'] } : {}),
+    });
+  }
+  return todos;
+}
+
 function parseThinkingPayload(payload: unknown): { text: string; streaming: boolean } {
   if (typeof payload === 'string') {
     return { text: payload, streaming: false };
@@ -39,6 +74,13 @@ export class AcpSessionManager {
   private pendingText = '';
   private pendingType: 'thinking' | 'output' | null = null;
   private lastContextWindow: number | undefined;
+  /** The last plan sent as TodoWrite, so a repeated plan update adds no new row. */
+  private lastPlanKey: string | null = null;
+
+  /** Forget the last plan, so the next plan shows again after a context reset. */
+  resetPlan(): void {
+    this.lastPlanKey = null;
+  }
 
   private nextTime(): number {
     this.lastTime = Math.max(this.lastTime + 1, Date.now());
@@ -102,6 +144,27 @@ export class AcpSessionManager {
   }
 
   mapMessage(msg: AgentMessage): SessionEnvelope[] {
+    if (msg.type === 'event' && msg.name === 'plan') {
+      const todos = acpPlanToTodos(msg.payload);
+      if (!todos) return [];
+      const key = JSON.stringify(todos);
+      if (key === this.lastPlanKey) return [];
+      this.lastPlanKey = key;
+      const call = createId();
+      return [
+        ...this.flush(),
+        createEnvelope('agent', {
+          t: 'tool-call-start',
+          call,
+          name: 'TodoWrite',
+          title: 'Update plan',
+          description: 'Update plan',
+          args: { todos },
+        }, turnOptions(this.currentTurnId, this.nextTime())),
+        createEnvelope('agent', { t: 'tool-call-end', call }, turnOptions(this.currentTurnId, this.nextTime())),
+      ];
+    }
+
     if (msg.type === 'event' && msg.name === 'thinking') {
       const { text, streaming } = parseThinkingPayload(msg.payload);
       if (!text) {

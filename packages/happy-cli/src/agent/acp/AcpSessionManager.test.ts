@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { isCuid } from '@paralleldrive/cuid2';
 import type { AgentMessage } from '@/agent/core';
-import { AcpSessionManager } from './AcpSessionManager';
+import { AcpSessionManager, acpPlanToTodos } from './AcpSessionManager';
 
 function mapMany(mapper: AcpSessionManager, messages: AgentMessage[]) {
   return messages.flatMap((message) => mapper.mapMessage(message));
@@ -465,5 +465,58 @@ describe('AcpSessionManager id consistency', () => {
     expect(firstStart.turn).not.toBe(secondStart.turn);
     expect(isCuid(firstStart.turn!)).toBe(true);
     expect(isCuid(secondStart.turn!)).toBe(true);
+  });
+});
+
+describe('AcpSessionManager plan -> TodoWrite mapping', () => {
+  it('converts valid ACP plan entries into a TodoWrite tool call pair and deduplicates repeats', () => {
+    const mapper = new AcpSessionManager();
+    mapper.startTurn();
+
+    const planEvent: AgentMessage = {
+      type: 'event',
+      name: 'plan',
+      payload: {
+        entries: [
+          { content: 'Inspect runner', status: 'completed', priority: 'high' },
+          { content: 'Add tests', status: 'in_progress' },
+        ],
+      },
+    };
+
+    const first = mapper.mapMessage(planEvent);
+    expect(first).toHaveLength(2);
+    expect(first[0].ev).toMatchObject({
+      t: 'tool-call-start',
+      name: 'TodoWrite',
+      title: 'Update plan',
+      args: {
+        todos: [
+          { content: 'Inspect runner', status: 'completed', priority: 'high' },
+          { content: 'Add tests', status: 'in_progress' },
+        ],
+      },
+    });
+    expect(first[1].ev).toMatchObject({
+      t: 'tool-call-end',
+      call: (first[0].ev as { call: string }).call,
+    });
+
+    // Identical consecutive plan update is deduplicated.
+    expect(mapper.mapMessage(planEvent)).toEqual([]);
+
+    // After resetPlan() (e.g. /clear), the same plan emits again.
+    mapper.resetPlan();
+    expect(mapper.mapMessage(planEvent)).toHaveLength(2);
+  });
+
+  it('ignores malformed ACP plan payloads without emitting envelopes', () => {
+    expect(acpPlanToTodos(null)).toBeNull();
+    expect(acpPlanToTodos({ entries: [{ content: '', status: 'pending' }] })).toBeNull();
+    expect(acpPlanToTodos({ entries: [{ content: 'Step', status: 'invalid' }] })).toBeNull();
+
+    const mapper = new AcpSessionManager();
+    mapper.startTurn();
+    expect(mapper.mapMessage({ type: 'event', name: 'plan', payload: { entries: [{ content: 'bad', status: 'nope' }] } })).toEqual([]);
   });
 });

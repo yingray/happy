@@ -447,12 +447,13 @@ Conversation history is preserved on the server, but in-flight tool calls are in
   } else if (subcommand === 'agy') {
     try {
       const { runAgy } = await import('@/agy/runAgy');
+      const { normalizeAgyPermissionMode } = await import('@/agy/constants');
 
       let startedBy: 'daemon' | 'terminal' | undefined = undefined;
       let verbose = false;
       let model: string | undefined = undefined;
       let effort: string | undefined = undefined;
-      let permissionMode: StartOptions['permissionMode'] = undefined;
+      let permissionMode: string | undefined = undefined;
       let resume: string | undefined = undefined;
       for (let i = 1; i < args.length; i++) {
         if (args[i] === '--started-by' && i + 1 < args.length) {
@@ -469,8 +470,9 @@ Conversation history is preserved on the server, but in-flight tool calls are in
           resume = args[++i];
         } else if (args[i] === '--permission-mode' && i + 1 < args.length) {
           const value = args[++i];
-          if (isPermissionMode(value)) {
-            permissionMode = value;
+          const normalized = normalizeAgyPermissionMode(value);
+          if (normalized) {
+            permissionMode = normalized;
           } else {
             console.warn(chalk.yellow(`Ignoring unknown --permission-mode '${value}'`));
           }

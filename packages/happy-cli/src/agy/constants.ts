@@ -284,6 +284,31 @@ export function resolveAgyAcpModelCode(model: string): string {
   return AGY_ACP_MODEL_CODES[canonical] ?? canonical;
 }
 
+const VALID_AGY_PERMISSION_MODES = new Set([
+  'auto',
+  'default',
+  'acceptEdits',
+  'accept-edits',
+  'bypassPermissions',
+  'plan',
+  'read-only',
+  'safe-yolo',
+  'yolo',
+]);
+
+/**
+ * Validate and normalize a permission mode for Antigravity (`agy acp`).
+ * Accepts both camelCase (`acceptEdits`) and ACP kebab-case (`accept-edits`),
+ * normalizing to `accept-edits` so session metadata matches `agy acp`'s
+ * published operating modes.
+ */
+export function normalizeAgyPermissionMode(value: string | undefined): string | undefined {
+  if (!value || !VALID_AGY_PERMISSION_MODES.has(value)) {
+    return undefined;
+  }
+  return value === 'acceptEdits' ? 'accept-edits' : value;
+}
+
 /**
  * Map Happy permission modes to `agy acp` `mode` config values.
  * `bypassPermissions` / `yolo` use `auto` on the ACP side while

@@ -360,6 +360,12 @@ export class AcpBackend implements AgentBackend {
   /** Transport handler for agent-specific behavior */
   private readonly transport: TransportHandler;
 
+  /** The session request of the last session/new call, reused by startNewSession(). */
+  private lastNewSessionRequest: NewSessionRequest | null = null;
+
+  /** True when the agent accepted appendSystemPrompt through ACP `_meta`. */
+  private systemPromptAppended = false;
+
   constructor(private options: AcpBackendOptions) {
     this.transport = options.transportHandler ?? new DefaultTransport(options.agentName);
   }
@@ -817,6 +823,8 @@ export class AcpBackend implements AgentBackend {
         mcpServers: mcpServers as unknown as NewSessionRequest['mcpServers'],
         ...(sessionMeta ? { _meta: sessionMeta } : {}),
       };
+      this.lastNewSessionRequest = newSessionRequest;
+      this.systemPromptAppended = Boolean(sessionMeta);
 
       const resumeId = this.options.resumeSessionId?.trim();
       const agentCaps = (initializeResponse as any)?.agentCapabilities;
@@ -1074,6 +1082,14 @@ export class AcpBackend implements AgentBackend {
       return;
     }
 
+    if (updateType === 'plan') {
+      const entries = (update as { entries?: unknown }).entries;
+      if (Array.isArray(entries)) {
+        this.emit({ type: 'event', name: 'plan', payload: { entries } });
+      }
+      return;
+    }
+
     if (updateType === 'session_info_update') {
       const title = (update as { title?: unknown }).title;
       const updatedAt = (update as { updatedAt?: unknown }).updatedAt;
@@ -1106,6 +1122,7 @@ export class AcpBackend implements AgentBackend {
       'current_mode_update',
       'usage_update',
       'session_info_update',
+      'plan',
     ];
     if (updateType &&
         !handledTypes.includes(updateType) &&
@@ -1123,6 +1140,28 @@ export class AcpBackend implements AgentBackend {
   /** Return the active ACP session UUID assigned by the agent. */
   getAcpSessionId(): string | null {
     return this.acpSessionId;
+  }
+
+  /** True when the agent took appendSystemPrompt as part of its system prompt. */
+  hasAppendedSystemPrompt(): boolean {
+    return this.systemPromptAppended;
+  }
+
+  /**
+   * Replace the current ACP session with a new, empty one on the same agent
+   * process. Used for `/clear`: the agent loses the conversation context while
+   * MCP servers and the system prompt stay the same.
+   */
+  async startNewSession(): Promise<string> {
+    if (this.disposed || !this.connection || !this.lastNewSessionRequest) {
+      throw new Error('Session not started');
+    }
+    const response = await this.connection.newSession(this.lastNewSessionRequest);
+    this.acpSessionId = response.sessionId;
+    this.activeToolCalls.clear();
+    this.toolCallIdToNameMap.clear();
+    this.emitInitialSessionMetadata(response);
+    return response.sessionId;
   }
 
   async sendPrompt(sessionId: SessionId, prompt: string, extraBlocks?: ContentBlock[]): Promise<void> {

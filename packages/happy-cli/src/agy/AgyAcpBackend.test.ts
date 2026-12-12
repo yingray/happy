@@ -2,10 +2,12 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   resolveAgyAcpMode,
   resolveAgyAcpModelCode,
+  normalizeAgyPermissionMode,
   AGY_GEMINI_4_NEON_MODEL,
   AGY_ORCHESTRATOR_NEON_MODEL,
 } from './constants';
 import { AgyPermissionHandler, isAgyInlineImage } from './AgyAcpBackend';
+import { downloadAgyFileEventAttachment } from './runAgy';
 import {
   AGY_TITLE_INSTRUCTION,
   buildAgyBackfillEnvelopesFromJsonl,
@@ -38,6 +40,45 @@ describe('Antigravity ACP constants', () => {
     expect(resolveAgyAcpMode('plan')).toEqual({ acpMode: 'plan', autoApproveAll: false });
     expect(resolveAgyAcpMode('bypassPermissions')).toEqual({ acpMode: 'auto', autoApproveAll: true });
     expect(resolveAgyAcpMode('yolo')).toEqual({ acpMode: 'auto', autoApproveAll: true });
+  });
+
+  it('normalizes both accept-edits and acceptEdits permission modes for agy', () => {
+    expect(normalizeAgyPermissionMode('accept-edits')).toBe('accept-edits');
+    expect(normalizeAgyPermissionMode('acceptEdits')).toBe('accept-edits');
+    expect(normalizeAgyPermissionMode('auto')).toBe('auto');
+    expect(normalizeAgyPermissionMode('plan')).toBe('plan');
+    expect(normalizeAgyPermissionMode('bypassPermissions')).toBe('bypassPermissions');
+    expect(normalizeAgyPermissionMode('default')).toBe('default');
+    expect(normalizeAgyPermissionMode('unknown-mode')).toBeUndefined();
+    expect(normalizeAgyPermissionMode(undefined)).toBeUndefined();
+  });
+
+  it('downloads and decrypts incoming file-event attachments for agy', async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const session = {
+      downloadAndDecryptAttachment: vi.fn(async () => bytes),
+    };
+    const fileEvent = {
+      role: 'session',
+      content: {
+        type: 'session',
+        data: {
+          ev: { t: 'file', ref: 'blob-1', name: 'shot.png', size: 3, mimeType: 'image/png' },
+        },
+      },
+    } as any;
+
+    await expect(downloadAgyFileEventAttachment(session, fileEvent)).resolves.toEqual({
+      data: bytes,
+      mimeType: 'image/png',
+      name: 'shot.png',
+    });
+    expect(session.downloadAndDecryptAttachment).toHaveBeenCalledWith('blob-1');
+
+    const failingSession = {
+      downloadAndDecryptAttachment: vi.fn(async () => null),
+    };
+    await expect(downloadAgyFileEventAttachment(failingSession, fileEvent)).resolves.toBeNull();
   });
 
   it('detects inline raster image MIME types', () => {

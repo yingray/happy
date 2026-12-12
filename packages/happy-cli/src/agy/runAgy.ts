@@ -33,7 +33,7 @@ import { initialMachineMetadata } from '@/daemon/run';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
-import { encodeBase64 } from '@/api/encryption';
+import { decodeBase64, encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { projectPath } from '@/projectPath';
@@ -41,8 +41,8 @@ import { connectionState } from '@/utils/serverConnectionErrors';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { AgyDisplay } from '@/ui/ink/AgyDisplay';
 import type { AgentMessage, McpServerConfig } from '@/agent/core';
-import type { Metadata, PermissionMode } from '@/api/types';
-import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
+import type { FileEventMessage, Metadata, Session as ApiSession } from '@/api/types';
+import { parseSpecialCommand } from '@/parsers/specialCommands';
 import {
   failedAttachmentsMessage,
   fileAttachmentNote,
@@ -61,9 +61,9 @@ import {
 } from './agyPromptAndBackfill';
 import {
   AGY_GEMINI_4_NEON_MODEL,
-  DEFAULT_AGY_EFFORT,
   FALLBACK_AGY_MODEL_OPTIONS,
   normalizeAgyEffort,
+  normalizeAgyPermissionMode,
   resolveAgyAcpModelCode,
 } from './constants';
 
@@ -73,14 +73,14 @@ export interface RunAgyOptions {
   verbose?: boolean;
   model?: string;
   effort?: string;
-  permissionMode?: PermissionMode;
+  permissionMode?: string;
   resume?: string;
 }
 
 type AgyTurnMode = {
   model?: string;
   effort?: string;
-  permissionMode?: PermissionMode;
+  permissionMode?: string;
   appendSystemPrompt?: string;
 };
 
@@ -124,12 +124,20 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     ? resolveAgyAcpModelCode(opts.model)
     : resolveAgyAcpModelCode(AGY_GEMINI_4_NEON_MODEL);
   let selectedEffort = opts.effort ? normalizeAgyEffort(opts.effort) : 'high';
-  let selectedPermissionMode: PermissionMode = opts.permissionMode ?? 'default';
+  let selectedPermissionMode = normalizeAgyPermissionMode(opts.permissionMode) ?? 'default';
+
+  const forkedFromSessionId = process.env.HAPPY_FORKED_FROM_SESSION_ID || process.env.HAPPY_PARENT_SESSION_ID;
+  const forkedFromMessageId = process.env.HAPPY_FORKED_FROM_MESSAGE_ID;
+  const isSideChat = process.env.HAPPY_SIDE_CHAT === '1';
 
   const { state, metadata } = createSessionMetadata({
     flavor: 'agy',
     machineId: settings.machineId,
     startedBy: opts.startedBy,
+    dangerouslySkipPermissions: selectedPermissionMode === 'bypassPermissions' || selectedPermissionMode === 'yolo',
+    ...(forkedFromSessionId ? { parentSessionId: forkedFromSessionId } : {}),
+    ...(forkedFromMessageId ? { forkedFromMessageId } : {}),
+    ...(isSideChat ? { isSideChat: true } : {}),
   });
   metadata.models = FALLBACK_AGY_MODEL_OPTIONS.map((m) => ({
     code: resolveAgyAcpModelCode(m.code),
@@ -145,23 +153,45 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   if (resumeConversationId) {
     metadata.agyConversationId = resumeConversationId;
   }
-  if (process.env.HAPPY_SIDE_CHAT === '1') {
-    metadata.isSideChat = true;
-  }
-  if (process.env.HAPPY_PARENT_SESSION_ID) {
-    metadata.parentSessionId = process.env.HAPPY_PARENT_SESSION_ID;
-  }
-  if (process.env.HAPPY_FORKED_FROM_MESSAGE_ID) {
-    metadata.forkedFromMessageId = process.env.HAPPY_FORKED_FROM_MESSAGE_ID;
-  }
 
-  const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
-  if (response) {
-    log(`Happy Session ID: ${response.id}`);
+  // Reconnect to an existing Happy session when launched via daemon resume-in-place.
+  const reconnectSessionId = process.env.HAPPY_RECONNECT_SESSION_ID;
+  const reconnectKeyBase64 = process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
+  const reconnectVariant = process.env.HAPPY_RECONNECT_ENCRYPTION_VARIANT as 'legacy' | 'dataKey' | undefined;
+  const reconnectSeq = process.env.HAPPY_RECONNECT_SEQ;
+  const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
+  const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
+
+  let response: ApiSession | null;
+  if (reconnectSessionId && reconnectKeyBase64 && reconnectVariant) {
+    log(`Reconnecting to existing Happy session ${reconnectSessionId}`);
+    response = {
+      id: reconnectSessionId,
+      seq: parseInt(reconnectSeq || '0', 10),
+      encryptionKey: decodeBase64(reconnectKeyBase64),
+      encryptionVariant: reconnectVariant,
+      metadata,
+      metadataVersion: parseInt(reconnectMetadataVersion || '0', 10),
+      agentState: state,
+      agentStateVersion: parseInt(reconnectAgentStateVersion || '0', 10),
+    };
+  } else {
+    response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
+    if (response) {
+      log(`Happy Session ID: ${response.id}`);
+    }
   }
 
   let session: ApiSessionClient;
   let permissionHandler: AgyPermissionHandler | null = null;
+  let archivedRemotely = false;
+  const attachFileEventListener = (target: ApiSessionClient) => {
+    target.onFileEvent((fileEvent) => {
+      const ev = fileEvent.content.data.ev;
+      log(`File event received: ${ev.name} (${ev.size} bytes)`);
+      target.trackAttachmentDownload(downloadAgyFileEventAttachment(target, fileEvent));
+    });
+  };
   const { session: initialSession, reconnectionHandle } = setupOfflineReconnection({
     api,
     sessionTag,
@@ -171,9 +201,22 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     onSessionSwap: (newSession) => {
       session = newSession;
       permissionHandler?.updateSession(newSession);
+      attachFileEventListener(newSession);
     },
   });
   session = initialSession;
+  attachFileEventListener(session);
+
+  if (reconnectSessionId) {
+    session.suppressNextArchiveSignal();
+    session.skipExistingMessages();
+    session.updateMetadata((meta) => ({
+      ...meta,
+      lifecycleState: 'running',
+      archivedBy: undefined,
+      capabilities: { ...meta.capabilities, fileAttachments: true },
+    }));
+  }
 
   if (response) {
     try {
@@ -195,6 +238,8 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   );
   let shouldExit = false;
   let abortController = new AbortController();
+  let abortInProgress: Promise<void> | null = null;
+  let turnAborted = false;
   let thinking = false;
   let inTurn = false;
   let errorReportedForCurrentTurn = false;
@@ -238,6 +283,8 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
       }
     },
   );
+  // Drop any permission requests left in agent state from a previous CLI process.
+  permissionHandler.reset('Previous CLI process exited before responding');
 
   // Start Happy MCP server (change_title) and expose it to agy via stdio bridge.
   const happyServer = await startHappyServer(session);
@@ -436,7 +483,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
 
   let lastRemoteModel: string | undefined;
   let lastRemoteEffort: string | null | undefined;
-  let lastRemotePermissionMode: PermissionMode | undefined;
+  let lastRemotePermissionMode: string | undefined;
   let currentAppendSystemPrompt: string | undefined;
 
   session.onUserMessage((message) => {
@@ -447,7 +494,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
 
       let nextPermissionMode = selectedPermissionMode;
       if (message.meta?.permissionMode) {
-        const mode = normalizeRemotePermissionMode(message.meta.permissionMode);
+        const mode = normalizeAgyPermissionMode(message.meta.permissionMode);
         if (mode && mode !== lastRemotePermissionMode) {
           lastRemotePermissionMode = mode;
           nextPermissionMode = mode;
@@ -512,16 +559,17 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
       }
 
       messageBuffer.addMessage(text || `[${attachments.length} attachment(s)]`, 'user');
-      messageQueue.push(
-        text,
-        {
-          model: nextModel,
-          effort: nextEffort,
-          permissionMode: nextPermissionMode,
-          appendSystemPrompt: currentAppendSystemPrompt,
-        },
-        attachments,
-      );
+      const turnMode: AgyTurnMode = {
+        model: nextModel,
+        effort: nextEffort,
+        permissionMode: nextPermissionMode,
+        appendSystemPrompt: currentAppendSystemPrompt,
+      };
+      if (parseSpecialCommand(text).type === 'clear') {
+        messageQueue.pushIsolateAndClear(text, turnMode, attachments);
+      } else {
+        messageQueue.push(text, turnMode, attachments);
+      }
     })().catch((error) => {
       logger.debug('[agy] Failed to handle user message:', error);
     });
@@ -535,27 +583,64 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   let acpSessionId: string | null = null;
 
   async function handleAbort() {
-    log('Abort requested');
-    permissionHandler?.reset('Aborted');
-    try {
-      if (acpSessionId) {
-        await backend.cancel(acpSessionId);
-      }
-    } catch (error) {
-      logger.debug('[agy] Abort failed:', error);
+    if (abortInProgress) {
+      await abortInProgress;
+      return;
     }
-    inTurn = false;
-    thinking = false;
-    session.keepAlive(false, 'remote');
-    abortController.abort();
-    abortController = new AbortController();
+    log('Abort requested');
+    abortInProgress = (async () => {
+      const wasInTurn = inTurn;
+      if (wasInTurn) {
+        turnAborted = true;
+      }
+      permissionHandler?.abortAll();
+      try {
+        if (acpSessionId && wasInTurn) {
+          await backend.cancel(acpSessionId);
+        }
+      } catch (error) {
+        logger.debug('[agy] Abort failed:', error);
+      } finally {
+        thinking = false;
+        session.keepAlive(false, 'remote');
+        abortController.abort();
+        abortController = new AbortController();
+      }
+    })();
+    try {
+      await abortInProgress;
+    } finally {
+      abortInProgress = null;
+    }
   }
+
+  const requestShutdown = (reason: string, remoteArchive = false) => {
+    if (shouldExit) return;
+    log(`Shutting down: ${reason}`);
+    if (remoteArchive) {
+      archivedRemotely = true;
+    }
+    shouldExit = true;
+    messageQueue.close();
+    void handleAbort();
+  };
+
+  session.on('archived', () => {
+    requestShutdown('Session archived from app', true);
+  });
+
+  const handleSignal = () => {
+    requestShutdown('Received termination signal');
+  };
+  process.on('SIGTERM', handleSignal);
+  process.on('SIGINT', handleSignal);
 
   session.rpcHandlerManager.registerHandler('abort', handleAbort);
   registerKillSessionHandler(session.rpcHandlerManager, async () => {
-    shouldExit = true;
-    messageQueue.close();
-    await handleAbort();
+    requestShutdown('Kill session RPC');
+    if (abortInProgress) {
+      await abortInProgress;
+    }
   });
 
   try {
@@ -582,10 +667,9 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
       await applyAgyMode(backend, permissionHandler, opts.permissionMode);
     }
 
-    // Backfill parent transcript into UI for regular forks (side chats start empty).
+    // Backfill parent transcript into UI for regular forks (side chats and reconnects skip).
     const forkConversationId = process.env.HAPPY_FORK_AGY_CONVERSATION_ID?.trim();
-    const isSideChat = process.env.HAPPY_SIDE_CHAT === '1';
-    if (forkConversationId && !isSideChat) {
+    if (!reconnectSessionId && forkConversationId && !isSideChat) {
       try {
         const backfill = await buildAgyForkBackfillEnvelopes(forkConversationId);
         if (backfill.length > 0) {
@@ -598,7 +682,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     }
 
     let lastInjectedAppendSystemPrompt: string | undefined;
-    let titleInstructionSent = Boolean(resumeConversationId);
+    let titleInstructionSent = Boolean(resumeConversationId) || backend.hasAppendedSystemPrompt();
 
     while (!shouldExit) {
       const waitSignal = abortController.signal;
@@ -607,6 +691,34 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
         if (shouldExit) break;
         if (waitSignal.aborted) continue;
         break;
+      }
+
+      if (parseSpecialCommand(batch.message).type === 'clear') {
+        log('Handling /clear command - starting fresh ACP session');
+        try {
+          acpSessionId = await backend.startNewSession();
+          const ok = await backend.setSessionConfigOption('model', selectedModel);
+          if (!ok) await backend.setSessionModel(selectedModel);
+          await backend.setSessionConfigOption('thought_level', selectedEffort);
+          await applyAgyMode(backend, permissionHandler, selectedPermissionMode);
+          session.updateMetadata((curr) => ({
+            ...curr,
+            agyConversationId: acpSessionId!,
+          }));
+          sessionManager.resetPlan();
+          permissionHandler.reset('Context was reset');
+          lastInjectedAppendSystemPrompt = undefined;
+          titleInstructionSent = backend.hasAppendedSystemPrompt();
+          thinking = false;
+          session.keepAlive(false, 'remote');
+          messageBuffer.addMessage('Context was reset', 'status');
+          session.sendSessionEvent({ type: 'message', message: 'Context was reset' });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          session.sendSessionEvent({ type: 'message', message: `Failed to reset context: ${msg}` });
+        }
+        sendReady();
+        continue;
       }
 
       const turnMode = batch.mode;
@@ -643,6 +755,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
 
       log(`Incoming prompt: ${promptText.slice(0, 200)}`);
       errorReportedForCurrentTurn = false;
+      turnAborted = false;
       inTurn = true;
       thinking = true;
       session.keepAlive(true, 'remote');
@@ -655,23 +768,38 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
         if (includeTitleInstruction) {
           titleInstructionSent = true;
         }
-        sendEnvelopes(sessionManager.endTurn('completed'));
+        if (turnAborted) {
+          sendEnvelopes(sessionManager.endTurn('cancelled'));
+          messageBuffer.addMessage('Aborted by user', 'status');
+          session.sendSessionEvent({ type: 'message', message: 'Aborted by user' });
+        } else {
+          sendEnvelopes(sessionManager.endTurn('completed'));
+        }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
-        if (!errorReportedForCurrentTurn) {
-          session.sendSessionEvent({ type: 'message', message: `Antigravity error: ${msg}` });
-          errorReportedForCurrentTurn = true;
+        if (turnAborted) {
+          sendEnvelopes(sessionManager.endTurn('cancelled'));
+          messageBuffer.addMessage('Aborted by user', 'status');
+          session.sendSessionEvent({ type: 'message', message: 'Aborted by user' });
+        } else {
+          if (!errorReportedForCurrentTurn) {
+            session.sendSessionEvent({ type: 'message', message: `Antigravity error: ${msg}` });
+            errorReportedForCurrentTurn = true;
+          }
+          log(`Turn ended: ${msg}`);
+          sendEnvelopes(sessionManager.endTurn('failed'));
         }
-        log(`Turn ended: ${msg}`);
-        sendEnvelopes(sessionManager.endTurn('failed'));
       } finally {
         inTurn = false;
+        turnAborted = false;
         thinking = false;
         session.keepAlive(false, 'remote');
         sendReady();
       }
     }
   } finally {
+    process.off('SIGTERM', handleSignal);
+    process.off('SIGINT', handleSignal);
     clearInterval(keepAliveInterval);
     reconnectionHandle?.cancel();
     permissionHandler?.reset('Aborted');
@@ -682,19 +810,43 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     inkInstance?.unmount();
 
     try {
-      session.updateMetadata((currentMetadata) => ({
-        ...currentMetadata,
-        lifecycleState: 'archived',
-        lifecycleStateSince: Date.now(),
-        archivedBy: 'cli',
-        archiveReason: 'Session ended',
-      }));
+      if (!archivedRemotely) {
+        session.updateMetadata((currentMetadata) => ({
+          ...currentMetadata,
+          lifecycleState: 'archived',
+          lifecycleStateSince: Date.now(),
+          archivedBy: 'cli',
+          archiveReason: 'Session ended',
+        }));
+      }
       session.sendSessionDeath();
       await session.flush();
       await session.close();
     } catch (error) {
       logger.debug('[agy] Session close failed:', error);
     }
+  }
+}
+
+export async function downloadAgyFileEventAttachment(
+  session: Pick<ApiSessionClient, 'downloadAndDecryptAttachment'>,
+  fileEvent: FileEventMessage,
+): Promise<PendingAttachment | null> {
+  const ev = fileEvent.content.data.ev;
+  try {
+    const decrypted = await session.downloadAndDecryptAttachment(ev.ref);
+    if (!decrypted) {
+      logger.debug(`[agy] Failed to decrypt attachment: ${ev.name}`);
+      return null;
+    }
+    return {
+      data: decrypted,
+      mimeType: ev.mimeType ?? 'image/jpeg',
+      name: ev.name,
+    };
+  } catch (error) {
+    logger.debug(`[agy] Failed to download attachment: ${ev.name}`, { error });
+    return null;
   }
 }
 
