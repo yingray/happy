@@ -23,6 +23,17 @@ import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
 import { failedAttachmentsMessage, fileAttachmentNote, saveFileAttachments } from '@/utils/fileAttachments';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
 
+/**
+ * A mode change restarts Claude: the launcher ends Claude's input and waits for the
+ * process to exit. Claude does not exit while a background task (for example a
+ * long `run_in_background` command) still runs. After this time, the launcher stops
+ * the process, so that the held message does not wait for that task.
+ */
+export const MODE_SWITCH_EXIT_GRACE_MS = 10_000;
+
+export const MODE_SWITCH_FORCED_RESTART_MESSAGE =
+    'Restarted Claude to apply the new session settings. Background tasks that were still running were stopped.';
+
 interface PermissionsField {
     date: number;
     result: 'approved' | 'denied';
@@ -309,6 +320,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             abortFuture = new Future<void>();
             let modeHash: string | null = null;
             let mode: EnhancedMode | null = null;
+            let modeSwitchTimer: ReturnType<typeof setTimeout> | null = null;
+            let modeSwitchForced = false;
             try {
                 const remoteResult = await claudeRemote({
                     sessionId: session.sessionId,
@@ -335,6 +348,12 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             if (!held && ((modeHash && msg.hash !== modeHash) || msg.isolate)) {
                                 logger.debug('[remote]: mode has changed, pending message');
                                 pending = msg;
+                                modeSwitchTimer ??= setTimeout(() => {
+                                    if (controller.signal.aborted) return;
+                                    logger.debug('[remote]: Claude did not exit after the mode change, stopping it');
+                                    modeSwitchForced = true;
+                                    controller.abort();
+                                }, MODE_SWITCH_EXIT_GRACE_MS);
                                 return null;
                             }
                             modeHash = msg.hash;
@@ -468,7 +487,11 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                 // Consume one-time Claude flags after spawn
                 session.consumeOneTimeFlags();
                 
-                if (!exitReason && abortController.signal.aborted) {
+                if (!exitReason && modeSwitchForced) {
+                    // A background task can start a turn during the grace time.
+                    session.client.closeClaudeSessionTurn('cancelled');
+                    session.client.sendSessionEvent({ type: 'message', message: MODE_SWITCH_FORCED_RESTART_MESSAGE });
+                } else if (!exitReason && abortController.signal.aborted) {
                     session.client.closeClaudeSessionTurn('cancelled');
                     session.client.sendSessionEvent({ type: 'message', message: 'Aborted by user' });
                 }
@@ -484,6 +507,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             } finally {
 
                 logger.debug('[remote]: launch finally');
+                if (modeSwitchTimer) clearTimeout(modeSwitchTimer);
 
                 // Terminate all ongoing tool calls
                 for (let [toolCallId, { parentToolCallId }] of ongoingToolCalls) {

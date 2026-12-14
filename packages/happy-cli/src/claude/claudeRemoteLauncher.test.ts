@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claudeRemote } from './claudeRemote';
-import { claudeRemoteLauncher } from './claudeRemoteLauncher';
+import { claudeRemoteLauncher, MODE_SWITCH_EXIT_GRACE_MS, MODE_SWITCH_FORCED_RESTART_MESSAGE } from './claudeRemoteLauncher';
 import { closeClaudeTurnWithStatus, mapClaudeLogMessageToSessionEnvelopes, type ClaudeSessionProtocolState } from './utils/sessionProtocolMapper';
 import { CLAUDE_LOGIN_EXPIRED_MESSAGE } from './utils/providerAuth';
 import type { SessionEnvelope } from '@slopus/happy-wire';
@@ -153,6 +153,72 @@ describe('claudeRemoteLauncher model switches', () => {
         });
         await claudeRemoteLauncher(session as any);
         expect(queries).toEqual([['opus'], ['fable'], ['sonnet']]);
+    });
+});
+describe('claudeRemoteLauncher mode switch exit', () => {
+    beforeEach(() => { vi.mocked(claudeRemote).mockReset(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function modeSwitch(session: ReturnType<typeof fixture>['session']) {
+        const sent = ['opus', 'fable'].map(model => ({
+            message: `on ${model}`, mode: { permissionMode: 'default', model }, hash: model, isolate: false,
+        }));
+        (session.queue as any).waitForMessagesAndGetAsString = vi.fn(async () => sent.shift() ?? null);
+    }
+
+    it('stops a Claude process that a background task keeps alive, then sends the held message', async () => {
+        vi.useFakeTimers();
+        const { session, stop } = fixture();
+        modeSwitch(session);
+        const queries: string[][] = [];
+        let firstAborted = false;
+        vi.mocked(claudeRemote)
+            .mockImplementationOnce(async opts => {
+                const first = await opts.nextMessage();
+                queries.push([first!.mode.model!]);
+                expect(await opts.nextMessage()).toBeNull();
+                // A background task keeps the process alive after its input ends.
+                await new Promise<void>(resolve => opts.signal!.addEventListener('abort', () => resolve()));
+                firstAborted = true;
+            })
+            .mockImplementationOnce(async opts => {
+                const next = await opts.nextMessage();
+                queries.push([next!.mode.model!]);
+                stop();
+            });
+        const run = claudeRemoteLauncher(session as any);
+        await vi.advanceTimersByTimeAsync(MODE_SWITCH_EXIT_GRACE_MS - 1);
+        expect(firstAborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await run;
+        expect(firstAborted).toBe(true);
+        expect(queries).toEqual([['opus'], ['fable']]);
+        expect(session.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: MODE_SWITCH_FORCED_RESTART_MESSAGE });
+        expect(session.client.sendSessionEvent).not.toHaveBeenCalledWith({ type: 'message', message: 'Aborted by user' });
+    });
+
+    it('does not stop a Claude process that exits by itself after the input ends', async () => {
+        vi.useFakeTimers();
+        const { session, stop } = fixture();
+        modeSwitch(session);
+        const signals: AbortSignal[] = [];
+        vi.mocked(claudeRemote)
+            .mockImplementationOnce(async opts => {
+                signals.push(opts.signal!);
+                await opts.nextMessage();
+                expect(await opts.nextMessage()).toBeNull();
+            })
+            .mockImplementationOnce(async opts => {
+                signals.push(opts.signal!);
+                await opts.nextMessage();
+                // Stay in the second query past the grace time of the first one.
+                await vi.advanceTimersByTimeAsync(MODE_SWITCH_EXIT_GRACE_MS * 2);
+                stop();
+            });
+        await claudeRemoteLauncher(session as any);
+        expect(signals).toHaveLength(2);
+        expect(signals[0].aborted).toBe(false);
+        expect(session.client.sendSessionEvent).not.toHaveBeenCalledWith({ type: 'message', message: MODE_SWITCH_FORCED_RESTART_MESSAGE });
     });
 });
 describe('claudeRemoteLauncher file attachments', () => {

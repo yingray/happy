@@ -363,6 +363,13 @@ export async function claudeRemote(opts: {
                 // Wait for next user message without blocking the message loop.
                 // Background task messages (task_started, task_progress, task_notification)
                 // continue flowing through while we wait for user input.
+                // After the input ends (a mode change), a background task can still
+                // run a turn. Do not ask for another message then: the launcher holds
+                // it for the next query, and a push to the ended input would lose it.
+                if (messages.done) {
+                    logger.debug('[claudeRemote] Input already ended, not waiting for the next message');
+                    continue;
+                }
                 opts.nextMessage().then((next) => {
                     if (!next) {
                         messages.end();

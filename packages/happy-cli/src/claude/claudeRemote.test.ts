@@ -112,6 +112,34 @@ describe('claudeRemote', () => {
         expect(query).toHaveBeenCalledWith(expect.objectContaining({ options: expect.objectContaining({ resume: 'fixture-session' }) }));
     });
 
+    it('does not ask for a message after the input ended, when a background task runs one more turn', async () => {
+        vi.mocked(query).mockImplementation(({ prompt }) => ({
+            async *[Symbol.asyncIterator]() {
+                const input = (prompt as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+                await input.next();
+                yield { type: 'result', subtype: 'success', is_error: false, result: 'First turn' };
+                // The launcher ends the input for a mode change. A background task
+                // then finishes and Claude runs a turn for its notification.
+                expect((await input.next()).done).toBe(true);
+                yield { type: 'result', subtype: 'success', is_error: false, result: 'Background turn' };
+            },
+        } as any));
+        const onReady = vi.fn();
+        const nextMessage = vi.fn()
+            .mockResolvedValueOnce({ message: 'Original prompt', mode })
+            .mockResolvedValueOnce(null)
+            // The held message for the next query. This query must not take it.
+            .mockResolvedValue({ message: 'Message on the new mode', mode });
+        await claudeRemote({
+            sessionId: 'fixture-session', path: '/fixture/project', allowedTools: [], hookSettingsPath: '/fixture/settings.json',
+            nextMessage, onReady, onCompletionEvent: vi.fn(),
+            canCallTool: async () => ({ behavior: 'allow', updatedInput: {} }),
+            isAborted: () => false, onSessionFound: vi.fn(), onMessage: vi.fn(),
+        });
+        expect(onReady).toHaveBeenCalledTimes(2);
+        expect(nextMessage).toHaveBeenCalledTimes(2);
+    });
+
     it('does not interpret ordinary assistant text or a successful result as an auth failure', async () => {
         const callbacks = await runMessages([
             { ...authAssistant, error: undefined },
