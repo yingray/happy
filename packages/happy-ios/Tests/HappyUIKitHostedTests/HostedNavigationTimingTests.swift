@@ -92,12 +92,15 @@ final class HostedNavigationTimingTests: XCTestCase {
             try await until {
                 guard let home = root as? LegacyHomeViewController,
                       home.children.contains(where: { $0 is SessionListViewController && $0.viewIfLoaded?.window === window }),
-                      home.navigationItem.leftBarButtonItem?.customView?.window === window else { return false }
+                      home.navigationItem.accountSwitcher?.window === window else { return false }
                 if home.traitCollection.isSidebarColumn {
                     return home.bottomBar.window === window && !home.bottomBar.isHidden
                 }
                 return home.bottomBar.isHidden && !navigation.isToolbarHidden
-                    && home.navigationItem.rightBarButtonItems?.contains { $0.accessibilityIdentifier == "settings" } == true
+                    // An iPhone's settings is its drawer's, behind ☰.
+                    && (UIDevice.current.userInterfaceIdiom == .phone
+                        ? home.navigationItem.leftBarButtonItem?.accessibilityIdentifier == "drawer-menu"
+                        : home.navigationItem.rightBarButtonItems?.contains { $0.accessibilityIdentifier == "settings" } == true)
                     && home.toolbarItems?.contains { $0.accessibilityIdentifier == "compose" } == true
             }
             window.layoutIfNeeded()

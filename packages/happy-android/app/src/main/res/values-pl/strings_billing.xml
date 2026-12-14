@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="billing_title">Płatności</string>
+    <string name="billing_reading">Wczytywanie płatności…</string>
+    <string name="billing_refused">Nie masz uprawnień do zarządzania płatnościami.</string>
+    <string name="billing_credit">Środki</string>
+    <string name="billing_balance">Saldo</string>
+    <string name="billing_no_credit">Brak środków</string>
+    <string name="billing_available">Dostępne: %1$s</string>
+    <string name="billing_available_held">Dostępne: %1$s · %2$s zarezerwowane na trwającą pracę</string>
+    <string name="billing_pending">%1$s w drodze ze Stripe</string>
+    <string name="billing_cap">Miesięczny limit wydatków</string>
+    <string name="billing_cap_row">Limit</string>
+    <string name="billing_no_cap">Bez limitu</string>
+    <string name="billing_cap_spent">Wydano %1$s z %2$s w tym miesiącu</string>
+    <string name="billing_spent">Wydano %1$s w tym miesiącu</string>
+    <string name="billing_activity">Aktywność</string>
+    <string name="billing_nothing_yet">Nic jeszcze</string>
+    <string name="billing_nothing_yet_detail">Tu pojawią się doładowania i wydatki agentów.</string>
+    <string name="billing_show_older">Pokaż starsze</string>
+    <string name="billing_balance_after">Saldo %1$s</string>
+    <string name="billing_entry_top_up">Doładowanie</string>
+    <string name="billing_entry_charge">Praca agentów</string>
+    <string name="billing_entry_refund">Zwrot</string>
+    <string name="billing_entry_adjustment">Korekta</string>
+    <string name="billing_entry_other">Wpis</string>
+    <string name="billing_actor_operator">Operator</string>
+    <string name="billing_actor_agent">Agent</string>
+    <string name="billing_actor_member">Członek</string>
+</resources>

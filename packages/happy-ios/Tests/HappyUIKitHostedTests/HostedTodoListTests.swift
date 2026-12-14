@@ -56,21 +56,21 @@ actor TodoComputer: AgentTransport {
 
     private func version() -> String { counter += 1; return String(format: "0199a000-0000-7000-8000-%012d", counter) }
     private func tick() -> Double { clock += 60_000; return clock }
-    private func active(_ surfaceId: String) -> [TodoItem] {
-        todos.values.filter { $0.surfaceId == surfaceId && $0.status == .active }.sorted(by: TodoOrder.active)
+    private func active(_ artifactId: String) -> [TodoItem] {
+        todos.values.filter { $0.artifactId == artifactId && $0.status == .active }.sorted(by: TodoOrder.active)
     }
 
-    func activeTexts(_ surfaceId: String = groceries) -> [String] { active(surfaceId).map(\.text) }
+    func activeTexts(_ artifactId: String = groceries) -> [String] { active(artifactId).map(\.text) }
     func todo(text: String) -> TodoItem? { todos.values.first { $0.text == text } }
     func creates(_ id: String) -> Int { writes.filter { $0.method == "POST" && $0.todoId == id }.count }
 
     @discardableResult
-    func seed(_ text: String, in surfaceId: String = groceries, status: TodoItem.Status = .active, author: String? = me) -> TodoItem {
+    func seed(_ text: String, in artifactId: String = groceries, status: TodoItem.Status = .active, author: String? = me) -> TodoItem {
         counter += 1
         let id = String(format: "t%023d", counter)
-        let key = status == .active ? TodoOrder.key(between: active(surfaceId).last?.orderKey, and: nil) : nil
+        let key = status == .active ? TodoOrder.key(between: active(artifactId).last?.orderKey, and: nil) : nil
         let at = tick()
-        let todo = TodoItem(id: id, surfaceId: surfaceId, authorUserId: author, text: text, status: status, orderKey: key, createdAt: at, updatedAt: at,
+        let todo = TodoItem(id: id, artifactId: artifactId, authorUserId: author, text: text, status: status, orderKey: key, createdAt: at, updatedAt: at,
                             completedAt: status == .completed ? at : nil, deletedAt: status == .deleted ? at : nil, version: version())
         record(todo, actor: author, previous: nil)
         return todo
@@ -91,11 +91,11 @@ actor TodoComputer: AgentTransport {
 
     /// Someone else adds one, at the top.
     @discardableResult
-    func addElsewhere(_ text: String, in surfaceId: String = groceries) -> TodoItem {
+    func addElsewhere(_ text: String, in artifactId: String = groceries) -> TodoItem {
         counter += 1
         let at = tick()
-        let todo = TodoItem(id: String(format: "x%023d", counter), surfaceId: surfaceId, authorUserId: Self.sam, text: text,
-                            orderKey: TodoOrder.key(between: nil, and: active(surfaceId).first?.orderKey), createdAt: at, updatedAt: at, version: version())
+        let todo = TodoItem(id: String(format: "x%023d", counter), artifactId: artifactId, authorUserId: Self.sam, text: text,
+                            orderKey: TodoOrder.key(between: nil, and: active(artifactId).first?.orderKey), createdAt: at, updatedAt: at, version: version())
         record(todo, actor: Self.sam, previous: nil)
         return todo
     }
@@ -117,7 +117,7 @@ actor TodoComputer: AgentTransport {
             if previous.deletedAt != todo.deletedAt { changes["deletedAt"] = todo.deletedAt.map(JSONValue.number) ?? .null }
             changes["updatedAt"] = .number(todo.updatedAt)
             send("todo.updated", .object([
-                "surfaceId": .string(todo.surfaceId), "todoId": .string(todo.id), "previousVersion": .string(previous.version),
+                "artifactId": .string(todo.artifactId), "todoId": .string(todo.id), "previousVersion": .string(previous.version),
                 "version": .string(todo.version), "changes": .object(changes),
             ]))
         } else {
@@ -167,25 +167,25 @@ actor TodoComputer: AgentTransport {
             break
         }
         let parts = route.split(separator: "/").map(String.init)
-        guard parts.count >= 4, parts[0] == "v0", parts[1] == "surfaces", parts[2] == "todo" else { return answer(.object([:])) }
-        let surfaceId = parts[3]
-        guard surfaces.contains(where: { $0.id == surfaceId }) else { return notFound }
+        guard parts.count >= 4, parts[0] == "v0", parts[1] == "artifacts", parts[3] == "todos" else { return answer(.object([:])) }
+        let artifactId = parts[2]
+        guard surfaces.contains(where: { $0.id == artifactId }) else { return notFound }
         if parts.count == 4 {
             if method == "GET" {
                 let scope = TodoItem.Status(rawValue: query.replacingOccurrences(of: "scope=", with: "")) ?? .active
-                return answer(.object(["todos": .array(todos.values.filter { $0.surfaceId == surfaceId && $0.status == scope }.map(encode))]))
+                return answer(.object(["todos": .array(todos.values.filter { $0.artifactId == artifactId && $0.status == scope }.map(encode))]))
             }
             let id = json?["id"]?.stringValue ?? ""
             writes.append(Write(method: "POST", todoId: id, mutationId: mutationId))
             if let held = todos[id] { return todoAnswer(held) }
             let at = tick()
-            let todo = TodoItem(id: id, surfaceId: surfaceId, authorUserId: Self.me, text: json?["text"]?.stringValue ?? "",
-                                orderKey: TodoOrder.key(between: nil, and: active(surfaceId).first?.orderKey), createdAt: at, updatedAt: at, version: version())
+            let todo = TodoItem(id: id, artifactId: artifactId, authorUserId: Self.me, text: json?["text"]?.stringValue ?? "",
+                                orderKey: TodoOrder.key(between: nil, and: active(artifactId).first?.orderKey), createdAt: at, updatedAt: at, version: version())
             record(todo, actor: Self.me, previous: nil)
             return todoAnswer(todo)
         }
         let todoId = parts[4]
-        guard let held = todos[todoId], held.surfaceId == surfaceId else { return notFound }
+        guard let held = todos[todoId], held.artifactId == artifactId else { return notFound }
         if method == "GET", parts.count == 6, parts[5] == "versions" {
             return answer(.object(["versions": .array(revisions[todoId] ?? []), "nextAfterVersion": .null]))
         }
@@ -201,7 +201,7 @@ actor TodoComputer: AgentTransport {
             if let text = json?["text"]?.stringValue { todo.text = text }
             if let status = json?["status"]?.stringValue.flatMap(TodoItem.Status.init(rawValue:)), status != todo.status {
                 switch status {
-                case .active: todo.completedAt = nil; todo.deletedAt = nil; todo.orderKey = TodoOrder.key(between: active(surfaceId).last?.orderKey, and: nil)
+                case .active: todo.completedAt = nil; todo.deletedAt = nil; todo.orderKey = TodoOrder.key(between: active(artifactId).last?.orderKey, and: nil)
                 case .completed: todo.completedAt = at; todo.deletedAt = nil; todo.orderKey = nil
                 case .deleted: todo.deletedAt = at; todo.orderKey = nil
                 }
@@ -211,7 +211,7 @@ actor TodoComputer: AgentTransport {
             guard todo.status != .deleted else { return todoAnswer(todo) }
             todo.status = .deleted; todo.deletedAt = at; todo.orderKey = nil
         case ("POST", 6):
-            let rest = active(surfaceId).filter { $0.id != todoId }
+            let rest = active(artifactId).filter { $0.id != todoId }
             let after = json?["afterId"]?.stringValue
             let index = after.flatMap { id in rest.firstIndex { $0.id == id }.map { $0 + 1 } } ?? 0
             todo.orderKey = TodoOrder.key(between: index > 0 ? rest[index - 1].orderKey : nil, and: index < rest.count ? rest[index].orderKey : nil)
@@ -246,6 +246,8 @@ class HostedTodoCase: XCTestCase {
         let session: Session
         let window: UIWindow
         let navigation: UINavigationController
+        let context: AppContext
+        let id: String
     }
 
     static let evidence: URL? = {
@@ -330,7 +332,7 @@ class HostedTodoCase: XCTestCase {
             await session.engine.stop()
             Session.forget(pairing.id)
         }
-        return Opened(session: session, window: window, navigation: navigation)
+        return Opened(session: session, window: window, navigation: navigation, context: context, id: pairing.id)
     }
 }
 
@@ -342,8 +344,9 @@ class HostedTodoCase: XCTestCase {
 /// made with the computer away sent once it's back. Pictures, light and
 /// dark, go to `.context/evidence/todos`.
 final class HostedTodoListTests: HostedTodoCase {
-    private func screen(_ opened: Opened, _ surfaceId: String = TodoComputer.groceries) throws -> TodoListViewController {
-        let screen = try XCTUnwrap(SurfaceScreens.make(session: opened.session, surface: AgentWire.Surface(id: surfaceId, type: "todo", name: "Groceries")) as? TodoListViewController)
+    private func screen(_ opened: Opened, _ artifactId: String = TodoComputer.groceries) throws -> TodoListViewController {
+        let artifact = Artifact(id: artifactId, version: 1, type: "todo", title: "Groceries", followsLatest: true)
+        let screen = try XCTUnwrap(ArtifactScreens.make(session: opened.session, artifact: artifact) as? TodoListViewController)
         opened.navigation.pushViewController(screen, animated: false)
         return screen
     }
@@ -595,91 +598,4 @@ final class HostedTodoListTests: HostedTodoCase {
     }
 }
 
-/// Home's Todos row: the todo lists, a new one made from the bar's +, and
-/// a new document opened in the editor from the same menu.
-final class HostedTodoListsTests: HostedTodoCase {
-    private func rows(_ screen: TodoListsViewController) -> [String] {
-        screen.list.items.filter { $0.kind == .row }.map(\.accessibilityLabel)
-    }
-
-    func testTheListsWithWhatsLeftAndNewOnes() async throws {
-        let computer = TodoComputer()
-        await computer.seed("Milk")
-        await computer.seed("Bread")
-        await computer.seed("# Saturday")
-        await computer.seed("Post office", in: TodoComputer.errands)
-        let opened = try await open(computer)
-
-        // Home lists it, after Artifacts.
-        try await wait("home's row") { opened.session.home.rows.contains { $0.id == "direct:todos" } }
-        let ids = opened.session.home.rows.map(\.id)
-        XCTAssertEqual(ids.firstIndex(of: "direct:todos"), (ids.firstIndex(of: "direct:artifacts") ?? -2) + 1)
-
-        let screen = TodoListsViewController(session: opened.session)
-        opened.navigation.pushViewController(screen, animated: false)
-        try await wait("the lists") { self.rows(screen) == ["Errands", "Groceries"] }
-        XCTAssertEqual(screen.newItem.accessibilityLabel, "New")
-        XCTAssertEqual(screen.newItem.menu?.children.map(\.title), ["New todo list", "New document"])
-
-        // A list opened here counts what's left (headings aren't todos).
-        screen.list.onSelect?(TodoComputer.groceries)
-        let groceries = try XCTUnwrap(opened.navigation.topViewController as? TodoListViewController)
-        try await wait("its todos") { groceries.list.items.contains { $0.accessibilityLabel == "Bread" } }
-        opened.navigation.popViewController(animated: false)
-        try await wait("the count") { screen.list.items.first { $0.id == TodoComputer.groceries }?.accessibilityValue == "2 to do" }
-        try await captureBoth(opened.window, "todo-lists", list: screen.list)
-
-        // A new todo list opens on its (empty) todos.
-        screen.create(type: "todo", name: "Packing")
-        let top = await waitForTop(opened.navigation) { $0 is TodoListViewController && $0 !== groceries }
-        let packing = try XCTUnwrap(top as? TodoListViewController)
-        XCTAssertEqual(packing.title, "Packing")
-        let made = await computer.surfaces.first { $0.name == "Packing" }
-        XCTAssertEqual(made?.type, "todo")
-        XCTAssertEqual(packing.surfaceId, made?.id)
-        opened.navigation.popViewController(animated: false)
-        try await wait("listed") { self.rows(screen) == ["Errands", "Groceries", "Packing"] }
-
-        // A new document opens in the editor.
-        screen.create(type: "document", name: "Trip plan")
-        let document = await waitForTop(opened.navigation) { $0 is DocumentViewController }
-        XCTAssertNotNil(document)
-        let doc = await computer.surfaces.first { $0.name == "Trip plan" }
-        XCTAssertEqual(doc?.type, "document")
-        XCTAssertEqual(rows(screen), ["Errands", "Groceries", "Packing"], "a document isn't a todo list")
-    }
-
-    func testTheNameAlertKeepsCreateOffWhileBlank() async throws {
-        let opened = try await open(TodoComputer())
-        let screen = TodoListsViewController(session: opened.session)
-        opened.navigation.pushViewController(screen, animated: false)
-        try await wait("the lists") { self.rows(screen).count == 2 }
-        screen.askName(type: "todo")
-        let presented = await waitForPresented(screen)
-        let alert = try XCTUnwrap(presented as? UIAlertController)
-        XCTAssertEqual(alert.title, "New todo list")
-        let create = try XCTUnwrap(alert.actions.first { $0.title == "Create" })
-        XCTAssertFalse(create.isEnabled)
-        let field = try XCTUnwrap(alert.textFields?.first)
-        field.text = "  "
-        field.sendActions(for: .editingChanged)
-        XCTAssertFalse(create.isEnabled)
-        field.text = "Packing"
-        field.sendActions(for: .editingChanged)
-        XCTAssertTrue(create.isEnabled)
-        try await Task.sleep(for: .milliseconds(400))
-        capture(opened.window, "todo-lists-new")
-        screen.dismiss(animated: false)
-    }
-
-    private func waitForTop(_ navigation: UINavigationController, _ matches: (UIViewController) -> Bool) async -> UIViewController? {
-        try? await wait("the screen") { navigation.topViewController.map(matches) ?? false }
-        return navigation.topViewController
-    }
-
-    private func waitForPresented(_ screen: UIViewController) async -> UIViewController? {
-        try? await wait("the alert") { screen.presentedViewController != nil }
-        return screen.presentedViewController
-    }
-}
 #endif

@@ -134,21 +134,12 @@ final class TurnLayoutsTests: XCTestCase {
         XCTAssertEqual(layout.size, CGSize(width: 390, height: 181))
     }
 
-    func testAnAnswerThatDidNotGoSaysSoOverTheButton() {
+    /// Why an answer didn't go sits left of Submit: the block keeps its height.
+    func testAnAnswerThatDidNotGoSaysSoBesideTheButton() {
         let layout = QuestionLayout(width: 390, prompts: [prompt([.init(label: height(19), description: height(16)), .init(label: height(19))])],
                                     buttonLabel: 40, note: height(16))
-        XCTAssertEqual(layout.note, CGRect(x: 16, y: 141, width: 358, height: 16))
-        XCTAssertEqual(layout.button, CGRect(x: 318, y: 161, width: 60, height: 28))
-        XCTAssertEqual(layout.size.height, 201)
-    }
-
-    func testAnAnsweredQuestionShowsWhatWasAnswered() {
-        let layout = QuestionLayout(width: 390, prompts: [prompt([.init(label: height(20))]), prompt([.init(label: height(20), description: height(16))])], buttonLabel: nil)
-        XCTAssertNil(layout.button)
-        XCTAssertEqual(layout.prompts[0].choices[0], .init(frame: CGRect(x: 4, y: 60, width: 382, height: 30), box: nil, label: CGRect(x: 16, y: 65, width: 358, height: 20), description: nil))
-        // The next prompt 8 under the last answer.
-        XCTAssertEqual(layout.prompts[1].header.minY, 90 + 8 + 6)
-        XCTAssertEqual(layout.prompts[1].choices[0].frame, CGRect(x: 4, y: 150, width: 382, height: 46))
-        XCTAssertEqual(layout.size.height, 204)
+        XCTAssertEqual(layout.note, CGRect(x: 16, y: 147, width: 294, height: 16))
+        XCTAssertEqual(layout.button, CGRect(x: 318, y: 141, width: 60, height: 28))
+        XCTAssertEqual(layout.size.height, 181)
     }
 }

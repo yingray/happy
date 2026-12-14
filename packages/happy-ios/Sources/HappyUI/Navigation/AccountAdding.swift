@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import UIKit
 
@@ -14,15 +15,23 @@ enum AccountAdding {
     /// the network work after a code is read. The migration screen scans
     /// with `.migrate`.
     static func begin(context: AppContext, from controller: UIViewController, intent: ScanIntent = .addAccount, busy: @escaping (Bool) -> Void = { _ in }) {
+        if intent == .addAccount { Analytics.shared.onboardingStepViewed(.pair) }
         Task {
             await HappyScan.scan(intent: intent, context: context, on: controller, otherWays: otherWays(context: context, from: controller, intent: intent, busy: busy), busy: busy)
         }
     }
 
+    /// The account menu's Add and Settings' Connect: the first screen,
+    /// its toggle between Self Hosted and Happy Cloud asked every time
+    /// (`StartViewController`), full screen with Close.
+    static func connect(context: AppContext, from controller: UIViewController) {
+        present(StartViewController(context: context), context: context, from: controller)
+    }
+
     /// Entering a link, restoring an account, and the relay server: the
     /// self-hosted ways in. Any other team server is added by scanning the
-    /// code Happy Desktop shows. Happy Cloud isn't here: its ways in are
-    /// Start's Use Happy Cloud, the account menu's and Settings'.
+    /// code Happy Desktop shows. Happy Cloud isn't here: its way in is the
+    /// Connect choice (the first screen's Start, the account menu's Add).
     static func otherWays(context: AppContext, from controller: UIViewController, intent: ScanIntent = .addAccount, busy: @escaping (Bool) -> Void = { _ in }) -> [ScannerWay] {
         [
             ScannerWay(title: Strings.Start.enterLink, symbol: "link") { [weak controller] in
@@ -52,24 +61,43 @@ enum AccountAdding {
     /// Happy Cloud, full screen: Welcome while the account isn't signed in
     /// on this phone, its servers once it is (`CloudScreens`).
     /// Cloud servers need no scanned code: their addresses are built from
-    /// the app's own base. An invite link opens on its invite, after
-    /// signing in when the account isn't.
-    static func connectToCloud(context: AppContext, from controller: UIViewController, invite: CloudInvite? = nil) {
-        guard HappyCloud.isOffered(in: context.variant) else { return }
+    /// the app's own base. An invite link opens on its invite, signed in
+    /// or not, in the place of any invite already shown.
+    /// Settings' Happy Cloud switch only hides the ways in to here (Start's
+    /// and the account menu's); whatever does arrive (a server's Sign In,
+    /// an invite link, a settings link) opens whether or not it is on.
+    static func connectToCloud(context: AppContext, from controller: UIViewController, invite: CloudInviteLink? = nil) {
         let first = CloudScreens.first(context: context, invite: invite)
+        // Over a Happy Cloud flow pushed on the first screen (another
+        // invite, say): in its place, not on top of it.
+        if controller is CloudFlowScreen, controller.navigationController != nil, !(controller.navigationController is CloudNavigationController) {
+            return CloudScreens.replace(from: controller, with: first)
+        }
         if context.account.accounts.isEmpty, let navigation = controller.navigationController {
             navigation.pushViewController(first, animated: true)
             return
         }
+        present(first, context: context, from: controller)
+    }
+
+    /// `first` full screen in Happy Cloud's navigation, adding until Close.
+    private static func present(_ first: UIViewController, context: AppContext, from controller: UIViewController) {
         context.account.beginAddingAccount()
         let navigation = CloudNavigationController(rootViewController: first)
-        // The flow's, not the welcome's: a welcome put back after the pass
-        // ends wears the same button.
-        first.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak navigation] _ in
+        let close = { [weak navigation] in
             context.account.cancelAddingAccount()
+            // The connect flow in it is over with it.
+            if let navigation { CloudScreens.driver(for: context).leaving(navigation) }
             navigation?.dismiss(animated: true)
-        })
-        first.navigationItem.leftBarButtonItem?.accessibilityIdentifier = "cloud-close"
+        }
+        if let start = first as? StartViewController {
+            start.onClose = close
+        } else {
+            // The flow's, not the welcome's: a welcome put back after the pass
+            // ends wears the same button.
+            first.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { _ in close() })
+            first.navigationItem.leftBarButtonItem?.accessibilityIdentifier = "cloud-close"
+        }
         AppCoordinator.applyAppearance(to: navigation.navigationBar)
         navigation.modalPresentationStyle = .fullScreen
         controller.present(navigation, animated: true)
@@ -80,12 +108,22 @@ enum AccountAdding {
         show(RestoreQRViewController(context: context), context: context, from: controller)
     }
 
-    /// A pasted link, routed as a scanned code is.
-    static func enterLink(context: AppContext, from controller: UIViewController, intent: ScanIntent = .addAccount, busy: @escaping (Bool) -> Void = { _ in }) {
+    /// A pasted link, routed as a scanned code is. `message` says where
+    /// the link comes from, where the screen asking knows (desktop setup).
+    static func enterLink(context: AppContext, from controller: UIViewController, intent: ScanIntent = .addAccount,
+                          message: String = Strings.Start.enterLinkMessage, busy: @escaping (Bool) -> Void = { _ in }) {
         Task {
-            let text = await Alerts.prompt(Strings.Start.enterLinkTitle, Strings.Start.enterLinkMessage, placeholder: "happy://…", confirmTitle: Strings.Common.continueAction, on: controller)
-            guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
-            await HappyScan.open(text, intent: intent, context: context, on: controller, start: .pasteLink, busy: busy)
+            // The pair step, over the step it came from, which comes back
+            // when the prompt or the code's answer leaves it on top.
+            let under = Analytics.shared.onboardingStepArrival(controller)
+            if intent == .addAccount { Analytics.shared.onboardingStepViewed(.pair) }
+            let text = await Alerts.prompt(Strings.Start.enterLinkTitle, message, placeholder: "https://link.happy.page/…", confirmTitle: Strings.Common.continueAction, on: controller)
+            guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                return Analytics.shared.onboardingStepResumed(controller, arrival: under)
+            }
+            if await HappyScan.open(text, intent: intent, context: context, on: controller, start: .pasteLink, busy: busy) == .ended {
+                Analytics.shared.onboardingStepResumed(controller, arrival: under)
+            }
         }
     }
 

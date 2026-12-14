@@ -3,6 +3,7 @@ package com.slopus.happy.agent
 import com.slopus.happy.connection.AgentConnectionException
 import com.slopus.happy.connection.AgentIdentity
 import com.slopus.happy.connection.AgentInfo
+import com.slopus.happy.connection.ServerAccess
 import com.slopus.happy.connection.SignInRule
 import com.slopus.happy.connection.TransportSocket
 import com.slopus.happy.connection.UpgradeRefused
@@ -59,6 +60,8 @@ class AgentClient private constructor(
         val token: String,
         internal val renew: (suspend (stale: String) -> String)? = null,
         internal val signedOut: (suspend (profileRequired: Boolean) -> Unit)? = null,
+        /** A Happy Cloud server refused for its state ([ServerAccess]): told first, then the request fails, the sign-in kept. */
+        internal val accessRefused: (suspend (ServerAccess) -> Unit)? = null,
     ) {
         val oauth: Boolean get() = renew != null
     }
@@ -76,6 +79,7 @@ class AgentClient private constructor(
         }
 
         private val random = SecureRandom()
+        private val SERVER_CODE = Regex("[A-Za-z0-9_-]{1,40}")
         private const val ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 
         /**
@@ -91,6 +95,15 @@ class AgentClient private constructor(
 
         /** One path segment or query value, percent-encoded. */
         fun escape(component: String): String = URLEncoder.encode(component, "UTF-8").replace("+", "%20")
+    }
+
+    /** Opt in only where Cluster may return messages. Older servers keep sending inline data. */
+    private fun messageHeaders(path: String, headers: Map<String, String>): Map<String, String> {
+        val route = path.substringBefore('?')
+        val agent = route.startsWith("/v0/agents/") && (route.endsWith("/bootstrap") || route.endsWith("/send") ||
+            route.endsWith("/messages") || "/messages/" in route)
+        if (!agent && !route.startsWith("/v0/bootstrap/") && route != "/v0/events" && !route.startsWith("/v0/events/")) return headers
+        return headers + ("X-Happy-Image-Refs" to "1")
     }
 
     /**
@@ -112,14 +125,14 @@ class AgentClient private constructor(
         return check(link, authorized(link) { token ->
             observeAsk?.invoke(method, path)
             onAsked()
-            link.transport.request(method, path, token, bytes, headers, category)
-        })
+            link.transport.request(method, path, token, bytes, messageHeaders(path, headers), category)
+        }, method)
     }
 
     /** Sends [bytes] as they are (an image), with their Content-Type in [headers]: a [RequestCategory.File]. */
     suspend fun sendBytes(method: String, path: String, bytes: ByteArray, headers: Map<String, String>): TransportResponse {
         val link = link()
-        return check(link, authorized(link) { token -> link.transport.request(method, path, token, bytes, headers, RequestCategory.File) })
+        return check(link, authorized(link) { token -> link.transport.request(method, path, token, bytes, messageHeaders(path, headers), RequestCategory.File) }, method)
     }
 
     /**
@@ -130,6 +143,7 @@ class AgentClient private constructor(
     val requester: AgentIdentity.Requester = AgentIdentity.Requester { method, path, headers, category ->
         val link = link()
         val response = authorized(link) { token -> link.transport.request(method, path, token, null, headers, category) }
+        if (link.oauth) ServerAccess.refusal(response)?.let { accessRefused(link, it) }
         if (link.oauth && SignInRule.requiresSignIn(response)) signInRequired(link)
         if (link.oauth && SignInRule.requiresProfile(response)) signInRequired(link, profileRequired = true)
         response
@@ -198,10 +212,11 @@ class AgentClient private constructor(
     /** `GET /v0/events/stream` from [after]; the stream's status is checked. */
     suspend fun events(after: String?, onAsked: () -> Unit = {}): TransportStream {
         val link = link()
-        val headers = after?.let { mapOf("Last-Event-ID" to it) } ?: emptyMap()
-        observeAsk?.invoke("STREAM", "/v0/events/stream")
+        val path = "/v0/events/stream"
+        val headers = messageHeaders(path, after?.let { mapOf("Last-Event-ID" to it) } ?: emptyMap())
+        observeAsk?.invoke("STREAM", path)
         onAsked()
-        var stream = link.transport.stream("/v0/events/stream", link.token, headers)
+        var stream = link.transport.stream(path, link.token, headers)
         if (stream.status == 401 && link.renew != null) {
             val refused = try {
                 TransportResponse(stream.status, stream.headers, stream.readAll())
@@ -211,7 +226,7 @@ class AgentClient private constructor(
                 stream.close()
             }
             val retry = recover(link, refused) ?: signInRequired(link)
-            stream = link.transport.stream("/v0/events/stream", retry, headers)
+            stream = link.transport.stream(path, retry, headers)
         }
         if (stream.status != 200) {
             val body = try {
@@ -259,6 +274,7 @@ class AgentClient private constructor(
         val capabilities = health["capabilities"] as? JsonObject
         webSocketTunnels = capabilities?.get("webSocketTunnels") == JsonPrimitive(true)
         search = capabilities?.get("search") == JsonPrimitive(true)
+        messagePartials = capabilities?.get("messagePartials") == JsonPrimitive(true)
     }
     private val blocked = MutableStateFlow(false)
 
@@ -271,6 +287,10 @@ class AgentClient private constructor(
 
     /** Whether the computer takes this device's environment, and what it was last told. */
     val environment = UserEnvironmentReports()
+
+    /** Health's `capabilities.messagePartials`: a streaming message's whole copy comes every 5 s. False until health is read. */
+    @Volatile var messagePartials: Boolean = false
+        private set
 
     /** Health's `capabilities.search`, false until health is read. */
     @Volatile var search: Boolean = false
@@ -324,7 +344,24 @@ class AgentClient private constructor(
         throw AgentConnectionException(reason)
     }
 
-    private suspend fun check(link: Link, response: TransportResponse): TransportResponse {
+    /** A Happy Cloud server waitlisted or banned: the account is told, and the request fails; never a sign-out. */
+    private suspend fun accessRefused(link: Link, access: ServerAccess): Nothing {
+        link.accessRefused?.invoke(access)
+        throw AgentConnectionException(if (access == ServerAccess.Banned) AgentConnectionException.Reason.ServerBanned else AgentConnectionException.Reason.ServerWaitlisted)
+    }
+
+    private val serverErrorState = MutableStateFlow<String?>(null)
+
+    /**
+     * The last answer the agent gave but couldn't act on (a 5xx; a daemon
+     * draining to restart refuses every write 503), as "POST answered 503
+     * (draining)": the connection page's last error (iOS's
+     * `MeteredAgentTransport`). Its code only when it is a short identifier.
+     */
+    val lastServerError: StateFlow<String?> = serverErrorState.asStateFlow()
+
+    private suspend fun check(link: Link, response: TransportResponse, method: String = "GET"): TransportResponse {
+        if (link.oauth) ServerAccess.refusal(response)?.let { accessRefused(link, it) }
         if (link.oauth && SignInRule.requiresSignIn(response)) signInRequired(link)
         if (link.oauth && SignInRule.requiresProfile(response)) signInRequired(link, profileRequired = true)
         if (!link.oauth && response.status == 401) throw AgentConnectionException(AgentConnectionException.Reason.Revoked)
@@ -336,6 +373,10 @@ class AgentClient private constructor(
         }
         val error = runCatching { failure?.jsonObject?.get("error")?.jsonPrimitive?.contentOrNull }.getOrNull()
         val code = runCatching { failure?.jsonObject?.get("code")?.jsonPrimitive?.contentOrNull }.getOrNull()
+        if (response.status >= 500) {
+            val said = code?.takeIf { SERVER_CODE.matches(it) }?.let { " ($it)" }.orEmpty()
+            serverErrorState.value = "$method answered ${response.status}$said"
+        }
         throw AgentApiException(response.status, code, error).also { it.body = failure }
     }
 }

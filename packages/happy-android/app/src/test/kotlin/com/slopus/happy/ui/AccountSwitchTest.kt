@@ -151,12 +151,20 @@ class AccountSwitchTest {
         }
     }
 
+    /** A phone's Settings is its drawer's, behind home's ☰: the bar has no gear. */
+    private fun openSettingsFromTheDrawer() {
+        rule.waitUntilAtLeastOneExists(hasTestTag(com.slopus.happy.ui.tablet.MainPanelTags.DRAWER), 10_000)
+        assertFalse(shows(HomeTags.SETTINGS))
+        rule.node(com.slopus.happy.ui.tablet.MainPanelTags.DRAWER).performClick()
+        rule.waitUntilAtLeastOneExists(hasTestTag(com.slopus.happy.ui.connection.AgentDrawerTags.SETTINGS), 10_000)
+        rule.node(com.slopus.happy.ui.connection.AgentDrawerTags.SETTINGS).performClick()
+    }
+
     @Test
     fun switchingInSettingsStaysInSettingsOverTheNewHome() {
         val happy = happyId()
         rule.setContent { HappyApp(graph) }
-        rule.waitUntilAtLeastOneExists(hasTestTag(HomeTags.SETTINGS), 10_000)
-        rule.node(HomeTags.SETTINGS).performClick()
+        openSettingsFromTheDrawer()
         rule.waitUntilAtLeastOneExists(hasTestTag(SettingsPageTags.account(agent)), 10_000)
         rule.waitForIdle()
         // Scrolled a little, the accounts card still in reach.
@@ -171,14 +179,18 @@ class AccountSwitchTest {
         assertEquals(OpenAccount.Agent(agent), graph.openAccount.value)
         assertEquals(header, rule.node(SettingsPageTags.HEADER).fetchSemanticsNode().boundsInRoot.top, 1f)
         assertFalse(shows(HomeTags.BAR))
+        // Its drawer comes shut.
+        assertTrue(rule.onAllNodes(hasTestTag(com.slopus.happy.ui.connection.AgentDrawerTags.SHEET), useUnmergedTree = true).fetchSemanticsNodes().none { it.boundsInRoot.right > 1f })
 
         // Back lands on the agent's home, which replaced the Happy account's underneath.
         rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.waitUntilAtLeastOneExists(hasTestTag(AgentHomeTags.BAR), 10_000)
 
-        // And back to the Happy account from the agent's Settings.
-        rule.waitUntilAtLeastOneExists(hasTestTag(AgentHomeTags.SETTINGS), 10_000)
-        rule.node(AgentHomeTags.SETTINGS).performClick()
+        // And back to the Happy account from the agent's Settings, in its drawer on a phone.
+        rule.waitUntilAtLeastOneExists(hasTestTag(com.slopus.happy.ui.tablet.MainPanelTags.DRAWER), 10_000)
+        rule.node(com.slopus.happy.ui.tablet.MainPanelTags.DRAWER).performClick()
+        rule.waitUntilAtLeastOneExists(hasTestTag(com.slopus.happy.ui.connection.AgentDrawerTags.SETTINGS), 10_000)
+        rule.node(com.slopus.happy.ui.connection.AgentDrawerTags.SETTINGS).performClick()
         rule.waitUntilAtLeastOneExists(hasTestTag(SettingsPageTags.account(happy)), 10_000)
         rule.node(SettingsPageTags.account(happy)).performClick()
         stepUntil("the Happy account's Settings") { !shows(SettingsPageTags.EDIT) && shows(SettingsPageTags.HEADER) }
@@ -199,8 +211,7 @@ class AccountSwitchTest {
         runBlocking { graph.open(firstId).join() }
 
         rule.setContent { HappyApp(graph) }
-        rule.waitUntilAtLeastOneExists(hasTestTag(HomeTags.SETTINGS), 10_000)
-        rule.node(HomeTags.SETTINGS).performClick()
+        openSettingsFromTheDrawer()
         rule.waitUntilAtLeastOneExists(hasTestTag(SettingsPageTags.account(secondId)), 10_000)
         rule.waitForIdle()
         rule.node(SettingsPageTags.HEADER).performTouchInput { swipeUp(startY = centerY, endY = centerY - 150f) }

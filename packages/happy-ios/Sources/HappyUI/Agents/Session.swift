@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import UIKit
 
@@ -23,13 +24,13 @@ final class Session {
     /// What it set up for, kept so a screen inside a conversation can
     /// open Settings.
     private(set) weak var context: AppContext?
-    /// What the server still wants of the person (`GET /v0/onboarding`),
-    /// read on a cloud server only, and again on the events it names; nil
-    /// until read.
-    private(set) var onboarding: Onboarding?
-    private var onboardingWatchers: [UUID: (Onboarding?) -> Void] = [:]
+    lazy var onboarding = OnboardingDriver(client: client, id: accountID, server: server, setup: setup)
+    /// The connection's wait for its computer's setup (`SetupWait`): a
+    /// pairing's, or a server's whose setup the person took to their
+    /// computer (Set up AI on your computer). Otherwise a server is never marked.
+    private let setup: OnboardingDriver.Setup?
     private var cloudFollowing: Task<Void, Never>?
-    /// What the person's role lets them do on a cloud server; nil until
+    /// What the person's teams let them do on a cloud server; nil until
     /// read, and kept nil if the read fails, so `gate` shows nothing it
     /// would refuse.
     private(set) var permissions: Permissions?
@@ -39,7 +40,7 @@ final class Session {
     /// settings (`PolicyDocument.served`); nil until its permissions are read.
     var policyDocuments: Bool? { PolicyDocument.served(permissions) }
     private var accessWatchers: [UUID: () -> Void] = [:]
-    /// What the controls a role decides follow: a computer gates nothing.
+    /// What the controls permissions decide follow: a computer gates nothing.
     var gate: RoleGate { isCloud ? .cloud(permissions) : .open }
     let engine: SyncEngine
     let client: AgentClient
@@ -64,6 +65,9 @@ final class Session {
     let diffSyntax = DiffSyntaxService()
     /// The conversations read ahead and kept, so they open drawn.
     let warm: WarmChats
+    /// Where the reader left each conversation, to open there again while
+    /// the app runs, as desktop keeps it; none for one left at its newest.
+    var scrollPlaces: [String: AgentChatUltraList.Place] = [:]
     /// The person's settings for this phone.
     let localSettings: LocalSettings
     /// What this computer's placeholder picture is picked by, when it has
@@ -83,6 +87,8 @@ final class Session {
     private var madeProfile: ProfileSource?
     /// A Happy Cloud server's plugins, read while a screen watches.
     private(set) lazy var plugins = PluginsModel(client: client, store: store)
+    /// The names and faces of the people in viewers' slots.
+    private(set) lazy var viewerPeople = ViewerPeople(client: client, engine: engine)
     private(set) var snapshot = Snapshot()
     private var watchers: [UUID: (Snapshot) -> Void] = [:]
     /// Readable, not settable, so a test can say the follow was let go of
@@ -90,6 +96,8 @@ final class Session {
     private(set) var following: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
     private var connectionObservation: AccountsObservation?
+    /// `AgentConnections.registersForPush`, as last seen.
+    private var registersForPush = false
     private var connectionFollowing: Task<Void, Never>?
     /// What home lists for this computer (`SidebarRows`), as it last came.
     private(set) var home = HomeSnapshot()
@@ -161,6 +169,12 @@ final class Session {
     func stop() {
         following?.cancel()
         following = nil
+        // An isolated app might still be on screen during the transition
+        // away from this account. Revoke its browser and controls at once.
+        if snapshot.references.servesSpaces {
+            snapshot.references.servesSpaces = false
+            for watcher in watchers.values { watcher(snapshot) }
+        }
         cloudFollowing?.cancel()
         cloudFollowing = nil
         connectionFollowing?.cancel()
@@ -180,6 +194,12 @@ final class Session {
         placeholderSeed = account.agentConnections.placeholderSeed(for: accountID) ?? accountID
         server = account.agentConnections.server(for: accountID)
         isCloud = HappyCloud.isCloud(server)
+        setup = OnboardingDriver.Setup(
+            wait: { [weak account] in account?.agentConnections.accounts.first { $0.id == accountID }?.setup },
+            heard: { [weak account] in account?.agentConnections.heardSetup($0, for: accountID) },
+            end: { [weak account] in account?.agentConnections.endSetupWait(accountID) },
+            begin: { [weak account] in account?.agentConnections.awaitSetup(accountID) }
+        )
         self.engine = engine
         self.localSettings = account.localSettings
         let client = engine.client
@@ -191,6 +211,7 @@ final class Session {
         images = Images(client: client, offline: offline)
         warm = WarmChats(client: client, store: store, syntax: syntax, persistence: engine)
         warm.groupsToolCalls = { [localSettings] in localSettings.groupsToolCalls }
+        warm.showsThinking = { [localSettings] in localSettings.showsThinking }
         warm.server = server
         warm.instanceId = instanceId
         models = ModelState(client: client, offline: offline, store: store, cloud: isCloud)
@@ -224,8 +245,13 @@ final class Session {
                 else if back { Task { await engine.reconnect() } }
             }
         }
+        registersForPush = account.agentConnections.registersForPush(accountID)
         connectionObservation = account.observeAccounts { [weak self, weak account] _ in
             guard let self, let account else { return }
+            // A pairing registers for push once its computer has said
+            // whose it is, which can be after it came up.
+            let registers = account.agentConnections.registersForPush(accountID)
+            if registers, !registersForPush { registersForPush = true; renewPush() }
             computerName = account.agentConnections.accounts.first { $0.id == accountID }?.name ?? computerName
             instanceId = account.agentConnections.accounts.first { $0.id == accountID }?.instanceId
             warm.instanceId = instanceId
@@ -244,10 +270,10 @@ final class Session {
 
     /// What a cloud server says of the person, read at once and again on
     /// each event that may change it: onboarding (`Onboarding.refreshEvents`),
-    /// permissions (`role.*`), and the vaults' access (`surface.*`,
-    /// `vault.settings.updated`); everything on a resync. A role changed at
-    /// the accounts service lands with the next token, so a reconnect
-    /// reads the permissions and onboarding again too (`reconnected`).
+    /// permissions (`team.*`, `member.*`; `Permissions.refreshEvents`), and
+    /// the vaults' access (`surface.*`, `vault.settings.updated`);
+    /// everything on a resync. A reconnect reads the permissions and
+    /// onboarding again too (`reconnected`).
     private func followCloud() {
         let store = store
         cloudFollowing = Task { [weak self] in
@@ -280,23 +306,26 @@ final class Session {
     private var readAgain: Set<CloudPart> = []
 
     private func reconnected() {
+        renewPush()
         guard isCloud else { return }
         // Back in the foreground, too: a sign-in on another phone moves
         // onboarding (`mobileApp`) without an event.
         read([.onboarding, .permissions, .vaults])
-        renewPush()
     }
 
-    /// This phone's push registration on the server, renewed quietly
-    /// where notifications are allowed (`CloudPush`); a new one completes
-    /// onboarding's `mobileApp` gate, which is read again for it.
+    /// This phone's push registration on the server, where it takes one
+    /// (`CloudPush`): renewed quietly where notifications are allowed, and
+    /// for a pairing only once its computer has said whose it is. On
+    /// a Happy Cloud server a new one completes onboarding's `mobileApp`
+    /// gate, which is read again for it.
     private func renewPush() {
-        guard let push = SettingsHooks.cloudPush else { return }
+        guard registersForPush, let push = SettingsHooks.cloudPush else { return }
         let client = client
         let connection = accountID
+        let cloud = isCloud
         Task { [weak self] in
-            guard (try? await push.register(connection: connection, client: client, ask: false)) == .registered,
-                  let self, onboarding?.gate("mobileApp")?.isPending == true else { return }
+            guard (try? await push.register(connection: connection, client: client, ask: false, cloud: cloud)) == .registered,
+                  let self, onboarding.flow.onboarding?.gate("mobileApp")?.isPending == true else { return }
             read([.onboarding])
         }
     }
@@ -309,11 +338,10 @@ final class Session {
             Task { [weak self] in
                 switch part {
                 case .onboarding:
-                    let read = try? await client.onboarding()
-                    if let read, read != self?.onboarding { self?.adopt(read) }
+                    try? await self?.onboarding.read()
                 case .permissions:
                     // A failed read keeps what was read: a dropped link
-                    // isn't a role taken away, and nothing is shown it
+                    // isn't a permission taken away, and nothing is shown it
                     // never had.
                     if let read = try? await client.permissions(), read != self?.permissions { self?.adopt(read) }
                 case .vaults:
@@ -326,40 +354,23 @@ final class Session {
         }
     }
 
-    /// The team's role names by ID (`GET /v0/roles`, cloud only), read
-    /// once, as desktop and Android read them; a read that fails is nil
-    /// and asked again next time.
-    private var roleNames: [String: String]?
-
-    func teamRoleNames() async -> [String: String]? {
-        if let roleNames { return roleNames }
-        guard isCloud, let roles = try? await client.teamRoles() else { return nil }
-        let names = Dictionary(roles.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        roleNames = names
-        return names
-    }
-
-    private func adopt(_ onboarding: Onboarding) {
-        self.onboarding = onboarding
-        for watcher in onboardingWatchers.values { watcher(onboarding) }
-    }
-
-    /// Reads onboarding now, as a step does once it is seen to; a failed
-    /// read keeps what was read and throws.
-    @discardableResult
-    func readOnboarding() async throws -> Onboarding {
-        let read = try await client.onboarding()
-        took(read)
-        return read
-    }
-
-    /// Onboarding as a route answered it (a skip).
-    func took(_ onboarding: Onboarding) {
-        if onboarding != self.onboarding { adopt(onboarding) }
+    /// What `userId` is on the server, its owner flag and its teams by
+    /// name (`GET /v0/members` and `GET /v0/teams`, cloud only), read each
+    /// time a profile opens, as teams change. Nil where it can't be read,
+    /// or for someone the server doesn't list; their teams are none
+    /// where only the teams can't be.
+    func standing(of userId: String) async -> TeamStanding? {
+        guard isCloud else { return nil }
+        let client = client
+        async let teams = try? client.teams()
+        guard let member = (try? await client.members())?.first(where: { $0.userId == userId }) else { return nil }
+        guard let teams = await teams else { return TeamStanding(owner: member.owner) }
+        return TeamStanding(member, teams: teams)
     }
 
     private func adopt(_ permissions: Permissions) {
         self.permissions = permissions
+        Analytics.shared.permissionsRead(connection: accountID, owner: permissions.owner)
         for watcher in accessWatchers.values { watcher() }
     }
 
@@ -383,14 +394,6 @@ final class Session {
         let id = UUID()
         accessWatchers[id] = watch
         return Watch { [weak self] in self?.accessWatchers.removeValue(forKey: id) }
-    }
-
-    /// Calls `watch` with onboarding as it is and as it changes.
-    func watchOnboarding(_ watch: @escaping (Onboarding?) -> Void) -> Watch {
-        let id = UUID()
-        onboardingWatchers[id] = watch
-        watch(onboarding)
-        return Watch { [weak self] in self?.onboardingWatchers.removeValue(forKey: id) }
     }
 
     /// Calls `watch` with every snapshot from now on, starting with the current one.

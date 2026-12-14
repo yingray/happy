@@ -23,6 +23,11 @@ enum HappyScan {
         case signingIn
         /// The team server a code named was already here, and is now shown.
         case serverShown
+        /// A Happy Cloud invite went to its invite screen.
+        case cloudInvite
+        /// A Happy link (a share link, a Happy Cloud server's web link)
+        /// went where it opens, as from outside the app.
+        case happyLink
         /// Left, failed or refused; whatever needed saying was said.
         case ended
     }
@@ -43,10 +48,11 @@ enum HappyScan {
     /// The camera; the first code it reads, nil when closed. Over whatever
     /// `controller` already shows: UIKit drops a second presentation
     /// without a word, and the scan would never end.
-    static func read(from controller: UIViewController, otherWays: [ScannerWay] = []) async -> String? {
+    static func read(from controller: UIViewController, otherWays: [ScannerWay] = [], explanation: String? = nil) async -> String? {
         await withCheckedContinuation { continuation in
             let scanner = QRScannerViewController()
             scanner.otherWays = otherWays
+            scanner.explanation = explanation
             scanner.onFinish = { continuation.resume(returning: $0) }
             var presenter = controller
             while let next = presenter.presentedViewController, !next.isBeingDismissed { presenter = next }
@@ -54,22 +60,49 @@ enum HappyScan {
         }
     }
 
-    /// Reads a code and opens it. `busy` brackets the network work.
+    /// Reads a code and opens it. `busy` brackets the network work;
+    /// `invite` takes a Happy Cloud invite where the screen opens it itself
+    /// (`open`).
     @discardableResult
     static func scan(
         intent: ScanIntent,
         context: AppContext,
         on controller: UIViewController,
         otherWays: [ScannerWay] = [],
-        busy: (Bool) -> Void = { _ in }
+        invite: (@MainActor (CloudInviteLink) -> Void)? = nil,
+        busy: (Bool) -> Void
     ) async -> Result {
-        guard let text = await read(from: controller, otherWays: otherWays) else {
+        // Adding, where a computer's code is found: during its setup, or
+        // in its settings.
+        let explanation = intent == .connect ? nil : Strings.Scanner.explanation
+        guard let text = await read(from: controller, otherWays: otherWays, explanation: explanation) else {
             log.debug("scanner closed without a code")
             return .ended
         }
-        return await open(text, intent: intent, context: context, on: controller, start: .scan, busy: busy)
+        return await open(text, intent: intent, context: context, on: controller, start: .scan, invite: invite, busy: busy)
     }
 
+    /// `scan` with nothing to bracket.
+    @discardableResult
+    static func scan(intent: ScanIntent, context: AppContext, on controller: UIViewController, otherWays: [ScannerWay] = [],
+                     invite: (@MainActor (CloudInviteLink) -> Void)? = nil) async -> Result {
+        await scan(intent: intent, context: context, on: controller, otherWays: otherWays, invite: invite, busy: { _ in })
+    }
+
+    /// `open` with nothing to bracket.
+    @discardableResult
+    static func open(_ text: String, intent: ScanIntent, context: AppContext, on controller: UIViewController, start: PairingStart,
+                     invite: (@MainActor (CloudInviteLink) -> Void)? = nil) async -> Result {
+        await open(text, intent: intent, context: context, on: controller, start: start, invite: invite, busy: { _ in })
+    }
+
+    /// Opens whatever `text` is where it goes: a Happy Cloud invite on its
+    /// invite (signing in first, then joining, and the server's waitlist),
+    /// a computer's code to pairing, a team server's to its sign-in, and
+    /// anything else says why it can't be used. `invite` takes an invite
+    /// where the screen opens it itself (Happy Cloud's servers, over their
+    /// list); otherwise it opens as the same link from outside the app does
+    /// (`AppCoordinator`).
     @discardableResult
     static func open(
         _ text: String,
@@ -77,11 +110,35 @@ enum HappyScan {
         context: AppContext,
         on controller: UIViewController,
         start: PairingStart,
-        busy: (Bool) -> Void = { _ in }
+        invite opensInvite: (@MainActor (CloudInviteLink) -> Void)? = nil,
+        busy: (Bool) -> Void
     ) async -> Result {
+        if let invite = CloudInviteLink(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            log.debug("code is a Happy Cloud invite")
+            if let opensInvite {
+                opensInvite(invite)
+            } else {
+                NotificationCenter.default.post(name: AppCoordinator.openLinkRequested, object: controller.view.window, userInfo: ["invite": invite])
+            }
+            return .cloudInvite
+        }
+        // A link to something on a server opens there, or says why it can't (`AppCoordinator`).
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if HappyShareLink.parse(trimmed) != nil || CloudWebLink.parse(trimmed) != nil {
+            log.debug("code is a Happy link")
+            NotificationCenter.default.post(name: AppCoordinator.openLinkRequested, object: controller.view.window, userInfo: ["link": trimmed])
+            return .happyLink
+        }
         let route = route(text, intent: intent, context: context)
-        log.debug("code \(describe(text), privacy: .public) → \(String(describing: route).prefix(40), privacy: .public)")
+        // Neither the input (even a malformed fragment) nor the route is safe to log.
         switch route {
+        case .phonePairing(let link):
+            // Over whatever `controller` already shows, as the scanner is:
+            // UIKit drops a second presentation without a word.
+            var presenter = controller
+            while let next = presenter.presentedViewController, !next.isBeingDismissed { presenter = next }
+            presenter.present(PhonePairingViewController.flow(link, context: context), animated: true)
+            return .signingIn
         case .connectAgent:
             PairingFlow.openIfAgentPairing(text, context: context, on: controller, start: start)
             return .pairing
@@ -289,6 +346,10 @@ enum HappyScan {
             Alerts.show(Strings.Scan.deviceNeedsAccountTitle, Strings.Scan.deviceNeedsAccount, on: controller)
         case .accountNotShareable:
             Alerts.show(Strings.Scan.accountNotShareableTitle, Strings.Scan.accountNotShareable, on: controller)
+        case .invalidPhonePairing:
+            Alerts.show(Strings.Scan.invalidPhonePairingTitle, Strings.Scan.invalidPhonePairing, on: controller)
+        case .retiredDesktopSignIn:
+            Alerts.show(Strings.Scan.retiredDesktopSignInTitle, Strings.Scan.retiredDesktopSignIn, on: controller)
         }
     }
 
@@ -298,13 +359,6 @@ enum HappyScan {
         guard var top = window.rootViewController else { return nil }
         while let next = top.presentedViewController, !next.isBeingDismissed, !(next is UIAlertController) { top = next }
         return top
-    }
-
-    /// The scheme and host only: a direct code carries a pairing token.
-    private static func describe(_ text: String) -> String {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let head = text.firstIndex(of: "?").map { String(text[..<$0]) } ?? String(text.prefix(24))
-        return "\(head) (\(text.utf8.count) bytes)"
     }
 }
 #endif

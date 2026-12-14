@@ -1,9 +1,14 @@
 package com.slopus.happy.ui.home
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -42,7 +47,7 @@ class AccountMenuTest {
         val switched = mutableListOf<String>()
         var added = 0
         rule.setHappyContent {
-            AccountMenuButton(menu, onSwitch = { switched += it }, onAdd = { added++ })
+            AccountMenuButton(menu, onSwitch = { switched += it }, onConnect = { added++ })
         }
         rule.node(AccountMenuTags.BUTTON).performClick()
         rule.onNodeWithText("Steve").assertExists()
@@ -68,6 +73,7 @@ class AccountMenuTest {
 
         rule.node(AccountMenuTags.BUTTON).performClick()
         rule.onNodeWithText("Add").assertExists()
+        rule.onNodeWithText("Connect").assertDoesNotExist()
         rule.node(AccountMenuTags.ADD).performClick()
         assertEquals(1, added)
     }

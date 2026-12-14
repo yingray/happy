@@ -66,9 +66,15 @@ final class ServerSignInViewController: UIViewController, ASWebAuthenticationPre
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        Analytics.shared.serverSignInViewed(server: server, again: context.account.agentConnections.accounts.contains { $0.server == server }, on: self)
         guard startsAtOnce else { return }
         startsAtOnce = false
         Task { await signIn() }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        Analytics.shared.onboardingStepLeft(self)
     }
 
     private var footer: String { HappyCloud.isCloud(server) ? Strings.ServerSignIn.cloudMessage : Strings.ServerSignIn.footer }
@@ -102,17 +108,19 @@ final class ServerSignInViewController: UIViewController, ASWebAuthenticationPre
         form.error = nil
         form.isValidating = true
         defer { form.isValidating = false }
+        let report = Analytics.shared.serverSignIn(server: server, again: context.account.agentConnections.accounts.contains { $0.server == server })
         do {
             let flow = try await discover().value
             let request = try flow.request(redirectUri: OAuthRedirect.uri)
             let callback = try await authenticate(request.url, scheme: OAuthRedirect.scheme)
             var signedIn = try await flow.complete(request, callback: callback, installation: installation)
+            let newMember = signedIn.needsProfile
             if signedIn.needsProfile {
                 guard let name = await askName() else { throw OAuthError.cancelled }
                 signedIn = try await flow.saveProfile(name, for: signedIn)
             }
             try await context.account.addServer(signedIn)
-            Analytics.shared.teamServerSignedIn()
+            report.completed(newMember: newMember)
             // The window's root becomes the server's home; a sheet this
             // was shown in goes with the adding.
             if navigationController?.presentingViewController != nil { dismiss(animated: true) }
@@ -120,7 +128,7 @@ final class ServerSignInViewController: UIViewController, ASWebAuthenticationPre
         } catch OAuthError.cancelled {
         } catch {
             form.error = Strings.ServerSignIn.failure(error)
-            Analytics.shared.teamServerSignInFailed(error)
+            report.failed(error)
         }
     }
 

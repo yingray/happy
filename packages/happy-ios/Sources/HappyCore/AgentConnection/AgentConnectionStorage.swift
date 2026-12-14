@@ -30,6 +30,26 @@ public struct AgentConnection: Codable, Equatable, Sendable, Identifiable {
     /// link (`happy://<instanceId>/…`) must name to open here. Older
     /// daemons have none.
     public var instanceId: String? = nil
+    /// A Happy Cloud server signed in to while its account waits on the
+    /// waitlist: kept, so it is ready the moment it is let in, but never
+    /// opened, and listed apart (`AgentConnections.waitlisted`). Kept
+    /// through a restart; nil (not false) when it isn't, so what earlier
+    /// builds saved reads as it was.
+    public var waitlisted: Bool? = nil
+    /// The team user this connection is on its server, as the server's
+    /// bootstrap says (`SyncEngine.Computer.owner`), once read; nil on a
+    /// computer of the person's own. It is who a pairing's pushes name
+    /// (`AgentConnections.pushMember`); a sign-in's member is in its
+    /// credentials.
+    public var member: String? = nil
+    /// A pairing's computer has said whose it is (its bootstrap carried
+    /// `profile.userId`, a team user or null). Until then the pairing has
+    /// no member: nothing is registered for it and no push opens on it.
+    public var memberKnown: Bool? = nil
+    /// Paired a moment ago, or a Happy Cloud server whose sign-in on Happy
+    /// Desktop this phone approved, and its setup on the computer may not
+    /// be over (`SetupWait`); nil once it says it is, or was never asked.
+    public var setup: SetupWait? = nil
 
     public init(id: String, name: String, addedAt: Date = Date()) {
         self.id = id; self.name = name; self.addedAt = addedAt
@@ -86,7 +106,8 @@ public struct KeychainAgentConnectionCredentialStore: AgentConnectionCredentialS
 /// No direct secret is written to disk or to the RN-compatible item. Reading
 /// all Keychain items must succeed before missing accounts are reconciled.
 actor AgentConnectionStorage {
-    struct Registry: Codable { var accounts: [AgentConnection] = []; var activeID: String? }
+    /// `left`: the person left every connection (`AgentConnections.left`).
+    struct Registry: Codable { var accounts: [AgentConnection] = []; var activeID: String?; var left: Bool? }
     static let fileName = "direct-accounts.json"
     private let credentials: any AgentConnectionCredentialStore
     private var file: URL?
@@ -97,7 +118,7 @@ actor AgentConnectionStorage {
         file = directory?.appendingPathComponent(Self.fileName)
     }
     func configureDirectory(_ directory: URL?) { file = directory?.appendingPathComponent(Self.fileName) }
-    func load(hiding: Set<String> = []) throws -> (accounts: [AgentConnection], activeID: String?, credentials: [String: AgentConnectionCredentials]) {
+    func load(hiding: Set<String> = []) throws -> (accounts: [AgentConnection], activeID: String?, left: Bool, credentials: [String: AgentConnectionCredentials]) {
         var values = try credentials.all().filter { !hiding.contains($0.key) }
         // The Keychain outlives the app; the registry beside it doesn't. A
         // credential with no registry is from an install since deleted,
@@ -115,12 +136,12 @@ actor AgentConnectionStorage {
         if !registry.accounts.contains(where: { $0.id == registry.activeID }) { registry.activeID = nil }
         for index in registry.accounts.indices { registry.accounts[index].status = registry.accounts[index].revoked ? .revoked : .paused }
         try persist()
-        return (registry.accounts, registry.activeID, values)
+        return (registry.accounts, registry.activeID, registry.left == true, values)
     }
     func add(_ account: AgentConnection, credentials value: AgentConnectionCredentials, select: Bool = true) throws {
         try credentials.save(value, id: account.id)
         registry.accounts.removeAll { $0.id == account.id }; registry.accounts.append(account)
-        if select { registry.activeID = account.id }
+        if select { registry.activeID = account.id; registry.left = nil }
         try persist()
     }
     func update(_ account: AgentConnection) throws {
@@ -131,7 +152,11 @@ actor AgentConnectionStorage {
         guard registry.accounts.contains(where: { $0.id == id }) else { throw CancellationError() }
         try credentials.save(value, id: id)
     }
-    func select(_ id: String?) throws { registry.activeID = id; try persist() }
+    func select(_ id: String?, leaving: Bool = false) throws {
+        registry.activeID = id
+        if id != nil { registry.left = nil } else if leaving { registry.left = true }
+        try persist()
+    }
     func remove(_ id: String) throws {
         try credentials.remove(id: id)
         // A removal finished at launch can come before `load`: the saved

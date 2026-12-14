@@ -170,8 +170,12 @@ final class RowView: UIView {
             seedling.isHidden = false
             seedling.seed = seed
         case .happy:
+            // The Chief of Staff's own picture, drawn as a picture is.
             picture.isHidden = false
-            picture.image = ClayIconImages.happy
+            picture.contentMode = .scaleAspectFill
+            picture.layer.cornerRadius = grouped ? GroupedSidebarMetrics.tileRadius : Metrics.pictureRadius
+            picture.layer.cornerCurve = .continuous
+            picture.image = ClayIconImages.chiefOfStaff
         case .clay(let slug):
             // Clay art stands as drawn: no frame, no rounding.
             picture.isHidden = false
@@ -213,7 +217,6 @@ final class RowView: UIView {
         case "feed": return (Palette.tileRed, Palette.tileRedFill)
         case "plugins": return (Palette.tileBlue, Palette.tileBlueFill)
         case "pipelines": return (Palette.tileTeal, Palette.tileTealFill)
-        case "todos": return (Palette.tileGreen, Palette.tileGreenFill)
         case "surface":
             switch row.surfaceType {
             case "todo": return (Palette.tileGreen, Palette.tileGreenFill)
@@ -364,7 +367,7 @@ final class RowView: UIView {
         var corners: CACornerMask = []
         if frames?.cell?.roundsTop == true { corners.formUnion([.layerMinXMinYCorner, .layerMaxXMinYCorner]) }
         if frames?.cell?.roundsBottom == true { corners.formUnion([.layerMinXMaxYCorner, .layerMaxXMaxYCorner]) }
-        fill.layer.cornerRadius = corners.isEmpty ? 0 : GroupedSidebarMetrics.radius
+        fill.layer.cornerRadius = GroupedSidebarMetrics.cornerRadius(height: frames?.box.height ?? 0, roundsTop: frames?.cell?.roundsTop == true, roundsBottom: frames?.cell?.roundsBottom == true)
         fill.layer.maskedCorners = corners
     }
 

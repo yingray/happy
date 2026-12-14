@@ -22,18 +22,39 @@ enum SettingsIndex {
     static var shimmerInLowPower: Entry { Entry(id: "shimmer-in-low-power", title: Strings.LowPowerShimmer.title, glyph: "flash-outline", tile: .orange) }
     /// On Appearance, this phone's own: whether a run of tool calls is one line in a chat.
     static var groupToolCalls: Entry { Entry(id: "group-tool-calls", title: Strings.ToolSections.title, glyph: "layers-outline", tile: .indigo) }
+    /// On Appearance, this phone's own: whether an agent's reasoning shows in a chat.
+    static var showThinking: Entry { Entry(id: "show-thinking", title: Strings.ThinkingShown.title, glyph: "bulb-outline", tile: .purple) }
+    /// On Appearance, this phone's own: whether an unread subtask's row stands out on home.
+    static var highlightSubtasks: Entry { Entry(id: "highlight-subtasks", title: Strings.SubtaskHighlight.title, glyph: "git-branch-outline", tile: .blue) }
     static var connection: Entry { Entry(id: "connection", title: Strings.Connection.title, glyph: "pulse-outline", tile: .teal) }
     static var computes: Entry { Entry(id: "computes", title: Strings.Compute.title, glyph: "server-outline", tile: .blue) }
+    static var secrets: Entry { Entry(id: "secrets", title: Strings.CloudMetadata.secrets, glyph: "key-outline", tile: .indigo) }
+    /// A Happy Cloud server's people and its teams.
+    static var members: Entry { Entry(id: "members", title: Strings.Members.title, glyph: "people-outline", tile: .blue) }
+    static var teams: Entry { Entry(id: "teams", title: Strings.Teams.title, glyph: "layers-outline", tile: .teal) }
+    /// A server's credit, card, cap and ledger, where the reader may
+    /// manage payments (`BillingViewController`). Not in `computer`:
+    /// search would find it where the server refuses it.
+    static var billing: Entry { Entry(id: "billing", title: Strings.Billing.title, glyph: "card-outline", tile: .green) }
     static var account: Entry { Entry(id: "account", title: Strings.Settings.account, glyph: "person-circle-outline", tile: .blue) }
     static var backupRestore: Entry { Entry(id: "backup-restore", title: Strings.BackupRestore.title, glyph: "key-outline", tile: .green) }
     static var language: Entry { Entry(id: "language", title: Strings.SettingsLanguage.title, glyph: "language-outline", tile: .green) }
     static var agents: Entry { Entry(id: "agents", title: Strings.Settings.agents, glyph: "options-outline", tile: .teal) }
     static var providers: Entry { Entry(id: "providers", title: Strings.Providers.title, glyph: "key-outline", tile: .indigo) }
+    /// A computer's Codex, Claude and Grok accounts and their sign-in,
+    /// where its health serves it.
+    static var providerAccounts: Entry { Entry(id: "provider-accounts", title: Strings.ProviderAccounts.title, glyph: "key-outline", tile: .orange) }
     /// A Happy Cloud server's two documents every agent follows.
     static var instructions: Entry { Entry(id: "instructions", title: Strings.PolicyDocuments.title(.instructions), glyph: "document-text-outline", tile: .gray) }
     static var securityPolicy: Entry { Entry(id: "security-policy", title: Strings.PolicyDocuments.title(.security), glyph: "shield-checkmark-outline", tile: .green) }
     /// What each provider account has spent: a year of daily tokens, plans and models.
     static var usage: Entry { Entry(id: "usage", title: Strings.Usage.title, glyph: "flash-outline", tile: .teal) }
+    /// The computer's machine overview, after Usage (`MonitorScreens`).
+    static var systemMonitor: Entry { Entry(id: "system-monitor", title: Strings.Monitor.title, glyph: "hardware-chip-outline", tile: .blue) }
+    /// Last in the Agents group, as desktop's Settings has it, where the
+    /// server serves plugins. Not in `computer`, which home's search reads:
+    /// home's own Plugins row is found there already.
+    static var plugins: Entry { Entry(id: "plugins", title: Strings.Plugins.title, glyph: "plugin", tile: .orange) }
     /// On Agents, this phone's own: whether home's microphone opens the task it starts.
     static var dictationOpensTask: Entry { Entry(id: "dictation-opens-task", title: Strings.Record.opensTask, glyph: "mic-outline", tile: .blue) }
     /// On Agents, this phone's own: whether dictation listens in two languages.
@@ -45,6 +66,9 @@ enum SettingsIndex {
     static var agentVoice: Entry { Entry(id: "agent-voice", title: Strings.AgentVoice.title, glyph: "mic-outline", tile: .orange) }
     static var supportUs: Entry { Entry(id: "support-us", title: Strings.SupportUs.title, glyph: "heart-outline", tile: .red) }
     static var dataStorage: Entry { Entry(id: "data-storage", title: Strings.DataStorage.title, glyph: "server-outline", tile: .green) }
+    /// A server's push settings, where it keeps phones to notify
+    /// (`CloudPushSettingsViewController`): always on Happy Cloud.
+    static var notifications: Entry { Entry(id: "notifications", title: Strings.CloudPush.title, glyph: "notifications-outline", tile: .red) }
     /// Privacy, a page of its own: this phone's Analytics switch.
     static var privacySettings: Entry { Entry(id: "privacy-settings", title: Strings.SettingsAccount.privacy, glyph: "lock-closed-outline", tile: .blue) }
     /// This phone's own Analytics switch, on every kind of account's Privacy page.
@@ -66,19 +90,24 @@ enum SettingsIndex {
     /// is Data and Storage's. Disconnect is left
     /// out: a search doesn't offer to take the computer away.
     static var computer: [Entry] {
-        [appearance, hideProjects, shimmerInLowPower, groupToolCalls, profile, changeAgentName, changeAgentAvatar, agentVoice, dataStorage, connection, supportBoba, agents, usage, dictationOpensTask, multilingualDictation, privacySettings, analytics, connectAgent, addAccount] + aboutRows
+        [appearance, hideProjects, shimmerInLowPower, groupToolCalls, showThinking, highlightSubtasks, profile, changeAgentName, changeAgentAvatar, agentVoice, dataStorage, connection, supportBoba, agents, usage, systemMonitor, dictationOpensTask, multilingualDictation, privacySettings, analytics, connectAgent, addAccount] + aboutRows
     }
 
     /// Cloud has no project settings; paired and self-hosted agents keep them.
-    static func computer(isCloud: Bool) -> [Entry] {
-        computer.filter { !isCloud || $0.id != hideProjects.id }
+    static func computer(isCloud: Bool, computeAvailable: Bool = false) -> [Entry] {
+        guard isCloud else { return computer }
+        return computer.filter { $0.id != hideProjects.id }.flatMap { entry in
+            entry.id == usage.id ? (computeAvailable ? [computes] : []) + [secrets, entry]
+                : entry.id == privacySettings.id ? [members, teams, entry]
+                : entry.id == dataStorage.id ? [entry, notifications] : [entry]
+        }
     }
 
     /// What a Happy account's settings show under its accounts card, in
     /// their order: the same places as a computer's, with the account's own
     /// pages beside them. Sign out is left out, as Disconnect is.
     static var happyAccount: [Entry] {
-        [account, backupRestore, appearance, language, agents, dataStorage, connection, scanTerminal, enterTerminal, supportUs, privacySettings, analytics] + aboutRows
+        [account, backupRestore, appearance, language, agentVoice, agents, dataStorage, connection, scanTerminal, enterTerminal, supportUs, privacySettings, analytics] + aboutRows
     }
 
     /// The About page's rows.

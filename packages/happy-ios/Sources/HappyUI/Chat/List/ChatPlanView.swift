@@ -46,12 +46,12 @@ final class ChatPlanView: UIView {
     var onChunksPlaced: (() -> Void)?
     /// A chunk of a tall plan: touches go through it to the row's other chunks.
     private var passesTouches = false
-    /// The pictures, recordings, pages and Gen UI the plan shows now.
+    /// The pictures, recordings and Gen UI the plan shows now.
     var mediaViews: [UIView] {
-        (media as [UIView] + pages as [UIView] + genUIs as [UIView]).filter { !$0.isHidden }
+        (media as [UIView] + genUIs as [UIView]).filter { !$0.isHidden }
             + chunkViews.keys.sorted().flatMap { chunkViews[$0]?.mediaViews ?? [] }
     }
-    private var boxes: [UIView] = []
+    private var boxes: [ChatBoxView] = []
     private var texts: [ChatTextView] = []
     /// Text taller than `ChatTextTiling.threshold`, drawn a tile at a time.
     private var tiledTexts: [ChatTiledTextView] = []
@@ -69,10 +69,11 @@ final class ChatPlanView: UIView {
     private var mermaids: [ChatMermaidView] = []
     private var media: [ChatMediaView] = []
     private var fileStatuses: [ChatFileStatusView] = []
-    private var pages: [InlinePageView] = []
     private var genUIs: [GenUIBlockView] = []
     private var deliveries: [ChatDeliveryView] = []
     private var toolLines: [ChatToolLineView] = []
+    private var faces: [ChatFaceView] = []
+    private var covers: [ChatCoverView] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -174,16 +175,17 @@ final class ChatPlanView: UIView {
         var mermaidIndex = 0
         var mediaIndex = 0
         var fileStatusIndex = 0
-        var pageIndex = 0
         var genUIIndex = 0
         var deliveryIndex = 0
         var toolLineIndex = 0
+        var faceIndex = 0
+        var coverIndex = 0
         var order: [UIView] = []
         for item in items {
             switch item {
             case .box(let box):
                 guard drawsStaticContent else { continue }
-                let view = take(&boxes, &boxIndex) { UIView() }
+                let view = take(&boxes, &boxIndex) { ChatBoxView() }
                 style(view, box)
                 order.append(view)
             case .text(let layout, let frame) where ChatTextTiling.tiles(height: frame.height):
@@ -305,16 +307,6 @@ final class ChatPlanView: UIView {
                 view.setLayoutFrame(frame)
                 view.apply(status)
                 order.append(view)
-            case .embed(.page(let page), let frame):
-                let view = take(&pages, &pageIndex) { InlinePageView() }
-                view.setLayoutFrame(frame)
-                view.apply(page)
-                order.append(view)
-            case .embed(.genUI(let embed), let frame):
-                let view = take(&genUIs, &genUIIndex) { GenUIBlockView() }
-                view.setLayoutFrame(frame)
-                view.apply(embed)
-                order.append(view)
             case .embed(.genUIMessage(let embed), let frame):
                 let view = take(&genUIs, &genUIIndex) { GenUIBlockView() }
                 view.setLayoutFrame(frame)
@@ -329,6 +321,16 @@ final class ChatPlanView: UIView {
                 let view = take(&toolLines, &toolLineIndex) { ChatToolLineView() }
                 view.setLayoutFrame(frame)
                 view.apply(line)
+                order.append(view)
+            case .face(let face, let frame):
+                let view = take(&faces, &faceIndex) { ChatFaceView() }
+                view.setLayoutFrame(frame)
+                view.apply(face)
+                order.append(view)
+            case .cover(let cover, let frame):
+                let view = take(&covers, &coverIndex) { ChatCoverView() }
+                view.setLayoutFrame(frame)
+                view.apply(cover)
                 order.append(view)
             }
         }
@@ -385,10 +387,6 @@ final class ChatPlanView: UIView {
             view.apply(nil)
             view.isHidden = true
         }
-        for view in pages[pageIndex...] {
-            view.apply(nil)
-            view.isHidden = true
-        }
         for view in genUIs[genUIIndex...] { view.isHidden = true }
         for view in deliveries[deliveryIndex...] {
             view.apply(nil)
@@ -398,21 +396,26 @@ final class ChatPlanView: UIView {
             view.apply(nil)
             view.isHidden = true
         }
+        for view in faces[faceIndex...] {
+            view.apply(nil)
+            view.isHidden = true
+        }
+        for view in covers[coverIndex...] {
+            view.apply(nil)
+            view.isHidden = true
+        }
         for view in order {
             view.isHidden = false
             bringSubviewToFront(view)
         }
     }
 
-    private func style(_ view: UIView, _ box: ChatBox) {
+    private func style(_ view: ChatBoxView, _ box: ChatBox) {
         view.setLayoutFrame(box.frame)
-        view.backgroundColor = box.fill.map { UIColor($0) } ?? .clear
         view.alpha = box.alpha
-        view.layer.cornerRadius = box.radius
-        view.layer.maskedCorners = box.corners
-        view.layer.cornerCurve = .continuous
         view.layer.borderWidth = box.borderWidth
         view.layer.borderColor = box.border.map { UIColor($0).resolvedColor(with: traitCollection).cgColor }
+        view.shape(box, traits: traitCollection)
     }
 
     private func take<View: UIView>(_ pool: inout [View], _ index: inout Int, make: () -> View) -> View {
@@ -442,6 +445,21 @@ final class ChatPlanView: UIView {
             return hit
         }
         return plan?.hits.first { $0.hold && $0.frame.contains(point) }
+    }
+
+    /// The picture, recording or file under `point` (in this view), as a
+    /// long press finds it for its Share menu: its tap's hit, held.
+    func mediaHold(at point: CGPoint) -> ChatHit? {
+        if let scroller = scroller(at: point), var hit = scroller.content.mediaHold(at: scroller.content.convert(point, from: self)) {
+            hit.frame = scroller.content.convert(hit.frame, to: self)
+            return hit
+        }
+        guard var hit = plan?.hits.first(where: { hit in
+            guard !hit.hold, hit.frame.contains(point), case .openMedia = hit.action else { return false }
+            return true
+        }) else { return nil }
+        hit.hold = true
+        return hit
     }
 
     /// The sideways strip under `point`; what it shows is in front.
@@ -479,7 +497,8 @@ extension ChatDrawItem {
         case .box(let box), .pulse(let box): box.frame
         case .text(_, let frame), .icon(_, _, let frame, _), .spinner(let frame, _, _), .shimmer(_, let frame), .sheen(_, let frame, _), .elapsed(_, let frame, _),
              .diff(_, let frame, _, _, _, _), .diffHeader(_, _, let frame), .scroller(_, let frame, _, _), .attachment(_, let frame),
-             .webImage(_, let frame, _), .mermaid(_, let frame), .media(_, let frame), .fileStatus(_, let frame), .embed(_, let frame), .delivery(_, let frame), .toolLine(_, let frame): frame
+             .webImage(_, let frame, _), .mermaid(_, let frame), .media(_, let frame), .fileStatus(_, let frame), .embed(_, let frame), .delivery(_, let frame), .toolLine(_, let frame),
+             .face(_, let frame), .cover(_, let frame): frame
         }
     }
 }
@@ -607,7 +626,7 @@ final class ChatElapsedLabel: UILabel {
 
 /// PermissionFooter's loading ring: its opacity runs 0.18 → 0.52 → 0.18,
 /// 720 ms each way.
-final class ChatPulseView: UIView {
+final class ChatPulseView: ChatBoxView {
     private static let key = "pulse"
 
     override init(frame: CGRect) {
@@ -644,6 +663,49 @@ final class ChatPulseView: UIView {
             stopPulsing()
             startPulsing()
         }
+    }
+}
+/// A plan's box: a plain view with round corners, or, with each corner
+/// its own radius (`ChatBox.radii`), that shape filled, with its shadow.
+class ChatBoxView: UIView {
+    private var shapeLayer: CAShapeLayer?
+
+    func shape(_ box: ChatBox, traits: UITraitCollection) {
+        let bounds = CGRect(origin: .zero, size: box.frame.size)
+        if let radii = box.radii {
+            let path = radii.path(in: bounds)
+            let shape = shapeLayer ?? {
+                let made = CAShapeLayer()
+                layer.insertSublayer(made, at: 0)
+                shapeLayer = made
+                return made
+            }()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shape.isHidden = false
+            shape.frame = bounds
+            shape.path = path
+            shape.fillColor = box.fill.map { UIColor($0).resolvedColor(with: traits).cgColor }
+            CATransaction.commit()
+            backgroundColor = .clear
+            layer.cornerRadius = 0
+            if let depth = box.depth {
+                layer.shadowPath = path
+                layer.shadowColor = UIColor(depth).resolvedColor(with: traits).cgColor
+                layer.shadowOpacity = 1
+                layer.shadowOffset = CGSize(width: 0, height: 1)
+                layer.shadowRadius = traits.userInterfaceStyle == .dark ? 0 : 0.5
+            } else {
+                layer.shadowOpacity = 0
+            }
+            return
+        }
+        shapeLayer?.isHidden = true
+        layer.shadowOpacity = 0
+        backgroundColor = box.fill.map { UIColor($0) } ?? .clear
+        layer.cornerRadius = box.radius
+        layer.maskedCorners = box.corners
+        layer.cornerCurve = .continuous
     }
 }
 #endif

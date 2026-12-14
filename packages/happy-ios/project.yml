@@ -27,7 +27,7 @@ configFiles:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "2026.11.1"
+    MARKETING_VERSION: "2026.12.5"
     CURRENT_PROJECT_VERSION: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
@@ -43,6 +43,10 @@ targets:
       - path: Sources/HappyApp
       - path: App/Assets.xcassets
       - path: App/PrivacyInfo.xcprivacy
+      # The "human" sound at the bundle's root, which messaging pushes name
+      # (`"sound": "human.caf"`); App/Sounds/render_human.py makes it.
+      - path: App/Sounds/human.caf
+        buildPhase: resources
       # Gen UI's compiled examples, for Settings › Gen UI fixtures (developer mode).
       - path: Tests/HappyCoreTests/Fixtures/GenUI
         type: folder
@@ -88,9 +92,12 @@ targets:
         CODE_SIGN_STYLE: Automatic
         # Every variant has aps-environment "development", as the RN app's
         # expo-notifications plugin writes it; signing for distribution
-        # replaces it with the profile's "production". Every variant opens
-        # Happy Cloud's invite links (join.happy.engineering); production
-        # also has app.happy.engineering.
+        # replaces it with the profile's "production". Every variant
+        # opens Happy Cloud's invite links (applinks:join.happy.engineering,
+        # and applinks:happybases.com, whose site association lists /join)
+        # and its servers' links (applinks:*.happybases.com, the Happy link
+        # paths); production also has app.happy.engineering and
+        # link.happy.page.
         #
         # HAPPY_GOOGLE_CLIENT is the variant's own iOS OAuth client for
         # Continue with Google (public, not a secret): the Info.plists make
@@ -111,7 +118,7 @@ targets:
           INFOPLIST_FILE: App/Info-Production.plist
           CODE_SIGN_ENTITLEMENTS: App/Happy-Production.entitlements
           HAPPY_GOOGLE_CLIENT: 902947412706-3a9fl74rsj3566r0a9i2310mgeu1qd09
-          CURRENT_PROJECT_VERSION: "163"
+          CURRENT_PROJECT_VERSION: "183"
   HappyMac:
     # Genuine AppKit/macOS SDK target. No UIKit, Catalyst or iPad binary.
     type: application

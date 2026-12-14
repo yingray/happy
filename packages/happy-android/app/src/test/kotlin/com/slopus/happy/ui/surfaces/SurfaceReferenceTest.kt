@@ -47,7 +47,7 @@ class SurfaceReferenceTest {
         assertEquals(ConversationRoute("c", "agent-task"), surfaceTarget("c", reference(SurfaceType.TASK, "task1"), catalog))
         assertNull("Not visible to the reader", surfaceTarget("c", reference(SurfaceType.ARTIFACT, null, available = false), catalog))
         assertNull("A task the phone doesn't hold", surfaceTarget("c", reference(SurfaceType.TASK, "task9"), catalog))
-        assertNull("Not a reference", surfaceTarget("c", Surface("d", SurfaceType.DOCUMENT, "Notes"), catalog))
+        assertNull("Not a reference", surfaceTarget("c", Surface("d", SurfaceType.VAULT, "Notes"), catalog))
     }
 
     @Test
@@ -58,6 +58,19 @@ class SurfaceReferenceTest {
         rule.onNodeWithText("Helper").assertExists()
         rule.onNodeWithText("Open chat").performClick()
         assertEquals(route, opened)
+    }
+
+    /** A chat, vault or system monitor is hidden for now (desktop ce24ec454): a link to one says only that, without its name. */
+    @Test
+    fun aHiddenKindSaysOnlyThatItIsNotAvailable() {
+        rule.setHappyContent { SurfaceNotAvailable(onBack = {}) }
+        rule.node(SurfaceTags.NOT_AVAILABLE).assertExists()
+        rule.onNodeWithText("Not available").assertExists()
+        rule.onNodeWithText("This isn’t available in Happy right now.").assertExists()
+        assertEquals(false, SurfaceType.shown(SurfaceType.VAULT))
+        assertEquals(false, SurfaceType.shown(SurfaceType.CHAT))
+        assertEquals(false, SurfaceType.shown(SurfaceType.SYSTEM_MONITOR))
+        assertEquals(true, SurfaceType.shown(SurfaceType.ARTIFACT))
     }
 
     @Test

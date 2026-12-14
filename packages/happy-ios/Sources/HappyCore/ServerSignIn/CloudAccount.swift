@@ -248,9 +248,15 @@ public actor CloudAccount {
         backend.delete(KeychainItemQuery(service: "happy-ios:cloud-account", account: Data("account".utf8), generic: Data("account".utf8)))
     }
 
-    public func servers() async throws -> [CloudServer] {
-        struct Response: Decodable { let servers: [CloudServer] }
-        return try await call("GET", "/v1/servers", as: Response.self).servers
+    /// Who is signed in: `GET /v1/me`'s account, for an invite's sign-in's label.
+    public func me() async throws -> CloudMe {
+        struct Response: Decodable { let account: CloudMe }
+        return try await call("GET", "/v1/me", as: Response.self).account
+    }
+
+    /// `GET /v1/servers`, whole: the list, the waitlist's setting and the account.
+    public func home() async throws -> CloudHome {
+        try await call("GET", "/v1/servers", as: CloudHome.self)
     }
 
     public enum Availability: Equatable, Sendable { case available, taken, reserved, invalid }
@@ -263,42 +269,51 @@ public actor CloudAccount {
         switch answer.reason { case "taken": return .taken; case "reserved": return .reserved; default: return .invalid }
     }
 
+    /// Makes the server `name`; for one this account already made, that server.
     public func create(_ name: String) async throws -> CloudServer {
         struct Response: Decodable { let server: CloudServer }
         return try await call("POST", "/v1/servers", body: ["name": name], as: Response.self).server
     }
 
-    /// What `invite` offers, before it is taken.
-    public func preview(_ invite: CloudInvite) async throws -> CloudInvitePreview {
-        try await inviteCall("/v1/invites/preview", invite, as: CloudInvitePreview.self)
+    /// What `invite` offers, before it is taken and before anyone signs
+    /// in: `POST /v1/invites/preview` needs no session and gets none, so
+    /// the invite is shown first and the account's token goes only to the
+    /// accept.
+    public static func preview(_ invite: CloudInvite, http: any HTTPTransport = NoRedirectURLSessionTransport()) async throws -> CloudInvitePreview {
+        let response = try await http.send(HTTPRequest(method: "POST", url: URL(string: HappyCloud.api + "/v1/invites/preview")!,
+                                                       headers: ["Accept": "application/json", "Content-Type": "application/json"],
+                                                       body: try JSONEncoder().encode(["token": invite.token])))
+        guard (200..<300).contains(response.status) else { throw inviteRefusal(response, endsPass: false) }
+        guard let value = try? JSONDecoder().decode(CloudInvitePreview.self, from: response.body) else { throw CloudAccountError.invalidResponse }
+        return value
     }
 
     /// Takes `invite`: the account joins its server, which it returns.
     public func accept(_ invite: CloudInvite) async throws -> CloudServer {
         struct Response: Decodable { let server: CloudServer }
-        return try await inviteCall("/v1/invites/accept", invite, as: Response.self).server
-    }
-
-    private func inviteCall<T: Decodable>(_ path: String, _ invite: CloudInvite, as: T.Type) async throws -> T {
         let body = try JSONEncoder().encode(["token": invite.token])
-        let response = try await send("POST", url: URL(string: HappyCloud.api + path)!, body: body, refuse: Self.inviteRefusal)
-        guard let value = try? JSONDecoder().decode(T.self, from: response.body) else { throw CloudAccountError.invalidResponse }
-        return value
+        let response = try await send("POST", url: URL(string: HappyCloud.api + "/v1/invites/accept")!, body: body, refuse: { Self.inviteRefusal($0) })
+        guard let value = try? JSONDecoder().decode(Response.self, from: response.body) else { throw CloudAccountError.invalidResponse }
+        return value.server
     }
 
-    /// An invite refused, as a `CloudInviteError` when its `code` is one.
-    private static func inviteRefusal(_ response: HTTPResponse) -> any Error {
-        struct Failure: Decodable { let code: String?; let emailHint: String? }
+    /// An invite refused, as a `CloudInviteRefusal` when its `code` is
+    /// one, with the sentence beside it (`error`). A 401 is the session's
+    /// (`endsPass`), whatever it says.
+    private static func inviteRefusal(_ response: HTTPResponse, endsPass: Bool = true) -> any Error {
+        struct Failure: Decodable { let code: String?; let error: String?; let emailHint: String? }
         let failure = try? JSONDecoder().decode(Failure.self, from: response.body)
-        switch response.status == 401 ? nil : failure?.code {
-        case "invalid": return CloudInviteError.invalid
-        case "expired": return CloudInviteError.expired
-        case "revoked": return CloudInviteError.revoked
-        case "exhausted": return CloudInviteError.exhausted
-        case "accepted": return CloudInviteError.accepted
-        case "email_mismatch": return CloudInviteError.emailMismatch(hint: failure?.emailHint)
-        default: return refusal(response)
+        let reason: CloudInviteError? = switch response.status == 401 ? nil : failure?.code {
+        case "invalid": .invalid
+        case "expired": .expired
+        case "revoked": .revoked
+        case "exhausted": .exhausted
+        case "accepted": .accepted
+        case "email_mismatch": .emailMismatch(hint: failure?.emailHint)
+        default: nil
         }
+        guard let reason else { return refusal(response, endsPass: endsPass) }
+        return CloudInviteRefusal(reason, message: failure?.error)
     }
 
     /// A server image's bytes. Only from the API's origin: the session's
@@ -340,6 +355,19 @@ public actor CloudAccount {
         let response = try await send("POST", url: URL(string: HappyCloud.api + "/v1/servers/\(id)/token")!, body: Data("{}".utf8))
         let grant = OAuthGrant(refreshUrl: method.refreshUrl, clientId: method.clientId, resource: method.resource, audience: origin + "/")
         return try tokens.accept(response.body, previous: grant, typed: false)
+    }
+
+    /// Whether the account may use `server`, asked with a token for it
+    /// (`serverToken`; `CloudServer.Access.ask`), and that token, which
+    /// signs in to an active one. A token the server refuses is replaced
+    /// once.
+    public func admission(to server: CloudServer) async throws -> (access: CloudServer.Access, token: (OAuthAccess, OAuthGrant)) {
+        guard let origin = server.origin else { throw CloudAccountError.invalidResponse }
+        for _ in 0..<2 {
+            let token = try await serverToken(for: server)
+            if let access = try await CloudServer.Access.ask(origin, token: token.0.token, http: http) { return (access, token) }
+        }
+        throw CloudAccountError.refused(status: 401, code: "unauthorized", message: nil)
     }
 
     private func call<T: Decodable>(_ method: String, _ path: String, body: [String: String]? = nil, as: T.Type) async throws -> T {

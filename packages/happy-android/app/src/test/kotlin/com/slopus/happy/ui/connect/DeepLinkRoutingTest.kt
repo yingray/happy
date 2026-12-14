@@ -20,6 +20,12 @@ import com.slopus.happy.agent.AgentFeedRow
 import com.slopus.happy.agent.HappyLink
 import com.slopus.happy.agent.HappyReferenceKind
 import com.slopus.happy.connection.AgentConnection
+import com.slopus.happy.connection.CloudInvite
+import com.slopus.happy.connection.CloudInviteLink
+import com.slopus.happy.ui.connection.CloudEmailRoute
+import com.slopus.happy.ui.connection.CloudInviteRoute
+import com.slopus.happy.ui.connection.CloudInvites
+import com.slopus.happy.ui.connection.CloudRoute
 import com.slopus.happy.ui.HomeRoute
 import com.slopus.happy.ui.artifacts.ArtifactRoute
 import com.slopus.happy.ui.components.HappyDropdownMenu
@@ -109,6 +115,128 @@ class DeepLinkRoutingTest {
         DeepLinks.offer(parseDeepLink("happy://server")!!)
         assertAt<ServerRoute>()
         assertNull(DeepLinks.pending.value)
+    }
+
+    /**
+     * An invite link opens on its invite, signed out too (no
+     * [com.slopus.happy.ui.connection.LocalCloudConnect] here). Only a build
+     * without Happy Cloud drops it.
+     */
+    @Test
+    fun aCloudInviteOpensSignedOut() {
+        var cloudInvites by mutableStateOf(false)
+        rule.setContent {
+            nav = rememberNavController()
+            NavHost(nav, startDestination = StartRoute) {
+                composable<StartRoute> { Text("start") }
+                composable<CloudInviteRoute> { Text("invite") }
+            }
+            DeepLinkEffect(nav, signedIn = false, cloudInvites = cloudInvites)
+        }
+        val invite = CloudInvite("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde")
+        DeepLinks.offer(DeepLink.CloudServerInvite(invite))
+        assertAt<StartRoute>()
+        assertNull(DeepLinks.pending.value)
+        assertNull(CloudInvites.take())
+
+        cloudInvites = true
+        for (link in listOf("https://happybases.com/join#${invite.token}", "happy://cloud/join#${invite.token}")) {
+            DeepLinks.offer(parseDeepLink(link)!!)
+            assertAt<CloudInviteRoute>()
+            assertNull(DeepLinks.pending.value)
+            assertEquals(invite, CloudInvites.take())
+            nav.popBackStack()
+        }
+        // No usable token: the invite screen all the same, which says so.
+        DeepLinks.offer(parseDeepLink("happy://cloud/join#short")!!)
+        assertAt<CloudInviteRoute>()
+        assertEquals(CloudInviteLink.Malformed, CloudInvites.take())
+    }
+
+    /**
+     * `happy://cloud/servers` is Happy Cloud's to open, like its invites:
+     * with or without an account in the app, and with Settings' switch off
+     * (it only hides the ways in). It is taken once, and goes nowhere else:
+     * not Home, not a screen of the open account's. A build without Happy
+     * Cloud has no one to give it to, and drops it.
+     */
+    @Test
+    fun theCloudServersLinkIsHappyCloudsSignedInOrOut() {
+        var signedIn by mutableStateOf(false)
+        var offered by mutableStateOf(true)
+        var opened = 0
+        rule.setContent {
+            nav = rememberNavController()
+            NavHost(nav, startDestination = StartRoute) {
+                composable<StartRoute> { Text("start") }
+                composable<HomeRoute> { Text("home") }
+                composable<ServerRoute> { Text("another screen") }
+            }
+            DeepLinkEffect(nav, signedIn, onCloudServers = if (offered) ({ opened++ }) else null)
+        }
+        rule.runOnUiThread { nav.navigate(ServerRoute) }
+        for (account in listOf(false, true)) {
+            signedIn = account
+            rule.waitForIdle()
+            val before = opened
+            DeepLinks.offer(parseDeepLink("happy://cloud/servers?utm_source=join#x")!!)
+            rule.waitForIdle()
+            assertEquals("signed in $account", before + 1, opened)
+            assertNull(DeepLinks.pending.value)
+            assertAt<ServerRoute>()
+        }
+        offered = false
+        rule.waitForIdle()
+        DeepLinks.offer(parseDeepLink("happy://cloud/servers")!!)
+        rule.waitForIdle()
+        assertEquals(2, opened)
+        assertNull(DeepLinks.pending.value)
+        assertAt<ServerRoute>()
+    }
+
+    /**
+     * One invite screen: a second link while the first is up is handed to
+     * the same screen, and one that comes during the first's sign-in goes
+     * back to it over the sign-in, so no invite is left under it waiting to
+     * be accepted by that sign-in.
+     */
+    @Test
+    fun aSecondCloudInviteReplacesTheFirst() {
+        rule.setContent {
+            nav = rememberNavController()
+            NavHost(nav, startDestination = HomeRoute) {
+                composable<HomeRoute> { Text("home") }
+                composable<CloudInviteRoute> { Text("invite") }
+                composable<CloudRoute> { Text("sign in") }
+                composable<CloudEmailRoute> { Text("email") }
+            }
+            DeepLinkEffect(nav, signedIn = true, cloudInvites = true)
+        }
+        fun stack() = nav.currentBackStack.value.mapNotNull { it.destination.route?.substringAfterLast('.') }
+        val first = CloudInvite("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde")
+        val second = CloudInvite("ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210_-zyxwv")
+        DeepLinks.offer(DeepLink.CloudServerInvite(first))
+        assertAt<CloudInviteRoute>()
+        val screen = nav.currentBackStackEntry!!.id
+        assertEquals(first, CloudInvites.take())
+
+        DeepLinks.offer(DeepLink.CloudServerInvite(second))
+        assertAt<CloudInviteRoute>()
+        assertEquals("the same screen", screen, nav.currentBackStackEntry!!.id)
+        assertEquals(listOf("HomeRoute", "CloudInviteRoute"), stack())
+        assertEquals(second, CloudInvites.take())
+
+        // Signing in for the second, in the email step, when a third link comes.
+        rule.runOnUiThread {
+            nav.navigate(CloudRoute)
+            nav.navigate(CloudEmailRoute)
+        }
+        assertAt<CloudEmailRoute>()
+        DeepLinks.offer(DeepLink.CloudServerInvite(first))
+        assertAt<CloudInviteRoute>()
+        assertEquals("the same screen", screen, nav.currentBackStackEntry!!.id)
+        assertEquals(listOf("HomeRoute", "CloudInviteRoute"), stack())
+        assertEquals(first, CloudInvites.take())
     }
 
     @Test

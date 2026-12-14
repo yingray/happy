@@ -3,11 +3,21 @@ import HappyLayout
 import XCTest
 
 final class BrowserLayoutTests: XCTestCase {
+    func testSpaceBackAndUnobstructedContentInsets() {
+        let portrait = SpacePageLayout(width: 402, safe: .init(top: 62, bottom: 34), rightToLeft: false)
+        XCTAssertEqual(portrait.back, CGRect(x: 16, y: 70, width: 44, height: 44))
+        XCTAssertEqual(portrait.insets, LayoutInsets(top: 122, bottom: 34))
+        let landscape = SpacePageLayout(width: 874, safe: .init(top: -1, left: 42, bottom: 20, right: 62), rightToLeft: true)
+        XCTAssertEqual(landscape.back, CGRect(x: 752, y: 8, width: 44, height: 44))
+        XCTAssertEqual(landscape.insets, LayoutInsets(top: 60, left: 42, bottom: 20, right: 62))
+    }
     func testPageRunsUnderTheHeaderToTheBottomEdge() {
         let result = BrowserLayout(size: CGSize(width: 402, height: 874), top: 116)
         XCTAssertEqual(result.web, CGRect(x: 0, y: 0, width: 402, height: 874))
         XCTAssertEqual(result.failure, CGRect(x: 0, y: 0, width: 402, height: 874))
         XCTAssertEqual(result.progress, CGRect(x: 0, y: 116, width: 402, height: 2.5))
+        // The page is told the header covers its top; the home indicator is its own safe area.
+        XCTAssertEqual(result.obscured, LayoutInsets(top: 116))
     }
 
     func testLandscapeAndTheHeaderNeverMoveThePage() {
@@ -19,6 +29,9 @@ final class BrowserLayoutTests: XCTestCase {
         XCTAssertEqual(bare.web, CGRect(x: 0, y: 0, width: 402, height: 874))
         XCTAssertEqual(bare.progress, CGRect(x: 0, y: 0, width: 402, height: 2.5))
         XCTAssertEqual(BrowserLayout(size: CGSize(width: 100, height: 50), top: 80).progress, CGRect(x: 0, y: 50, width: 100, height: 2.5))
+        XCTAssertEqual(landscape.obscured, LayoutInsets(top: 68))
+        XCTAssertEqual(bare.obscured, LayoutInsets())
+        XCTAssertEqual(BrowserLayout(size: CGSize(width: 100, height: 50), top: 80).obscured, LayoutInsets(top: 50))
     }
 
     func testProgressFill() {

@@ -40,9 +40,6 @@ import com.slopus.happy.ui.changelog.ChangelogTags
 import com.slopus.happy.ui.chat.MessageCallbacks
 import com.slopus.happy.ui.chat.MessageView
 import com.slopus.happy.ui.chat.userMessageBubblePalette
-import com.slopus.happy.ui.connection.PlaceRead
-import com.slopus.happy.ui.connection.SurfaceBody
-import com.slopus.happy.ui.connection.SurfaceScreen
 import com.slopus.happy.ui.onboarding.DESKTOP_URL
 import com.slopus.happy.ui.onboarding.LinkComputerContent
 import com.slopus.happy.ui.onboarding.OnboardingContentTags
@@ -251,17 +248,6 @@ class LinksTest {
         assertTrue(calls.taps.isEmpty())
     }
 
-    @Test fun surfaceDocumentLinks() {
-        val calls = Calls()
-        rule.setHappyContent {
-            ProvideLinks(opener(calls)) {
-                SurfaceScreen("Plan", PlaceRead.Ready(SurfaceBody.Document("[example link here](https://example.com/page) and more")), {}, {}, {})
-            }
-        }
-        assertLinkSite({ rule.node(MarkdownTags.TEXT) }, url, calls)
-        assertEquals(listOf(url), calls.taps)
-    }
-
     @Test fun legacyChatMessageLinks() {
         val calls = Calls()
         val row = ChatRow.AgentText(ChatMessage.AgentText("m1", 1L, "x"), blocks)
@@ -314,26 +300,28 @@ class LinksTest {
         assertEquals(listOf(SettingsSpec.GITHUB_URL), opened)
     }
 
-    @Test fun agentLinksBrowseInTheAppAndHandOtherSchemesToTheSystem() {
+    @Test fun agentLinksOpenWebPagesOnThePhoneAndLoopbackThroughTheAgent() {
         val browsed = mutableListOf<String>()
-        val opener = LinkOpener.agent(ApplicationProvider.getApplicationContext(), "Studio") { browsed += it }
+        val opener = LinkOpener.agent(ApplicationProvider.getApplicationContext(), "Studio", dark = false) { browsed += it }
+        val shadow = org.robolectric.Shadows.shadowOf(ApplicationProvider.getApplicationContext<android.app.Application>())
         opener.open(url)
-        opener.openInApp("http://localhost:3000/")
+        assertEquals(url, shadow.nextStartedActivity?.dataString)
+        opener.open("http://localhost:3000/")
+        opener.openInApp(url)
+        assertEquals(listOf("http://localhost:3000/", url), browsed)
         opener.open("mailto:someone@example.com")
-        assertEquals(listOf(url, "http://localhost:3000/"), browsed)
-        val started = org.robolectric.Shadows.shadowOf(ApplicationProvider.getApplicationContext<android.app.Application>()).nextStartedActivity
-        assertEquals("mailto:someone@example.com", started?.dataString)
+        assertEquals("mailto:someone@example.com", shadow.nextStartedActivity?.dataString)
         assertTrue(opener.proxied)
     }
 
     @Test fun agentLinksTheAppOpensItselfGoNowhereElse() {
         val browsed = mutableListOf<String>()
         val app = mutableListOf<String>()
-        val opener = LinkOpener.agent(ApplicationProvider.getApplicationContext(), "Studio", app = { url -> url.startsWith("happy://").also { if (it) app += url } }) { browsed += it }
+        val opener = LinkOpener.agent(ApplicationProvider.getApplicationContext(), "Studio", dark = false, app = { url -> url.startsWith("happy://").also { if (it) app += url } }) { browsed += it }
         opener.open("happy://artifacts/r1")
-        opener.open(url)
+        opener.open("http://127.0.0.1:5173/")
         assertEquals(listOf("happy://artifacts/r1"), app)
-        assertEquals(listOf(url), browsed)
+        assertEquals(listOf("http://127.0.0.1:5173/"), browsed)
         assertEquals(null, org.robolectric.Shadows.shadowOf(ApplicationProvider.getApplicationContext<android.app.Application>()).nextStartedActivity)
     }
 

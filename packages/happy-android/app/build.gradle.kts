@@ -63,18 +63,13 @@ val happyCloudApi = providers.environmentVariable("HAPPY_CLOUD_API").orNull?.tak
     ?: "https://api.$happyCloudBase"
 
 // Happy Cloud's web app, where a server's settings the phone has no page for
-// are (<name>.WEB/#/settings/<page>). HAPPY_CLOUD_WEB or -Phappy.cloudWeb points
-// a build at another one.
+// are (<name>.WEB/settings/<page>), and whose /join is where invite links
+// live (https://WEB/join#<token>), which every build claims (the main
+// manifest's MainActivity). HAPPY_CLOUD_WEB or -Phappy.cloudWeb points a build
+// at another one.
 val happyCloudWeb = providers.environmentVariable("HAPPY_CLOUD_WEB").orNull?.takeIf { it.isNotBlank() }
     ?: providers.gradleProperty("happy.cloudWeb").orNull?.takeIf { it.isNotBlank() }
     ?: "happybases.com"
-
-// Happy Cloud's invite links (https://INVITE/#<token>), which open the app in
-// the builds that offer Happy Cloud (src/debug and src/preview's intent filter).
-// HAPPY_CLOUD_INVITE or -Phappy.cloudInvite points a build at another host.
-val happyCloudInvite = providers.environmentVariable("HAPPY_CLOUD_INVITE").orNull?.takeIf { it.isNotBlank() }
-    ?: providers.gradleProperty("happy.cloudInvite").orNull?.takeIf { it.isNotBlank() }
-    ?: "join.happy.engineering"
 
 // Sign in with Google for the Happy Cloud account: the accounts service's web
 // OAuth client (project happy-coder-9fe36), which Google's ID tokens are issued
@@ -109,7 +104,7 @@ val postHogKey = providers.environmentVariable("EXPO_PUBLIC_POSTHOG_API_KEY").or
 // release time by scripts/native-version.cjs (see AGENTS.md, "Versions and
 // signing"). Store builds must provide a versionCode above the last published
 // build; local builds default to 1.
-val defaultVersionName = "2026.11.1"
+val defaultVersionName = "2026.12.5"
 val versionNameValue = providers.environmentVariable("HAPPY_VERSION_NAME").orNull
     ?: providers.gradleProperty("happy.versionName").orNull
     ?: defaultVersionName
@@ -161,15 +156,10 @@ android {
         buildConfigField("String", "HAPPY_CLOUD_ACCOUNTS", groovy.json.JsonOutput.toJson(happyCloudAccounts))
         buildConfigField("String", "HAPPY_CLOUD_API", groovy.json.JsonOutput.toJson(happyCloudApi))
         buildConfigField("String", "HAPPY_CLOUD_WEB", groovy.json.JsonOutput.toJson(happyCloudWeb))
-        buildConfigField("String", "HAPPY_CLOUD_INVITE", groovy.json.JsonOutput.toJson(happyCloudInvite))
-        manifestPlaceholders["happyCloudInviteHost"] = happyCloudInvite
         manifestPlaceholders["happyCloudWebHost"] = happyCloudWeb
         buildConfigField("String", "GOOGLE_SERVER_CLIENT_ID", groovy.json.JsonOutput.toJson(happyCloudGoogleClientId))
         buildConfigField("String", "REVENUE_CAT_GOOGLE_KEY", groovy.json.JsonOutput.toJson(revenueCatGoogleKey))
         buildConfigField("String", "POSTHOG_KEY", groovy.json.JsonOutput.toJson(postHogKey))
-        // Existing relay voice agent, retained for compatibility with installed clients.
-        val voiceAgentId = "agent_6701k211syvvegba4kt7m68nxjmw"
-        buildConfigField("String", "ELEVENLABS_AGENT_ID", "\"$voiceAgentId\"")
         buildConfigField("String", "CALL_AGENT_ID", callAgentId?.let { groovy.json.JsonOutput.toJson(it.trim()) } ?: "null")
         buildConfigField("String", "BUILD_COMMIT_SHA", buildCommitSha?.let { "\"$it\"" } ?: "null")
         buildConfigField("String", "BUILD_COMMIT_TIMESTAMP", buildCommitTimestamp?.let { "\"$it\"" } ?: "null")
@@ -258,6 +248,10 @@ android {
             excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
     }
+
+    // Happy Cloud's connect flow is one Lean model for every client (packages/happy-cloud-flow): its
+    // vectors are read where the model writes them, never copied here (CloudFlowVectorsTest).
+    sourceSets.getByName("test").resources.srcDir("../../happy-cloud-flow/vectors")
 
     testOptions {
         unitTests {
@@ -435,8 +429,10 @@ abstract class VerifyReleaseKeeps : DefaultTask() {
 
         val xml = manifest.get().asFile.readText()
         val kept = seedLines.filter { ':' !in it }.toSet()
+        // An activity-alias names no class of its own: its targetActivity is the activity.
+        val aliases = Regex("""<activity-alias\s[^>]*?android:name="([^"]+)"""").findAll(xml).map { it.groupValues[1] }.toSet()
         Regex("""android:name="(com\.slopus\.happy\.[\w.]+)"""").findAll(xml).map { it.groupValues[1] }.toSet()
-            .filter { it !in kept }
+            .filter { it !in kept && it !in aliases }
             .forEach { problems += "manifest component $it is not kept by R8" }
         // The element: its opening tag alone when self-closed, else up to its closing tag.
         fun component(tag: String, name: String): String? {
@@ -529,7 +525,6 @@ dependencies {
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services.auth)
     implementation(libs.googleid)
-    implementation(libs.androidx.swiperefreshlayout)
 
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
@@ -554,17 +549,17 @@ dependencies {
     implementation(libs.zxing.core)
     implementation(libs.tailcat)
 
-    // The review ask (utils/requestReview.ts): expo-store-review's Play in-app review.
-    implementation(libs.play.review)
 
     // Push (AGENTS.md "Push"): FCM, configured from google-services.json when it is there.
     implementation(libs.firebase.messaging)
     implementation(libs.coil.compose)
     implementation(libs.lottie.compose)
+    implementation(libs.ratex.android)
     implementation(libs.coil.network.okhttp)
     // Animated covers in Feed posts (AnimatedImageDecoder, API 28+), asked for per request.
     implementation(libs.coil.gif)
     implementation(libs.play.billing)
+    implementation(libs.play.review)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

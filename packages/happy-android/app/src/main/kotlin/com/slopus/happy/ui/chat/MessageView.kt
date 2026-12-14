@@ -189,6 +189,8 @@ fun MessageView(row: ChatRow, bubble: BubblePalette, callbacks: MessageCallbacks
  * 10, a 1 divider border, at 0.65. Long press opens the Copy menu
  * ([LongPressCopyable]). [attachments] (a conversation's photos) go under
  * the body, above the status line, and are not dimmed while pending.
+ * A message between people ([peer]) stands in its run as [PeerSpec] says,
+ * its author's name inside the bubble and never over it.
  */
 @Composable
 fun UserMessage(
@@ -208,12 +210,19 @@ fun UserMessage(
     /** Tapping the bubble does this instead, said as [tapLabel]: a long message opens or is cut back. */
     onTap: (() -> Unit)? = null,
     tapLabel: String? = null,
+    menuExtras: List<CopyMenuAction> = emptyList(),
+    /** A message between people (a channel, a DM): how it stands in its run ([PeerSpec]). */
+    peer: PeerBubble? = null,
+    /** Files the message carries, inside the bubble over its words. */
+    cards: (@Composable () -> Unit)? = null,
 ) {
     val message = row.message
     val colors = HappyTheme.colors
     val chat = ChatTheme.colors
     val fromOther = message.isOtherParticipant
     val delivery = row.delivery.takeIf { !fromOther }
+    val deleted = peer?.deleted == true
+    val mediaOnly = peer?.mediaOnly == true
     // An own bubble's mark says it is on its way: no dimming, no "Sending…".
     val showPending = delivery == null &&
         rememberPendingStatusVisible(message.pending, message.meta?.queuedWhileBusy == true, message.createdAt)
@@ -231,7 +240,7 @@ fun UserMessage(
         else -> ""
     }
     val hairline = with(LocalDensity.current) { 1f.toDp() }
-    val bubbleShape = RoundedCornerShape(MessageSpec.bubbleRadius)
+    val bubbleShape = peer?.shape ?: RoundedCornerShape(MessageSpec.bubbleRadius)
     // Held, it lifts over the chat (iOS 8c2a92172); its words are laid out again there to select.
     val lift = rememberLiftSource(row.key)
     val haptics = LocalHapticFeedback.current
@@ -246,9 +255,12 @@ fun UserMessage(
             modifier = Modifier
                 .padding(bottom = marginBottom)
                 .then(if (selectable) Modifier else Modifier.testTag(MessageTags.USER_BUBBLE))
+                // Between people a bubble has its depth and no outline, and is only so wide ([PeerSpec]).
+                .then(if (peer != null) Modifier.peerWidth(peer.maxWidth) else Modifier)
+                .then(if (peer != null) Modifier.peerDepth(bubbleShape, colors.dark) else Modifier)
                 .clip(bubbleShape)
                 .background(bubble.background)
-                .border(hairline, bubble.border, bubbleShape)
+                .then(if (peer != null) Modifier else Modifier.border(hairline, bubble.border, bubbleShape))
                 .then(
                     if ((onTap ?: onRetry) != null && !selectable) {
                         Modifier.combinedClickable(
@@ -262,33 +274,96 @@ fun UserMessage(
                         Modifier
                     },
                 )
-                .padding(horizontal = MessageSpec.bubblePaddingHorizontal, vertical = MessageSpec.bubblePaddingVertical),
+                .then(
+                    if (peer != null) Modifier.peerPadding()
+                    else Modifier.padding(horizontal = MessageSpec.bubblePaddingHorizontal, vertical = MessageSpec.bubblePaddingVertical),
+                ),
         ) {
-            val words = @Composable { if (body != null && !selectable) body(blocks) else MarkdownView(blocks, onOptionPress = callbacks.onOptionPress) }
-            if (foot && delivery != null) {
+            com.slopus.happy.ui.theme.WithHappyColors(if (bubble.filled) com.slopus.happy.ui.theme.OnFillColors else colors) {
+            val colors = HappyTheme.colors
+            // The foot stacks these: the name, the files, the words.
+            val words = @Composable {
+                val name = peer?.name
+                if (name != null && !selectable) PeerName(name, peer.nameColor, tight = deleted || cards == null && blocks.firstOrNull() is com.slopus.happy.chat.markdown.MarkdownBlock.Text, onOpen = peer.onOpen)
+                if (cards != null && !selectable) cards()
+                when {
+                    deleted -> PeerDeleted()
+                    blocks.isEmpty() && cards != null -> {}
+                    body != null && !selectable -> body(blocks)
+                    else -> MarkdownView(blocks, onOptionPress = callbacks.onOptionPress)
+                }
+            }
+            if (foot && (delivery != null || peer != null)) {
                 val slot = remember { TrailingSlot() }
-                val time = rememberMessageTime(row.time ?: message.createdAt)
+                val time = peerTime(rememberMessageTime(row.time ?: message.createdAt), peer)
                 // A message just sent flies here from the composer (SendFlight); a conversation's words say where themselves.
                 val flight = com.slopus.happy.ui.conversation.LocalSendFlight.current
                 val lands = if (flight != null && body == null) Modifier.onPlaced { flight.place(row.key, it, prose = null) } else Modifier
-                BubbleFoot(slot, status = { DisableSelection { MessageStatus(time, delivery, colors.textSecondary, deliveryScale()) } }, modifier = if (selectable) Modifier else lands) {
+                // Between people the bubble has none of a paragraph's margins: its words start and end at its padding.
+                val paragraph = com.slopus.happy.chat.markdown.MarkdownBlock.Text::class
+                val named = peer?.name != null && !selectable
+                val carded = cards != null && !selectable
+                val trimTop = if (peer != null && !named && (deleted || !carded && paragraph.isInstance(blocks.firstOrNull()))) MarkdownSpec.textMarginTop else 0.dp
+                val trimBottom = if (peer != null && (deleted || onTap == null && paragraph.isInstance(blocks.lastOrNull()))) MarkdownSpec.textMarginBottom else 0.dp
+                val ink = if (bubble.filled) Color.White.copy(alpha = PeerSpec.OWN_TIME) else colors.textSecondary
+                BubbleFoot(
+                    slot,
+                    status = {
+                        val before = if (peer != null) PeerSpec.timeGap else DeliverySpec.gap
+                        DisableSelection { if (delivery != null) MessageStatus(time, delivery, ink, deliveryScale(), before = before) else PeerTime(time, ink, before = before) }
+                    },
+                    modifier = if (selectable) Modifier else lands,
+                    trimTop = trimTop,
+                    trimBottom = trimBottom,
+                    foot = if (peer != null) PeerSpec.footBaseline else null,
+                    end = if (peer != null && delivery != null) PeerSpec.markInset else 0.dp,
+                ) {
                     CompositionLocalProvider(LocalTrailingSlot provides slot) { words() }
                 }
             } else {
                 words()
             }
+            }
         }
     }
 
-    Column(
-        modifier = modifier
-            .testTag(MessageTags.USER)
-            .fillMaxWidth()
-            .padding(horizontal = MessageSpec.userPaddingHorizontal)
-            .padding(top = MessageSpec.userPaddingTop),
-        horizontalAlignment = alignment,
-    ) {
-        if (fromOther) {
+    // Between people, the rows of a run sit close and the runs apart; the face stands beside the run's last, foot to foot.
+    val frame: @Composable (@Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) -> Unit = { content ->
+        Column(
+            modifier = modifier
+                .testTag(MessageTags.USER)
+                .fillMaxWidth()
+                .then(
+                    when {
+                        peer == null -> Modifier.padding(horizontal = MessageSpec.userPaddingHorizontal).padding(top = MessageSpec.userPaddingTop)
+                        // Each row has its gap above it and none under: no gap is counted twice.
+                        else -> Modifier.padding(
+                            // The reader's own end on one line everywhere, [PeerSpec.far] in; another's start where their side is.
+                            start = when {
+                                peer.own -> PeerSpec.far
+                                !peer.named -> PeerSpec.sideDirect
+                                else -> PeerSpec.lane
+                            },
+                            end = PeerSpec.far,
+                            top = if (peer.startsRun) PeerSpec.runGap else PeerSpec.lineGap,
+                        )
+                    },
+                ),
+            horizontalAlignment = alignment,
+        ) {
+            if (peer?.faced == true) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Box(Modifier.size(PeerSpec.face).opensPerson(peer.onOpen.takeIf { peer.face != null }).testTag(PeerTags.FACE_SLOT)) { peer.face?.invoke() }
+                    Spacer(Modifier.size(PeerSpec.faceGap))
+                    Column(Modifier.weight(1f), horizontalAlignment = alignment, content = content)
+                }
+            } else {
+                content()
+            }
+        }
+    }
+    frame {
+        if (fromOther && peer == null) {
             Text(
                 text = message.author?.name.orEmpty(),
                 style = MessageSpec.author,
@@ -310,7 +385,7 @@ fun UserMessage(
         val menuActions = listOfNotNull(
             onRetry?.let { CopyMenuAction(retryLabel, Ionicon.RefreshOutline, MessageTags.USER_RETRY, it) },
             onDiscard?.let { CopyMenuAction(discardLabel, Ionicon.TrashOutline, MessageTags.USER_DISCARD, it) },
-        )
+        ) + menuExtras
         val selectable: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = alignment) {
                 if (liftBlocks != null) Bubble(liftBlocks, 0.dp, foot = true, selectable = true) else Text(copyText, style = MessageSpec.author, color = colors.text)
@@ -333,7 +408,7 @@ fun UserMessage(
             horizontalAlignment = alignment,
         ) {
             when (val display = row.display) {
-                is UserDisplay.Text -> Bubble(display.blocks, MessageSpec.bubbleMarginBottom, foot = true)
+                is UserDisplay.Text -> if (!mediaOnly) Bubble(display.blocks, if (peer != null) 0.dp else MessageSpec.bubbleMarginBottom, foot = true)
                 is UserDisplay.Goal -> {
                     Bubble(display.blocks, MessageSpec.bubbleMarginBottomAnnotated, foot = true)
                     Row(
@@ -361,14 +436,17 @@ fun UserMessage(
                             .border(1.dp, colors.divider, chipShape)
                             .padding(horizontal = MessageSpec.chipPaddingHorizontal, vertical = MessageSpec.chipPaddingVertical),
                     ) {
-                        Text("/${display.commandName}", style = MessageSpec.chipText, color = colors.input.text)
+                        Text("/${display.commandName}", style = MessageSpec.chipText, color = if (bubble.filled) Color.White else colors.input.text)
                     }
                 }
             }
+            if (mediaOnly) attachments?.invoke()
         }
-        attachments?.invoke()
+        if (!mediaOnly) attachments?.invoke()
         val failed = row.failedLocalId
-        if (!statusLine) {
+        if (peer != null) {
+            // The run's spacing is the row's own.
+        } else if (!statusLine) {
             Spacer(Modifier.height(MessageSpec.statusMarginBottom))
         } else if (failed == null) {
             StatusLine(statusText, if (message.sendError != null) colors.textDestructive else chat.agentEventText)

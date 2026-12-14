@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.slopus.happy.MainActivity
@@ -61,6 +62,8 @@ private val SESSION_IN_URL = Regex("(?:^|/)session/([^/?#]+)")
 object NotificationChannels {
     const val DEFAULT = "default"
     const val MESSAGES = "messages"
+    /** Messages from people (channels and DMs), with their own sound ([com.slopus.happy.messaging.HumanSound]): the server's messaging pushes name it. */
+    const val HUMANS = "humans"
     private val VIBRATION = longArrayOf(0, 250, 250, 250)
     private const val LIGHT = 0xFF231F7C.toInt()
 
@@ -77,6 +80,13 @@ object NotificationChannels {
             channel.lightColor = LIGHT
             manager.createNotificationChannel(channel)
         }
+        manager.createNotificationChannel(
+            NotificationChannel(HUMANS, context.getString(R.string.notification_channel_humans), NotificationManager.IMPORTANCE_HIGH).apply {
+                vibrationPattern = VIBRATION
+                lightColor = LIGHT
+                setSound(com.slopus.happy.messaging.HumanSound.uri(context), com.slopus.happy.messaging.HumanSound.attributes)
+            },
+        )
     }
 }
 
@@ -126,11 +136,11 @@ fun pushTapIntent(context: Context, sessionId: String?): Intent =
  * tag.
  */
 fun presentPush(context: Context, push: RemotePush) {
-    if (CloudPushNotification.owns(push.body)) return
+    if (CloudPushNotification.owns(push.body) || CloudLinkPush.owns(push.body)) return
     presentNotification(context, push, pushTapIntent(context, push.sessionId))
 }
 
-internal fun presentNotification(context: Context, push: RemotePush, intent: Intent) {
+internal fun presentNotification(context: Context, push: RemotePush, intent: Intent, extras: Bundle? = null) {
     val manager = NotificationManagerCompat.from(context)
     if (!manager.areNotificationsEnabled()) return
     NotificationChannels.create(context)
@@ -149,8 +159,10 @@ internal fun presentNotification(context: Context, push: RemotePush, intent: Int
         .setStyle(NotificationCompat.BigTextStyle().bigText(push.message))
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
-        .setSilent(isAppInForeground())
+        // A person's message is heard unless Message sound is off; in the foreground the app plays it itself.
+        .setSilent(isAppInForeground() || channel == NotificationChannels.HUMANS && !com.slopus.happy.config.MessageSoundSetting.isOn(context))
         .setContentIntent(tap)
+        .apply { extras?.let(::addExtras) }
         .build()
     try {
         manager.notify(push.tag, 0, notification)

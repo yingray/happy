@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="billing_title">Fatturazione</string>
+    <string name="billing_reading">Caricamento pagamenti…</string>
+    <string name="billing_refused">Non hai il permesso di gestire la fatturazione qui.</string>
+    <string name="billing_credit">Credito</string>
+    <string name="billing_balance">Saldo</string>
+    <string name="billing_no_credit">Nessun credito</string>
+    <string name="billing_available">%1$s disponibili</string>
+    <string name="billing_available_held">%1$s disponibili · %2$s riservati al lavoro in corso</string>
+    <string name="billing_pending">%1$s in arrivo da Stripe</string>
+    <string name="billing_cap">Limite di spesa mensile</string>
+    <string name="billing_cap_row">Limite</string>
+    <string name="billing_no_cap">Nessun limite</string>
+    <string name="billing_cap_spent">%1$s di %2$s spesi questo mese</string>
+    <string name="billing_spent">%1$s spesi questo mese</string>
+    <string name="billing_activity">Attività</string>
+    <string name="billing_nothing_yet">Ancora niente</string>
+    <string name="billing_nothing_yet_detail">Qui compaiono le ricariche e ciò che spendono gli agenti.</string>
+    <string name="billing_show_older">Mostra precedenti</string>
+    <string name="billing_balance_after">Saldo %1$s</string>
+    <string name="billing_entry_top_up">Ricarica</string>
+    <string name="billing_entry_charge">Lavoro degli agenti</string>
+    <string name="billing_entry_refund">Rimborso</string>
+    <string name="billing_entry_adjustment">Rettifica</string>
+    <string name="billing_entry_other">Movimento</string>
+    <string name="billing_actor_operator">Operatore</string>
+    <string name="billing_actor_agent">Un agente</string>
+    <string name="billing_actor_member">Un membro</string>
+</resources>

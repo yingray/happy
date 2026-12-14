@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="billing_title">請求</string>
+    <string name="billing_reading">支払い情報を読み込み中…</string>
+    <string name="billing_refused">ここで請求を管理する権限がありません。</string>
+    <string name="billing_credit">クレジット</string>
+    <string name="billing_balance">残高</string>
+    <string name="billing_no_credit">クレジットはまだありません</string>
+    <string name="billing_available">%1$s 利用可能</string>
+    <string name="billing_available_held">%1$s 利用可能 · %2$s は進行中の作業用に確保</string>
+    <string name="billing_pending">%1$s を Stripe から処理中</string>
+    <string name="billing_cap">月間の支出上限</string>
+    <string name="billing_cap_row">上限</string>
+    <string name="billing_no_cap">上限なし</string>
+    <string name="billing_cap_spent">今月 %2$s のうち %1$s を使用</string>
+    <string name="billing_spent">今月 %1$s を使用</string>
+    <string name="billing_activity">アクティビティ</string>
+    <string name="billing_nothing_yet">まだありません</string>
+    <string name="billing_nothing_yet_detail">チャージとエージェントの支出がここに表示されます。</string>
+    <string name="billing_show_older">以前のものを表示</string>
+    <string name="billing_balance_after">残高 %1$s</string>
+    <string name="billing_entry_top_up">チャージ</string>
+    <string name="billing_entry_charge">エージェントの作業</string>
+    <string name="billing_entry_refund">返金</string>
+    <string name="billing_entry_adjustment">調整</string>
+    <string name="billing_entry_other">記録</string>
+    <string name="billing_actor_operator">オペレーター</string>
+    <string name="billing_actor_agent">エージェント</string>
+    <string name="billing_actor_member">メンバー</string>
+</resources>

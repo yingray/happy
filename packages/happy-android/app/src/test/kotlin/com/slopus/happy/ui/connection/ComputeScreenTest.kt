@@ -197,6 +197,27 @@ class ComputeScreenTest {
     }
 
     @Test
+    fun anUnlimitedComputerCountsItsAgentsAndIsNeverFull() {
+        val unlimited = shared.copy(concurrency = null, maxConcurrency = null)
+        rule.setHappyContent { ComputeScreen(loaded(unlimited), ComputeRole.Manage, ComputePending(), null, ComputeActions(), {}) }
+        rule.onNodeWithText("2 agents").assertExists()
+        rule.onNodeWithText("Online").assertExists()
+        rule.onAllNodesWithText("Full").assertCountEquals(0)
+    }
+
+    @Test
+    fun anUnlimitedComputerSaysSoInPlaceOfAStepper() {
+        val unlimited = mine.copy(concurrency = null, maxConcurrency = null)
+        rule.setHappyContent { ComputerScreen(loaded(unlimited), "n4", ComputeRole.Use, ComputerPending(), null, ComputerActions(), {}) }
+        rule.onNodeWithText("1 AGENT").assertExists()
+        rule.onNodeWithTag(ComputeTags.remove("a5")).assertExists()
+        rule.onNodeWithText("Unlimited").performScrollTo().assertExists()
+        rule.onNodeWithText("This computer takes any number of agents at the same time.").assertExists()
+        rule.onAllNodesWithTag(ComputeTags.MORE).assertCountEquals(0)
+        rule.onAllNodesWithTag(ComputeTags.FEWER).assertCountEquals(0)
+    }
+
+    @Test
     fun anUnavailableBoundarySaysWhyAndWhatStillRuns() {
         rule.setHappyContent { ComputerScreen(loaded(full), "n3", ComputeRole.Manage, ComputerPending(), null, ComputerActions(), {}) }
         rule.onNodeWithTag(ComputeTags.BOUNDARY).assertExists()
@@ -230,7 +251,7 @@ class ComputeScreenTest {
         rule.onNodeWithTag(ComputeTags.access(ComputeAccess.Private)).assertIsEnabled()
         rule.onNodeWithText("Add a computer").assertExists()
         rule.onNodeWithText("Just for you. Only your agents can join, and you approve each one.").assertExists()
-        rule.onNodeWithText("Shared computers need admin permission. You can add a private computer of your own.").assertExists()
+        rule.onNodeWithText("Shared computers need permission to manage computers. You can add a private computer of your own.").assertExists()
         rule.onNodeWithTag(ComputeTags.access(ComputeAccess.Shared)).performClick()
         assertEquals(0, changes)
         rule.onNodeWithTag(ComputeTags.CONCURRENCY).assertExists()
@@ -294,7 +315,7 @@ class ComputeScreenTest {
     @Test
     fun everyPublishedSystemGetsItsCommand() {
         rule.setHappyContent { ComputerAddScreen(install(ComputeAccess.Shared, setOf(ComputeSystem.Linux, ComputeSystem.MacOS, ComputeSystem.Windows), notice = null), ComputeRole.Manage, {}, {}, {}) }
-        rule.onNodeWithText("Run this on the computer your team's agents will use", substring = true).assertExists()
+        rule.onNodeWithText("Run this on the computer the server's agents will use", substring = true).assertExists()
         rule.onNodeWithText("MACOS AND LINUX").assertExists()
         rule.onNodeWithText("WINDOWS (POWERSHELL)").performScrollTo().assertExists()
         rule.onNodeWithTag(ComputeTags.command("windows")).assertTextEquals("irm https://get.example/install.ps1 | iex")

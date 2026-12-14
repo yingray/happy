@@ -4,6 +4,13 @@
   packages/happy-i18n/translations/es.json (es). Do not edit.
 -->
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation,UnusedQuantity,UnusedResources,Typos,PluralsCandidate,StringFormatCount,ImpliedQuantity">
+    <string name="cloud_settings_secrets">Secretos</string>
+    <string name="cloud_settings_no_secrets">No hay secretos que mostrar</string>
+    <string name="cloud_settings_load_failed">No se pudo cargar la lista</string>
+    <string name="cloud_settings_owner_team">Servidor</string>
+    <string name="cloud_settings_owner_mine">Mis secretos</string>
+    <string name="cloud_settings_owner_agent">Agente</string>
+
     <string name="voice_status_bar_tap_to_end">toca para finalizar</string>
     <string name="voice_status_bar_connecting">Conectando…</string>
     <string name="voice_status_bar_error">Error de conexión</string>
@@ -222,6 +229,8 @@
     <string name="image_upload_limit_message">Puedes adjuntar hasta %1$d imágenes por mensaje.</string>
     <string name="image_upload_file_too_large_title">Archivo demasiado grande</string>
     <string name="image_upload_file_too_large_message">\"%1$s\" supera el límite de %2$dMB y no se añadió.</string>
+    <string name="image_upload_files_at_most">Los archivos pueden ocupar como máximo %1$d MB.</string>
+    <string name="image_upload_photos_at_most">Las fotos pueden ocupar como máximo %1$d MB.</string>
     <string name="image_upload_upload_failed_title">Error al subir</string>
     <plurals name="image_upload_upload_failed_message">
         <item quantity="one">No se pudo subir una imagen y no se envió.</item>

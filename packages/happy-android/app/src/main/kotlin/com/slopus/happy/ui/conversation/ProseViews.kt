@@ -78,6 +78,7 @@ import com.slopus.happy.chat.markdown.MarkdownBlock
 import com.slopus.happy.conversation.ConversationRow
 import com.slopus.happy.ui.browser.Link
 import com.slopus.happy.ui.browser.linkAt
+import com.slopus.happy.ui.browser.person
 import com.slopus.happy.ui.browser.webLinkGestures
 import com.slopus.happy.ui.chat.AgentSelectable
 import com.slopus.happy.ui.chat.LocalBusyLinks
@@ -189,11 +190,15 @@ private fun DrawnProse(prose: Prose, segment: DrawnSegment, index: Int, fill: Bo
     // Set in measure, read in draw and in hit tests: the stale layout's scale.
     val scale = remember { FloatArray(1) { 1f } }
     val handler = LocalUriHandler.current
-    val semantics = remember(segment, handler) {
-        val links = segment.texts.flatMap { text -> text.getLinkAnnotations(0, text.length).map { text.substring(it.start, it.end) to it.item } }
+    val person = com.slopus.happy.ui.browser.LocalPersonOpener.current
+    val semantics = remember(segment, handler, person) {
+        val links = segment.texts.flatMap { text -> text.getLinkAnnotations(0, text.length).map { text.substring(it.start, it.end) to Link(it.item) } }
+            .filter { (_, link) -> link.person() == null || person != null }
         Modifier.semantics {
             this[SemanticsProperties.Text] = segment.texts
-            if (links.isNotEmpty()) customActions = links.map { (words, link) -> CustomAccessibilityAction(words) { Link(link).activate(handler); true } }
+            if (links.isNotEmpty()) customActions = links.map { (words, link) ->
+                CustomAccessibilityAction(words) { link.person()?.let { person?.invoke(it) } ?: link.activate(handler); true }
+            }
         }
     }
     val unscaled = { width: Float -> width / scale[0] }
@@ -210,7 +215,7 @@ private fun DrawnProse(prose: Prose, segment: DrawnSegment, index: Int, fill: Bo
     val measure = remember(segment, prose.available, fill, rtl, density) {
         MeasurePolicy { _, constraints ->
             val width = if (constraints.hasBoundedWidth) constraints.maxWidth else prose.available
-            if (width != prose.available) typesetter.reportColumn(width + 2 * prose.source.kind.inset(prose.geometry), density, rtl)
+            if (width != prose.available && prose.source.kind.reportsColumn) typesetter.reportColumn(width + prose.source.kind.margins(prose.geometry), density, rtl)
             val s = width.toFloat() / prose.available
             scale[0] = s
             val w = if (fill) width else ceil(segment.width * s).toInt()
@@ -560,26 +565,19 @@ private fun DrawScope.drawGlyph(glyph: TextLayoutResult, box: Int, color: Color,
 }
 
 /**
- * The thinking row, drawn: its "Thinking" line and chevron (13/18 semibold
- * and a 16 glyph, 4 apart, secondary, centred on each other) as one
- * button, and opened, the thought (14/20 secondary, 4 under), laid out on
- * the lane first, so opening it measures nothing here.
+ * The thinking row, drawn (Appearance's Show thinking): its "Thinking" line
+ * (13/18 semibold, secondary) and under it, always open, the thought as a
+ * quote (14/20 secondary, 4 under and [ReasoningSpec.quoteIndent] in, no
+ * bar), growing as it streams. Nothing on it opens or closes.
  */
 @Composable
 internal fun ReasoningProse(row: ConversationRow.Reasoning, modifier: Modifier) {
     val colors = HappyTheme.colors
     val typesetter = Typesetter.of(LocalContext.current)
     val geometry = rememberProseGeometry(typesetter)
-    var open by rememberSaveable(row.key) { mutableStateOf(false) }
     val label = stringResource(R.string.session_info_thinking)
     val line = typesetter.line(label, ConversationRowSpec.label, geometry)
-    val chevron = typesetter.glyph(if (open) Ionicon.ChevronUp else Ionicon.ChevronDown, ConversationRowSpec.icon, geometry)
-    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val icon = with(density) { ConversationRowSpec.icon.roundToPx() }
-    val gap = with(density) { ReasoningSpec.gap.roundToPx() }
-    val width = line.size.width + gap + icon
-    val height = maxOf(line.size.height, icon)
     Column(
         modifier
             .fillMaxWidth()
@@ -588,37 +586,16 @@ internal fun ReasoningProse(row: ConversationRow.Reasoning, modifier: Modifier) 
     ) {
         Box(
             Modifier
-                .size(with(density) { width.toDp() }, with(density) { height.toDp() })
-                .clickable(role = Role.Button) {
-                    if (open) {
-                        open = false
-                    } else {
-                        val source = ProseSource(row.key, ProseKind.Reasoning, row.current, emptyList())
-                        if (typesetter.peek(source) != null) {
-                            open = true
-                        } else {
-                            // Laid out on the lane, then shown: the frame it opens in only draws it.
-                            scope.launch {
-                                withContext(typesetter.lane) { typesetter.build(source, typesetter.geometry) }
-                                open = true
-                            }
-                        }
-                    }
-                }
+                .fillMaxWidth()
+                .height(with(density) { line.size.height.toDp() })
                 .semantics { this[SemanticsProperties.Text] = listOf(AnnotatedString(label)) }
                 .drawBehind {
-                    val rtl = layoutDirection == LayoutDirection.Rtl
-                    val lineY = ((size.height - line.size.height) / 2f).roundToInt().toFloat()
-                    val lineX = if (rtl) size.width - line.size.width else 0f
-                    drawText(line, colors.textSecondary, Offset(lineX, lineY))
-                    val chevronX = if (rtl) 0f else (line.size.width + gap).toFloat()
-                    drawGlyph(chevron, icon, colors.textSecondary, left = chevronX)
+                    val lineX = if (layoutDirection == LayoutDirection.Rtl) size.width - line.size.width else 0f
+                    drawText(line, colors.textSecondary, Offset(lineX, 0f))
                 },
         )
-        if (open) {
-            val words = row.live?.let { framed(it).text } ?: row.text
-            ProseColumn(rememberProse(ProseSource(row.key, ProseKind.Reasoning, words, emptyList())), fill = false) {}
-        }
+        val words = row.live?.let { framed(it).text } ?: row.text
+        ProseColumn(rememberProse(ProseSource(row.key, ProseKind.Reasoning, words, emptyList())), fill = false) {}
     }
 }
 
@@ -704,6 +681,7 @@ private fun MarkdownBlock.lineCount(): Int = when (this) {
     is MarkdownBlock.Table -> rows.size + 1
     is MarkdownBlock.Options -> items.size
     is MarkdownBlock.Buttons -> links.size
+    is MarkdownBlock.Quote -> blocks.sumOf { it.lineCount() }
     else -> 1
 }
 
@@ -730,7 +708,7 @@ internal fun UserProse(row: ConversationRow.User, prose: Prose, cut: ProseCut?, 
             cut.at != null -> (cut.at * scale).roundToInt()
             else -> limit
         }.coerceAtMost(placeable.height)
-        if (cut == null) trailing?.line = prose.trailing()?.let { TrailingLine(it.right * scale, it.below * scale) }
+        if (cut == null) trailing?.line = prose.trailing()?.let { TrailingLine(it.right * scale, it.below * scale, it.baseline?.times(scale)) }
         layout(placeable.width, shown) { placeable.place(0, 0) }
     }
     val column = @Composable {
@@ -758,7 +736,8 @@ internal fun UserProse(row: ConversationRow.User, prose: Prose, cut: ProseCut?, 
         val control = controls.first().measure(constraints.copy(minWidth = 0, minHeight = 0))
         val top = text.height + UserFold.gap.roundToPx()
         // The last line is the control's: the time rides on it.
-        trailing?.line = TrailingLine(control.width.toFloat(), 0f)
+        val base = control[androidx.compose.ui.layout.LastBaseline]
+        trailing?.line = TrailingLine(control.width.toFloat(), 0f, if (base == androidx.compose.ui.layout.AlignmentLine.Unspecified) null else (control.height - base).toFloat())
         layout(maxOf(text.width, control.width), top + control.height) {
             text.place(0, 0)
             control.place(0, top)
@@ -777,5 +756,5 @@ internal fun Prose.trailing(): TrailingLine? {
     if (last < 0) return null
     val right = piece.x + piece.layout.getLineRight(last) - minOf(piece.layout.getLineLeft(last), 0f)
     val foot = segment.tops[index] + piece.y + piece.layout.getLineBottom(last)
-    return TrailingLine(right, segment.height - foot)
+    return TrailingLine(right, segment.height - foot, segment.height - (segment.tops[index] + piece.y + piece.layout.getLineBaseline(last)))
 }

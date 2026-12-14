@@ -1,51 +1,99 @@
 package com.slopus.happy.push
 
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Bundle
+import androidx.core.os.bundleOf
 import androidx.core.app.NotificationManagerCompat
 import com.slopus.happy.agent.HappyUrls
 import com.slopus.happy.connection.AgentConnection
 import com.slopus.happy.connection.AgentConnections
 import com.slopus.happy.connection.HappyCloud
+import com.slopus.happy.ui.connect.DeepLink
+import com.slopus.happy.ui.connect.parseCloudServerLink
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** Navigation identifiers only; title/body are intentionally authored notification copy, kept outside. */
-data class CloudPushNotification(val instanceId: String, val userId: String, val agentId: String, val notificationId: String) {
+/**
+ * Navigation identifiers only; title/body are intentionally authored notification copy, kept outside.
+ * An agent's push names its [agentId]; a Happy Messaging push its [channelId] (a channel or DM) instead.
+ */
+data class CloudPushNotification(
+    val instanceId: String,
+    val userId: String,
+    val agentId: String?,
+    val notificationId: String?,
+    val channelId: String? = null,
+    val messageId: String? = null,
+    val seq: String? = null,
+) {
     fun json(): String = buildJsonObject {
-        put("kind", KIND)
+        put("kind", if (channelId != null) MESSAGING_KIND else KIND)
         put("instanceId", instanceId)
         put("userId", userId)
-        put("agentId", agentId)
-        put("notificationId", notificationId)
+        agentId?.let { put("agentId", it) }
+        channelId?.let { put("channelId", it) }
+        notificationId?.let { put("notificationId", it) }
+        messageId?.let { put("messageId", it) }
+        seq?.let { put("seq", it) }
     }.toString()
 
     /** No delimiter ambiguities between members' opaque identifiers. */
-    val key: String get() = Json.encodeToString(listOf(instanceId, userId, notificationId))
+    val key: String get() = Json.encodeToString(
+        if (channelId == null) listOf(instanceId, userId, notificationId) else listOf(instanceId, userId, MESSAGING_KIND, channelId, messageId),
+    )
+
+    internal val tapUri: Uri get() = Uri.Builder().scheme("happy-push").authority(instanceId).appendPath(userId).apply {
+        if (channelId == null) appendPath(notificationId.orEmpty())
+        else appendPath("messaging").appendPath(channelId).appendPath(messageId.orEmpty())
+    }.build()
 
     companion object {
         const val KIND = "happy.cloud.push.v1"
+        /** The person wrote in the agent's chat elsewhere: its alerts here go, and nothing is shown. */
+        const val CLEAR_KIND = "happy.cloud.push.clear.v1"
+        const val MESSAGING_KIND = "happy.cloud.messaging.v1"
         private val fields = setOf("kind", "instanceId", "userId", "agentId", "notificationId")
+        private val channelFields = setOf("kind", "instanceId", "userId", "channelId", "messageId", "seq")
         private val agent = Regex("[A-Za-z0-9_-]{1,128}")
-        private fun objectFrom(body: String?): JsonObject? = if (body == null || body.length > 4096) null else try {
-            Json.parseToJsonElement(body) as? JsonObject
-        } catch (_: Exception) { null }
-        private fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
-        private fun opaque(value: String) = value.isNotBlank() && value.length <= 256 && value.none { it.isISOControl() }
-
         /** An unsupported or malformed Cloud payload must never fall through to legacy session routing. */
         fun owns(body: String?): Boolean = objectFrom(body)?.let {
-            it.text("kind")?.startsWith("happy.cloud.push.") == true || it.keys.containsAll(setOf("instanceId", "userId", "agentId"))
+            it.text("kind")?.let { kind -> kind.startsWith("happy.cloud.push.") || kind.startsWith("happy.cloud.messaging.") } == true ||
+                it.keys.containsAll(setOf("instanceId", "userId", "agentId")) || it.keys.containsAll(setOf("instanceId", "userId", "channelId"))
         } == true
 
         fun parse(body: String?): CloudPushNotification? {
             val value = objectFrom(body) ?: return null
+            if (value.text("kind") == MESSAGING_KIND) return parseChannel(value)
             if (value.keys != fields || value.text("kind") != KIND) return null
+            val instanceId = value.text("instanceId")?.takeIf(HappyUrls::isInstanceId) ?: return null
+            val userId = value.text("userId")?.takeIf(::opaque) ?: return null
+            val agentId = value.text("agentId")?.takeIf(agent::matches) ?: return null
+            val notificationId = value.text("notificationId")?.takeIf(::opaque) ?: return null
+            return CloudPushNotification(instanceId, userId, agentId, notificationId)
+        }
+
+        /** A new message's push identifies its channel or DM. The message and seq are navigation hints, not account identifiers. */
+        private fun parseChannel(value: JsonObject): CloudPushNotification? {
+            if (value.keys != channelFields) return null
+            val instanceId = value.text("instanceId")?.takeIf(HappyUrls::isInstanceId) ?: return null
+            val userId = value.text("userId")?.takeIf(::opaque) ?: return null
+            val channelId = value.text("channelId")?.takeIf(agent::matches) ?: return null
+            val messageId = value.text("messageId")?.takeIf(::opaque) ?: return null
+            val seq = value.text("seq")?.takeIf { (it.toLongOrNull() ?: 0) > 0 } ?: return null
+            return CloudPushNotification(instanceId, userId, null, null, channelId, messageId, seq)
+        }
+
+        /** A clear names the chat whose alerts go; its `notificationId` is its own, never one shown. */
+        fun parseClear(body: String?): CloudPushNotification? {
+            val value = objectFrom(body) ?: return null
+            if (value.keys != fields || value.text("kind") != CLEAR_KIND) return null
             val instanceId = value.text("instanceId")?.takeIf(HappyUrls::isInstanceId) ?: return null
             val userId = value.text("userId")?.takeIf(::opaque) ?: return null
             val agentId = value.text("agentId")?.takeIf(agent::matches) ?: return null
@@ -55,13 +103,56 @@ data class CloudPushNotification(val instanceId: String, val userId: String, val
     }
 }
 
-/** A push never chooses another login merely because it shares the server or is currently open. */
-fun cloudPushConnection(accounts: List<AgentConnection>, instanceId: String, userId: String, open: String? = null): AgentConnection? {
-    val matching = accounts.filter {
-        HappyCloud.isServer(it.server) && !it.revoked && !it.signInRequired && !it.profileRequired &&
-            it.instanceId == instanceId && it.userId == userId
+private fun objectFrom(body: String?): JsonObject? = if (body == null || body.length > 4096) null else try {
+    Json.parseToJsonElement(body) as? JsonObject
+} catch (_: IllegalArgumentException) { null }
+private fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+private fun opaque(value: String) = value.isNotBlank() && value.length <= 256 && value.none { it.isISOControl() }
+
+/** The operator's visible notification opens only a named Happy Cloud server. */
+internal class CloudLinkPush private constructor(val notificationId: String, val link: DeepLink.CloudServer) {
+    companion object {
+        const val KIND = "happy.cloud.link.v1"
+        private val fields = setOf("kind", "notificationId", "url")
+
+        fun owns(body: String?): Boolean = objectFrom(body)?.text("kind")?.startsWith("happy.cloud.link.") == true
+
+        fun parse(body: String?): CloudLinkPush? {
+            val data = objectFrom(body) ?: return null
+            if (data.keys != fields || data.text("kind") != KIND) return null
+            val id = data.text("notificationId")?.takeIf(::opaque) ?: return null
+            val link = data.text("url")?.let(::parseCloudServerLink) ?: return null
+            return CloudLinkPush(id, link)
+        }
     }
-    return matching.firstOrNull { it.id == open } ?: matching.firstOrNull()
+}
+
+internal const val EXTRA_PUSH_CLOUD_LINK = "com.slopus.happy.push.cloudLink"
+
+internal fun presentCloudLinkPush(context: Context, push: RemotePush) {
+    val notice = CloudLinkPush.parse(push.body) ?: return
+    if (push.title.isNullOrBlank() || push.message.isNullOrBlank()) return
+    if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+    val seen = CloudPushSeen(context.getSharedPreferences("cloud-push-notifications", Context.MODE_PRIVATE))
+    val key = "${CloudLinkPush.KIND}:${notice.notificationId}"
+    if (!seen.take(key)) return
+    val tap = pushTapIntent(context, null)
+        .putExtra(EXTRA_PUSH_CLOUD_LINK, push.body)
+        .setData(Uri.Builder().scheme("happy-push").authority("link").appendPath(notice.notificationId).build())
+    presentNotification(context, push.copy(tag = key), tap)
+}
+
+/**
+ * A push never chooses another login merely because it shares the server or
+ * is currently open: the installation and the member both have to be the
+ * connection's. A server says its own installation id, so another can claim
+ * a Happy Cloud server's: among connections that match, Happy Cloud's win
+ * over any that is not, then the open one, then the first (iOS's rule too).
+ */
+fun cloudPushConnection(accounts: List<AgentConnection>, instanceId: String, userId: String, open: String? = null): AgentConnection? {
+    val matching = accounts.filter { it.takesPushes && it.instanceId == instanceId && it.pushMember == userId }
+    val candidates = matching.filter { HappyCloud.isServer(it.server) }.ifEmpty { matching }
+    return candidates.firstOrNull { it.id == open } ?: candidates.firstOrNull()
 }
 
 const val EXTRA_PUSH_CLOUD = "com.slopus.happy.push.cloud"
@@ -69,7 +160,7 @@ const val EXTRA_PUSH_CLOUD = "com.slopus.happy.push.cloud"
 internal fun cloudPushTapIntent(context: Context, notice: CloudPushNotification): Intent = pushTapIntent(context, null)
     .putExtra(EXTRA_PUSH_CLOUD, notice.json())
     // PendingIntent equality ignores extras. A distinct data URI prevents hash collisions retargeting another alert.
-    .setData(Uri.Builder().scheme("happy-push").authority(notice.instanceId).appendPath(notice.userId).appendPath(notice.notificationId).build())
+    .setData(notice.tapUri)
 
 /** Bounded, process-restart-safe deduplication. No push capability or displayed message content is stored. */
 class CloudPushSeen(private val prefs: SharedPreferences) {
@@ -85,20 +176,62 @@ class CloudPushSeen(private val prefs: SharedPreferences) {
     }
 }
 
-/** Data-only FCM lets Android discard a Cloud alert whose exact account is no longer signed in. No network calls. */
+/** Data-only FCM lets Android discard an alert whose exact account is no longer signed in or paired. No network calls. */
 suspend fun presentCloudPush(context: Context, push: RemotePush, connections: AgentConnections) {
+    // Only takes away what this installation showed for that member; it never shows anything.
+    CloudPushNotification.parseClear(push.body)?.let { clear ->
+        clearCloudPushes(context, clear.instanceId, clear.userId, clear.agentId!!)
+        return
+    }
     if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
     val notice = CloudPushNotification.parse(push.body) ?: return
     val account = cloudPushConnection(connections.accounts.value, notice.instanceId, notice.userId) ?: return
-    val credential = try {
-        connections.credentials(account.id)?.oauth ?: return
+    val credentials = try {
+        connections.credentials(account.id) ?: return
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (_: Exception) { return }
-    if (credential.userId != notice.userId) return
+    // A sign-in's kept credential says who signed in; a pairing has its device token and nothing to compare.
+    if (account.server != null && credentials.oauth?.userId != notice.userId) return
     // Credentials can disappear while read from Keystore; check the registry again before showing anything.
     if (cloudPushConnection(connections.accounts.value, notice.instanceId, notice.userId)?.id != account.id) return
     val seen = CloudPushSeen(context.getSharedPreferences("cloud-push-notifications", Context.MODE_PRIVATE))
     if (!seen.take(notice.key)) return
-    presentNotification(context, push.copy(tag = "cloud:${notice.key}"), cloudPushTapIntent(context, notice))
+    // A message from a person goes to their channel, whatever the push names.
+    val channel = if (notice.channelId != null) NotificationChannels.HUMANS else push.channelId
+    presentNotification(context, push.copy(tag = cloudPushTag(notice.key), channelId = channel), cloudPushTapIntent(context, notice), notice.extras())
+}
+
+private fun cloudPushTag(key: String) = "cloud:$key"
+
+private const val EXTRA_INSTANCE = "com.slopus.happy.push.cloud.instanceId"
+private const val EXTRA_MEMBER = "com.slopus.happy.push.cloud.userId"
+private const val EXTRA_AGENT = "com.slopus.happy.push.cloud.agentId"
+
+/** Which chat a shown alert is from, so a later clear finds it among the active notifications. */
+private fun CloudPushNotification.extras(): Bundle? = agentId?.let {
+    bundleOf(EXTRA_INSTANCE to instanceId, EXTRA_MEMBER to userId, EXTRA_AGENT to it)
+}
+
+/**
+ * Takes away every alert shown for [agentId]'s chat on [instanceId] for
+ * [userId]: the person wrote there, here or on another device. Alerts shown
+ * before they carried their chat are found by [notificationIds] alone.
+ */
+fun clearCloudPushes(context: Context, instanceId: String, userId: String, agentId: String, notificationIds: Collection<String> = emptyList()) {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return
+    val tags = notificationIds.map { cloudPushTag(CloudPushNotification(instanceId, userId, agentId, it).key) }.toSet()
+    val active = try { manager.activeNotifications } catch (_: Exception) { return }
+    for (shown in active) {
+        val extras = shown.notification.extras
+        val chat = extras.getString(EXTRA_INSTANCE) == instanceId && extras.getString(EXTRA_MEMBER) == userId && extras.getString(EXTRA_AGENT) == agentId
+        if (chat || shown.tag in tags) manager.cancel(shown.tag, shown.id)
+    }
+}
+
+/** [clearCloudPushes] for [connection]'s chat with [agentId]; nothing for a connection that takes no pushes. */
+fun clearCloudPushes(context: Context, connection: AgentConnection, agentId: String, notificationIds: Collection<String> = emptyList()) {
+    val instanceId = connection.instanceId ?: return
+    val member = connection.pushMember ?: return
+    clearCloudPushes(context, instanceId, member, agentId, notificationIds)
 }

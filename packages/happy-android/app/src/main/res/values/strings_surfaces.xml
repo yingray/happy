@@ -33,8 +33,6 @@
     <string name="document_markdown_only">Editing this document needs a newer Happy Agent.</string>
     <string name="document_gone">This document is gone.</string>
     <string name="document_refused">The agent didn’t take a change, so this document was read again.</string>
-    <string name="document_rename_title">Rename Document</string>
-    <string name="document_name">Name</string>
 
     <!-- The formatting bar over the keyboard and its text style menu (iOS DocumentToolbar). -->
     <string name="document_text_style">Text Style</string>
@@ -100,4 +98,6 @@
     <!-- A Surface's one shared chat, from its menu (desktop b3204bde). -->
     <string name="surface_chat">Chat</string>
     <string name="surface_chat_failed">The chat couldn’t be opened</string>
+    <string name="surface_not_available_title">Not available</string>
+    <string name="surface_not_available">This isn’t available in Happy right now.</string>
 </resources>

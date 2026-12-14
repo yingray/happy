@@ -13,6 +13,10 @@ import com.slopus.happy.connection.RequestCategory
 import com.slopus.happy.connection.Transport
 import com.slopus.happy.connection.TransportResponse
 import com.slopus.happy.connection.TransportStream
+import com.slopus.happy.conversation.NewTask
+import com.slopus.happy.conversation.NewWork
+import com.slopus.happy.conversation.WorkChoice
+import com.slopus.happy.conversation.WorkKind
 import com.slopus.happy.documents.DocumentStreamEvent
 import com.slopus.happy.ui.conversation.makeConversation
 import com.slopus.happy.ui.conversation.conversationLinkState
@@ -85,6 +89,60 @@ class AgentSessionTest {
 
     private suspend fun <T> eventually(read: () -> T, check: (T) -> Boolean) {
         withTimeout(10_000) { while (!check(read())) kotlinx.coroutines.delay(20) }
+    }
+
+    /**
+     * A daemon draining to restart says so on the stream: the headers say
+     * restarting through the drop as the old process goes, and the new
+     * process's hello clears it. Another process's `daemon.draining`,
+     * replayed from a journal kept across a restart, doesn't bring it back.
+     */
+    @Test
+    fun aDrainingDaemonIsRestartingUntilANewProcessSaysHello() = runBlocking {
+        val session = sessions().session(id)!!
+        agent.frames.send(Wire.hello("c0"))
+        eventually({ session.phase.value }) { it == SyncPhase.Verified }
+        assertFalse(session.draining.value)
+        agent.frames.send(Wire.frame("c1", "daemon.draining", buildJsonObject { put("daemonId", "d1"); put("draining", true) }))
+        eventually({ session.draining.value }) { it }
+        assertEquals(LinkState.Restarting, session.status.value.linkState(syncing = false, network = true, draining = session.draining.value))
+        assertEquals(LinkState.WaitingForNetwork, session.status.value.linkState(syncing = false, network = false, draining = true))
+        // The old process goes: the stream drops and is opened again, still restarting.
+        var dropped = agent.frames
+        agent.frames = Channel(Channel.UNLIMITED)
+        dropped.close()
+        eventually({ agent.streamCursors.size }) { it == 2 }
+        assertTrue("said through the reconnect", session.draining.value)
+        assertEquals(LinkState.Restarting, session.status.value.linkState(syncing = false, network = true, draining = session.draining.value))
+        // A new process says hello, not draining.
+        agent.frames.send("event: hello\ndata: {\"cursor\":\"c1\",\"gap\":false,\"resumed\":true,\"daemonId\":\"d2\",\"draining\":false}\n\n")
+        eventually({ session.draining.value }) { !it }
+        agent.frames.send(Wire.frame("c2", "daemon.draining", buildJsonObject { put("daemonId", "d1"); put("draining", true) }))
+        agent.frames.send(Wire.frame("c3", "agent.updated", Wire.updated("agentId", "at1", "01", "02", buildJsonObject { put("status", "thinking") })))
+        eventually({ session.catalog.value.cursor }) { it == "c3" }
+        assertFalse("an older process's drain, replayed", session.draining.value)
+        // A hello that says it is draining.
+        dropped = agent.frames
+        agent.frames = Channel(Channel.UNLIMITED)
+        dropped.close()
+        eventually({ agent.streamCursors.size }) { it == 3 }
+        agent.frames.send("event: hello\ndata: {\"cursor\":\"c3\",\"gap\":false,\"resumed\":true,\"daemonId\":\"d2\",\"draining\":true}\n\n")
+        eventually({ session.draining.value }) { it }
+    }
+
+    /** The person wrote in a chat elsewhere: the server's private event names it, and its push alerts go. */
+    @Test
+    fun pushNotificationClearedTakesAwayThatChatsAlerts() = runBlocking {
+        val cleared = java.util.concurrent.CopyOnWriteArrayList<Triple<String, String, List<String>>>()
+        val session = AgentSessions(connections, scope, cacheDir, open, foreground, clearPushes = { c, a, ids -> cleared += Triple(c, a, ids) }, makeTransport = { agent }).session(id)!!
+        agent.frames.send(Wire.hello("c0"))
+        eventually({ session.phase.value }) { it == SyncPhase.Verified }
+        agent.frames.send(Wire.frame("c1", "push.notification.cleared", buildJsonObject {
+            put("agentId", "at1")
+            put("notificationIds", kotlinx.serialization.json.buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("n1")); add(kotlinx.serialization.json.JsonPrimitive("n2")) })
+        }))
+        eventually({ cleared.toList() }) { it.isNotEmpty() }
+        assertEquals(listOf(Triple(id, "at1", listOf("n1", "n2"))), cleared.toList())
     }
 
     @Test
@@ -411,8 +469,8 @@ class AgentSessionTest {
                 if (path == "/v0/bootstrap/desktop") { homeStarted.complete(Unit); releaseHome.await() }
                 if (path == "/outbox-probe") { outboxStarted.complete(Unit); releaseOutbox.await(); return answer("{}") }
                 // Open documents link at hello independently of the automatic stages.
-                if (path == "/v0/surfaces/document/d1/state") return answer("""{"seq":0,"update":"AAA=","stateVector":"AA=="}""")
-                if (path == "/v0/surfaces/document/d1/subscribe") return answer("""{"seq":0}""")
+                if (path == "/v0/artifacts/d1/document/state") return answer("""{"seq":0,"update":"AAA=","stateVector":"AA=="}""")
+                if (path == "/v0/artifacts/d1/document/subscribe") return answer("""{"seq":0}""")
                 if (path.startsWith("/v0/agents/read")) {
                     val index = path.substringAfter("/v0/agents/read").substringBefore('/').toInt()
                     activeChats.incrementAndGet()
@@ -497,6 +555,23 @@ class AgentSessionTest {
         eventually({ agent.calls.toList() }) { "GET /v0/artifacts?limit=100" in it && "POST /v0/git/watch" in it }
         assertEquals(1, agent.calls.count { it == "GET /v0/artifacts?limit=100" })
         assertEquals(listOf("STREAM /v0/events/stream", "GET /v0/bootstrap/desktop"), agent.calls.take(2))
+    }
+
+    /**
+     * No bot is made from the phone for now (Kirill), on a Happy Agent
+     * daemon whose bots carry no kind too: new work is a task, with no Task
+     * | Bot choice, whatever was kept.
+     */
+    @Test
+    fun newWorkIsATaskWhereTheDaemonsBotsCarryNoKind() = runBlocking {
+        val session = sessions().session(id)!!
+        eventually({ session.catalog.value.loaded }) { it }
+        assertTrue(session.catalog.value.bots.isNotEmpty())
+        assertFalse(session.makesBots)
+        val conversation = session.makeConversation("a9", null, newTask = NewTask("t9", "w9", "a9", "m9"), initialChoice = WorkChoice(WorkKind.Bot, "Kept"))
+        try {
+            assertEquals(NewWork(WorkChoice(), bots = false), conversation.state.value.newWork)
+        } finally { conversation.close() }
     }
 
     @Test
@@ -908,6 +983,61 @@ class AgentSessionTest {
         assertEquals(1, agent.calls.count { it == "GET /v0/bootstrap/desktop" })
     }
 
+    /**
+     * Pipelines follow the person's Pipelines plugin (happy-cluster API.md,
+     * "Feature plugins"): what is available is read once health says the
+     * server has feature plugins, uninstalling elsewhere hides home's row
+     * live through the event, and the next connect reads it again.
+     */
+    @Test
+    fun pipelinesFollowTheFeaturePluginLive() = runBlocking {
+        fun features(available: Boolean) = buildJsonObject {
+            put("features", kotlinx.serialization.json.JsonArray(listOf(buildJsonObject { put("id", "pipelines"); put("available", available) })))
+        }
+        agent.bootstrap = agent.bootstrap.with("health", buildJsonObject {
+            put("ready", true); put("version", buildJsonObject { put("protocol", 30) })
+            put("capabilities", buildJsonObject { put("pipelines", true); put("features", true) })
+        })
+        agent.resources["/v0/features"] = features(true)
+        val session = sessions().session(id)!!
+        agent.frames.send(Wire.hello("c0"))
+        eventually({ agent.calls.count { it == "GET /v0/features" } }) { it == 1 }
+        eventually({ AgentFeedRow.Pipelines in session.feed.value.rows }) { it }
+        agent.frames.send(Wire.frame("c1", Feature.UPDATED, features(false)))
+        eventually({ AgentFeedRow.Pipelines in session.feed.value.rows }) { !it }
+        assertTrue(session.pipelinesTurnedOff.value)
+        assertEquals(1, agent.calls.count { it == "GET /v0/features" })
+        // Installed again elsewhere while the stream was down: the next connect reads it.
+        agent.resources["/v0/features"] = features(true)
+        val dropped = agent.frames
+        agent.frames = Channel(Channel.UNLIMITED)
+        dropped.close()
+        eventually({ agent.streamCursors.size }) { it == 2 }
+        agent.frames.send(Wire.hello("c1"))
+        eventually({ AgentFeedRow.Pipelines in session.feed.value.rows }) { it }
+        assertEquals(2, agent.calls.count { it == "GET /v0/features" })
+    }
+
+    /** A server whose health doesn't say `capabilities.features` has every feature available, and is never asked. */
+    @Test
+    fun withoutFeaturePluginsPipelinesAreAlwaysAvailable() = runBlocking {
+        agent.bootstrap = agent.bootstrap.with("health", buildJsonObject {
+            put("ready", true); put("version", buildJsonObject { put("protocol", 30) })
+            put("capabilities", buildJsonObject { put("pipelines", true) })
+        })
+        val session = sessions().session(id)!!
+        agent.frames.send(Wire.hello("c0"))
+        eventually({ AgentFeedRow.Pipelines in session.feed.value.rows }) { it }
+        agent.frames.send(Wire.frame("c1", Feature.UPDATED, buildJsonObject {
+            put("features", kotlinx.serialization.json.JsonArray(listOf(buildJsonObject { put("id", "pipelines"); put("available", false) })))
+        }))
+        agent.frames.send(Wire.frame("c2", "agent.updated", Wire.updated("agentId", "at1", "01", "02", buildJsonObject { put("status", "thinking") })))
+        eventually({ session.catalog.value.cursor }) { it == "c2" }
+        assertTrue(AgentFeedRow.Pipelines in session.feed.value.rows)
+        assertFalse(session.pipelinesTurnedOff.value)
+        assertEquals(0, agent.calls.count { it == "GET /v0/features" })
+    }
+
     @Test
     fun aClosedConnectionOrBackgroundAppHoldsNoLink() = runBlocking {
         foreground.value = false
@@ -1185,6 +1315,43 @@ class AgentSessionTest {
         eventually({ session.feed.value.conversations.map { it.agentId } }) { "at9" in it }
     }
 
+    /**
+     * Viewers ride the stream its hello names: what is viewed goes to
+     * `PUT /v0/viewers/streams/:streamId`, and `viewers.updated` frames land
+     * on the answer.
+     */
+    @Test
+    fun viewersFollowTheStreamItsHelloNames(): Unit = runBlocking {
+        val chat = com.slopus.happy.viewers.ViewerTarget.agent("at1")
+        agent.resources["/v0/viewers/streams/st1"] = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"targets":[{"target":{"type":"agent","id":"at1"},"viewers":[{"userId":"kirill","here":true,"lastSeenAt":5000}]}]}""",
+        ) as kotlinx.serialization.json.JsonObject
+        val session = sessions().session(id)!!
+        agent.frames.send("event: hello\ndata: {\"cursor\":\"c0\",\"gap\":false,\"resumed\":false,\"daemonId\":\"d1\",\"streamId\":\"st1\"}\n\n")
+        eventually({ session.phase.value }) { it == SyncPhase.Verified }
+        val viewing = scope.launch { session.viewers.view(chat) }
+        eventually({ session.viewers.lists.value[chat] }) { it == listOf(com.slopus.happy.viewers.Viewer("kirill", true, 5_000)) }
+        assertEquals(com.slopus.happy.viewers.ViewersAvailability.Served, session.viewers.availability.value)
+        assertTrue(agent.calls.contains("PUT /v0/viewers/streams/st1"))
+        agent.frames.send("event: viewers.updated\ndata: {\"target\":{\"type\":\"agent\",\"id\":\"at1\"},\"viewer\":{\"userId\":\"kirill\",\"here\":false,\"lastSeenAt\":6000}}\n\n")
+        eventually({ session.viewers.lists.value[chat] }) { it == listOf(com.slopus.happy.viewers.Viewer("kirill", false, 6_000)) }
+        viewing.cancel()
+    }
+
+    /** A computer without viewers (standalone, older) answers 404: the slot stays hidden and nothing more is asked. */
+    @Test
+    fun aComputerWithoutViewersIsAskedOnce(): Unit = runBlocking {
+        val session = sessions().session(id)!!
+        agent.frames.send("event: hello\ndata: {\"cursor\":\"c0\",\"gap\":false,\"resumed\":false,\"daemonId\":\"d1\",\"streamId\":\"st1\"}\n\n")
+        eventually({ session.phase.value }) { it == SyncPhase.Verified }
+        val viewing = scope.launch { session.viewers.view(com.slopus.happy.viewers.ViewerTarget.surface("s1")) }
+        eventually({ session.viewers.availability.value }) { it == com.slopus.happy.viewers.ViewersAvailability.Refused }
+        val more = scope.launch { session.viewers.view(com.slopus.happy.viewers.ViewerTarget.surface("s2")) }
+        kotlinx.coroutines.delay(800)
+        assertEquals(1, agent.calls.count { it.startsWith("PUT /v0/viewers/") })
+        viewing.cancel(); more.cancel()
+    }
+
     /** A session whose `POST /v0/surfaces/:id/leave` waits for [gate], then answers [status] with [error]. */
     private fun leavingSession(gate: CompletableDeferred<Unit>, status: Int, error: String? = null, bodies: MutableList<String> = mutableListOf()): AgentSession {
         agent.bootstrap = Wire.bootstrap(
@@ -1205,7 +1372,8 @@ class AgentSessionTest {
         }.session(id)!!
     }
 
-    private fun surfaces(session: AgentSession) = session.feed.value.rows.filterIsInstance<AgentFeedRow.Surface>().map { it.id }
+    /** The Surfaces the person is in, as the phone holds them, what is on its way included. */
+    private fun surfaces(session: AgentSession) = session.surfaces.value.let { catalog -> catalog.surfaces.filter(catalog::joined) }.map { it.id }
 
     @Test
     fun refreshingSurfacesMergesVersionsAndRetainsAccessibleUnjoinedInstances() = runBlocking {
@@ -1219,31 +1387,6 @@ class AgentSessionTest {
         eventually({ session.surfaces.value.surfaces.size }) { it == 3 }
         assertEquals("Groceries", session.surfaces.value["s1"]?.name)
         assertEquals("Team notes", session.surfaces.value["s2"]?.name)
-    }
-
-    @Test
-    fun aSurfaceWrittenDuringRefreshCannotBeRolledBackByThatRead() = runBlocking {
-        agent.bootstrap = Wire.bootstrap(surfaces = listOf(Wire.surface("s1", "Groceries", "todo").with("version", "01")))
-        val started = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
-        val session = sessions(transport = { object : Transport by agent {
-            override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory): TransportResponse {
-                if (path != "/v0/surfaces") return agent.request(method, path, credential, body, headers, category)
-                val response = if (method == "GET") {
-                    started.complete(Unit); release.await()
-                    buildJsonObject { put("surfaces", kotlinx.serialization.json.JsonArray(listOf(Wire.surface("s1", "Older read", "todo").with("version", "02")))) }
-                } else buildJsonObject { put("surface", Wire.surface("s1", "Latest answer", "todo").with("version", "03")) }
-                return TransportResponse(200, body = response.toString().toByteArray())
-            }
-        } }).session(id)!!
-        eventually({ session.surfaces.value.loaded }) { it }
-        val reading = async { session.refreshSurfaces() }
-        started.await()
-        session.createSurface("todo", "Latest answer", "s1")
-        release.complete(Unit)
-        assertTrue(reading.await())
-        eventually({ session.surfaces.value["s1"]?.name }) { it == "Latest answer" }
-        assertEquals("03", session.surfaces.value["s1"]?.version)
     }
 
     @Test
@@ -1330,6 +1473,54 @@ class AgentSessionTest {
         // A joined Surface is only opened.
         assertNull(session.joinSurface("s1").await())
         assertEquals(0, agent.calls.count { it == "POST /v0/surfaces/s1/join" })
+    }
+
+    /**
+     * Opening a task the person left joins them; opening an archived one
+     * theirs to restore unarchives it under its version, then joins them.
+     * Both are in their list at once and stay with the answers.
+     */
+    @Test
+    fun openingALeftOrArchivedTaskBringsThePersonBackIn(): Unit = runBlocking {
+        agent.bootstrap = Wire.bootstrap(
+            tasks = listOf(
+                Wire.task("t1", "Fix login", Wire.agent("at1")),
+                Wire.task("t2", "Left", Wire.agent("at2")),
+                Wire.task("t3", "Archived", Wire.agent("at3", archivedAt = 5L), archived = true).with("canArchive", true),
+            ),
+            memberships = listOf(Wire.membership("t1", "1")),
+        )
+        agent.resources["/v0/tasks/t2/join"] = buildJsonObject {
+            put("task", Wire.task("t2", "Left", Wire.agent("at2"), version = "02"))
+            put("membership", Wire.membership("t2", "0"))
+        }
+        agent.resources["/v0/tasks/t3"] = buildJsonObject { put("task", Wire.task("t3", "Archived", Wire.agent("at3", archivedAt = 5L), archived = true)) }
+        agent.resources["/v0/tasks/t3/unarchive"] = buildJsonObject { put("task", Wire.task("t3", "Archived", Wire.agent("at3", version = "02"), version = "02")) }
+        agent.resources["/v0/tasks/t3/join"] = buildJsonObject {
+            put("task", Wire.task("t3", "Archived", Wire.agent("at3", version = "02"), version = "02"))
+            put("membership", Wire.membership("t3", "2"))
+        }
+        val session = sessions().session(id)!!
+        fun tasks() = session.feed.value.conversations.mapNotNull { it.taskId }
+        eventually({ tasks() }) { it == listOf("t1") }
+
+        val left = session.taskAccess("at2").first { it != null }!!
+        assertEquals(TaskAccess.State.Join, left.state)
+        assertTrue(withTimeout(5_000) { session.bringIn(left)!!.await() })
+        assertEquals(1, agent.calls.count { it == "POST /v0/tasks/t2/join" })
+        eventually({ tasks() }) { it == listOf("t2", "t1") }
+        assertEquals(TaskAccess.State.Member, session.taskAccess("at2").first()?.state)
+
+        val archived = session.taskAccess("at3").first { it != null }!!
+        assertEquals(TaskAccess.State.Restore, archived.state)
+        assertTrue(withTimeout(5_000) { session.bringIn(archived)!!.await() })
+        val sent = agent.calls.filter { it.contains("/v0/tasks/t3") }
+        assertEquals(listOf("GET /v0/tasks/t3", "POST /v0/tasks/t3/unarchive", "POST /v0/tasks/t3/join"), sent)
+        eventually({ tasks() }) { it == listOf("t2", "t1", "t3") }
+        assertEquals(TaskAccess.State.Member, session.taskAccess("at3").first()?.state)
+        // A member has nothing to ask.
+        assertNull(session.bringIn(TaskAccess("t1", TaskAccess.State.Member)))
+        assertNull(session.bringIn(TaskAccess("t3", TaskAccess.State.Locked)))
     }
 
     @Test
@@ -1520,6 +1711,49 @@ class AgentSessionTest {
         eventually({ session.notice.value }) { it == "Only the owner can archive this task." }
         eventually({ session.feed.value.conversations.map { it.agentId } }) { "at1" in it }
         assertTrue("POST /v0/tasks/t1/archive" in agent.calls)
+    }
+
+    /**
+     * Happy Cloud answers an archive with the task `archiving` while its
+     * agent cleans up (API.md, "Archiving"): the archive settles on that
+     * answer, and the task stays gone through the cleanup's events and the
+     * read they cause.
+     */
+    @Test
+    fun anArchiveAnsweredArchivingSettlesAndTheTaskNeverComesBack(): Unit = runBlocking {
+        val archiving = Wire.task("t1", "Fix login", Wire.agent("at1", status = "working").with("archivingAt", 5L))
+            .with("status", "archiving").with("archivingAt", 5L).with("version", "02")
+        val transport = { _: AgentConnectionCredentials ->
+            object : Transport by agent {
+                override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory): TransportResponse {
+                    agent.calls += "$method $path"
+                    val task = buildJsonObject { put("task", archiving) }.toString().toByteArray()
+                    return when {
+                        method == "GET" && path == "/v0/tasks/t1" -> TransportResponse(200, body = task)
+                        path == "/v0/tasks/t1/archive" -> TransportResponse(200, body = task)
+                        else -> agent.request(method, path, credential, body, headers)
+                    }
+                }
+            }
+        }
+        val session = sessions(transport = transport).session(id)!!
+        agent.frames.send(Wire.hello("c0"))
+        eventually({ session.feed.value.conversations.map { it.agentId } }) { "at1" in it }
+        session.archive("task", "t1")
+        eventually({ session.intents.pending.value }) { it.isEmpty() }
+        assertTrue("POST /v0/tasks/t1/archive" in agent.calls)
+        assertFalse("at1" in session.feed.value.conversations.map { it.agentId })
+        agent.frames.send(Wire.frame("c1", "task.updated", Wire.updated("taskId", "t1", "01", "02", buildJsonObject {
+            put("status", "archiving"); put("archivingAt", 5L)
+        })))
+        agent.frames.send(Wire.frame("c2", "agent.updated", Wire.updated("agentId", "at1", "01", "02", buildJsonObject {
+            put("archivingAt", 5L); put("canSendMessages", false); put("status", "working")
+        })))
+        eventually({ session.catalog.value.cursor }) { it == "c2" }
+        eventually({ agent.calls }) { "GET /v0/tasks/t1" in it }
+        eventually({ session.catalog.value.tasks["t1"] }) { it != null }
+        assertFalse("at1" in session.feed.value.conversations.map { it.agentId })
+        assertNull(session.notice.value)
     }
 
     @Test

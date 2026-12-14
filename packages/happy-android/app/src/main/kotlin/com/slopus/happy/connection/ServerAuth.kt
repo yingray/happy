@@ -38,6 +38,8 @@ class ServerAuthException(val reason: Reason, cause: Throwable? = null) : Except
         /** Discovery was redirected or refused by something that isn't Happy: the load balancer authenticates it. */
         EdgeBlocked,
         Unreachable,
+        /** A Happy Cloud server's sign-in went on past its time ([ServerSignInFlow.CONNECT_MILLIS]). */
+        TimedOut,
         /** The authorization server said no, or the person closed the page. */
         Denied,
         /** The callback is for no sign-in in progress (state mismatch, or the app was restarted). */
@@ -240,6 +242,21 @@ class ServerAuthClient(
     }
 
     /**
+     * Whether a Happy Cloud server lets [token]'s member in (`GET
+     * /v0/server/access`): a server without the route is [ServerAccess.Active].
+     * Throws SignInRequired on a 401, to refresh and ask again; Denied when
+     * the server says the token is no member's (`403 forbidden`).
+     */
+    suspend fun access(origin: AgentOrigin, token: String): ServerAccess {
+        val (status, type, body) = call(
+            Request.Builder().url("${origin.value}/v0/server/access").header("Accept", "application/json").header("Authorization", "Bearer $token").build(),
+        )
+        if (status == 401) throw ServerAuthException(ServerAuthException.Reason.SignInRequired)
+        ServerAccess.answer(status, type, body)?.let { return it }
+        throw ServerAuthException(if (status == 403) ServerAuthException.Reason.Denied else ServerAuthException.Reason.Unreachable)
+    }
+
+    /**
      * What the server suggests for a member who hasn't saved a profile
      * (`GET /v0/profile` while it is the empty onboarding one; on Happy
      * Cloud, the account's name and email), as iOS's `suggestedName`. Null
@@ -254,6 +271,16 @@ class ServerAuthClient(
         val profile = (if (status == 200) parse(body) else null)?.get("profile") as? JsonObject ?: return null
         fun text(key: String) = (profile[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
         return ProfileSuggestion(text("name"), text("email"))
+    }
+
+    /** `GET /v0/onboarding` as [token]'s member, as the server sent it; null when it can't be read. */
+    suspend fun onboarding(origin: AgentOrigin, token: String): JsonObject? {
+        val (status, _, body) = try {
+            call(Request.Builder().url("${origin.value}/v0/onboarding").header("Accept", "application/json").header("Authorization", "Bearer $token").build())
+        } catch (_: ServerAuthException) {
+            return null
+        }
+        return if (status == 200) parse(body) else null
     }
 
     /**

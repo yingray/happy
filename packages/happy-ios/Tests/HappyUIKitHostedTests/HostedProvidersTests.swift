@@ -83,9 +83,12 @@ final class HostedProvidersTests: XCTestCase {
         let server = CloudProvidersServer()
         let (list, navigation, window, session) = try await host(server)
 
-        XCTAssertEqual(list.shownRowIDs, [["providers-add"], ["provider-operator:openai"], ["provider-anthropic", "credential-k1"], ["providers-mine-empty"]])
-        XCTAssertEqual(list.shownRow("credential-k1")?.value, "Needs attention")
-        XCTAssertEqual(list.shownFooters.last, "Only you can use these.")
+        // Desktop's groups, read only: Team, a card per vendor, then Personal; the operator's free connection is none.
+        XCTAssertEqual(list.shownRowIDs, [["providers-add"], ["cloud-section-anthropic:anthropic", "cloud-account-k1"], ["cloud-personal-empty"]])
+        XCTAssertEqual(list.shownRow("cloud-account-k1")?.title, "Team key")
+        XCTAssertEqual(list.shownRow("cloud-account-k1")?.value, "Signed out")
+        XCTAssertEqual(list.shownRow("cloud-account-k1")?.subtitle, "API key")
+        XCTAssertEqual(list.shownFooters.last, "Only your agents use these")
         capture(window, "providers-list")
 
         try openLink("happy://settings/providers/add/openai", session: session, from: list)
@@ -292,6 +295,10 @@ final class HostedProvidersTests: XCTestCase {
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+        // For review: also written where `HAPPY_SHOTS_DIR` is set.
+        if let dir = ProcessInfo.processInfo.environment["HAPPY_SHOTS_DIR"] {
+            try? image.pngData()?.write(to: URL(fileURLWithPath: "\(dir)/ios-\(name).png"))
+        }
     }
 }
 #endif

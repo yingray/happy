@@ -96,8 +96,9 @@ data class StartSlide(val art: Art, val title: Int, val body: Int) {
 
 /**
  * happy-desktop's welcome deck (happyAgentWelcomeSlides.ts) without
- * "Secure and compliant", which desktop dropped: its logo, then its scenes
- * (alien-monster, llama, wand), the same Lottie files as desktop's.
+ * "Secure and compliant", which desktop dropped: what Happy is, whichever
+ * way the toggle points. Its logo, then its scenes (alien-monster, llama,
+ * wand), the same Lottie files as desktop's.
  */
 val StartSlides = listOf(
     StartSlide(StartSlide.Art.Logo, R.string.start_slide_happy_title, R.string.start_slide_happy_body),
@@ -176,6 +177,8 @@ fun StartGallery(
     compact: Boolean,
     modifier: Modifier = Modifier,
     slides: List<StartSlide> = StartSlides,
+    /** Slides that take turns with these in the same place (the toggle's other side's): their words keep their room, unseen. */
+    room: List<StartSlide> = emptyList(),
     /** Every press on a slide's art, with its time, watched and never consumed (Happy Cloud's welcome counts them). */
     /** How long a slide holds before the next: Happy Cloud's longer lines hold 12 s, as iOS's. */
     advanceMillis: Long = StartGallerySpec.ADVANCE_MILLIS,
@@ -248,12 +251,13 @@ fun StartGallery(
                     ),
                 )
                 Spacer(Modifier.height(artGap))
-                SlideWordsRoom(slides, own = page, textColor = textColor, secondaryColor = secondaryColor)
+                SlideWordsRoom(slides + room, own = page, textColor = textColor, secondaryColor = secondaryColor)
             }
         }
         Spacer(Modifier.height(dotsGap))
-        Row(Modifier.testTag(StartGalleryTags.DOTS), horizontalArrangement = Arrangement.Center) {
-            slides.forEachIndexed { index, slide ->
+        // One slide has no dots, but keeps their row.
+        Row(Modifier.height(StartGallerySpec.dotTarget).testTag(StartGalleryTags.DOTS), horizontalArrangement = Arrangement.Center) {
+            if (slides.size > 1) slides.forEachIndexed { index, slide ->
                 val current = index == pager.currentPage
                 val title = stringResource(slide.title)
                 Box(

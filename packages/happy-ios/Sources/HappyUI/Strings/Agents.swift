@@ -15,8 +15,8 @@ extension Strings {
     // (commandPaletteResults.ts `actionRows`).
     public static let quickActions = "Quick actions"
     public static let settingsResults = "Settings"
-    public static let newWork = "New task"
-    public static let newWorkWithPicture = "New task with a picture"
+    public static let newWork = "New thread"
+    public static let newWorkWithPicture = "New thread with a picture"
     public static let openSettingsAction = "Open settings"
     /// `happyAgentSpaceLabel`: work is "New" until it has a name.
     public static let untitled = "New"
@@ -38,12 +38,14 @@ extension Strings {
     public static func filesNotSent(_ names: [String]) -> String {
         names.count == 1 ? "\(names[0]) wasn't attached" : "\(names.count) files weren't attached"
     }
-    public static let closeNewWork = "Close new task"
+    public static let closeNewWork = "Close new thread"
     public static let leaveTask = "Leave task"
     /// A Surface's, as desktop's menu says it.
     public static let leaveSurface = "Leave"
     public static let archiveTask = "Archive task"
     public static let archiveBot = "Archive bot"
+    /// A task's or bot's swipe action, as iOS names it.
+    public static let archive = "Archive"
     /// What a Happy Cloud server refused because of the person's role
     /// (`403 forbidden`), or a bot it won't let go (`botRefusal`), in our
     /// words, never the server's; nil for any other error.
@@ -53,7 +55,13 @@ extension Strings {
     }
     public static let forbidden = "You don’t have permission to do that."
     /// In the composer's place where the person's role can't write.
-    public static let readOnlyConversation = "You can read this conversation, but your role can’t send messages."
+    public static let readOnlyConversation = "You can read this conversation, but you don’t have permission to send messages."
+    /// In the composer's place in an archived task the person may not
+    /// restore (`TaskAccess.locked`).
+    public static let taskArchivedLocked = "This task is archived. Only its owner or a team owner can bring it back."
+    /// In the composer's place while a task's agent cleans up before its
+    /// archive (`TaskAccess.archiving`); it is brought back once that ends.
+    public static let taskBeingArchived = "Being archived…"
     /// A Happy Cloud server's refusals to take a bot away
     /// (`409 system_bot_protected`, `409 last_admin_bot`), plainly; nil
     /// for any other error.
@@ -147,6 +155,29 @@ extension Strings {
     public static let handled = "Handled"
     public static func switchAndContinue(_ target: String) -> String { "Switch to \(target) and continue" }
     public static func switched(_ target: String) -> String { "Switched to \(target)" }
+    /// Its Details: what a team's own endpoint was sent, with Copy.
+    public static let failureDetails = "Details"
+    public static let endpointURL = "Endpoint URL"
+    public static let modelSent = "Model sent"
+    public static let httpStatus = "HTTP status"
+    public static let errorCode = "Error code"
+    public static let copyDetails = "Copy details"
+    public static let copiedDetails = "Copied"
+    /// A message that doesn't match the protocol schema, in its place.
+    public static let messageFailedToDisplay = "Hey, this message failed to display."
+    public static let reportBug = "Report bug"
+    /// Its bug report on GitHub, filled in: which agent and message, when
+    /// their IDs are plain, and where and how it failed, never what it said.
+    public static func messageFailedReport(agentId: String?, messageId: String?, problem: String) -> (title: String, body: String) {
+        let body = """
+        A message in a conversation failed to display on iOS.
+
+        - Agent: \(agentId ?? "unknown")
+        - Message: \(messageId ?? "unknown")
+        - Problem: \(problem)
+        """
+        return ("iOS: a message failed to display", body)
+    }
     /// Under a long message cut to its first lines, and opened (desktop's).
     public static let showFull = "Show full"
     public static let showLess = "Show less"
@@ -209,7 +240,10 @@ extension Strings {
         case "image": "Image"
         case "image_series": "Image series"
         case "video": "Video"
-        case "document": "Document"
+        case "document": "File"
+        case "rich_document": "Document"
+        case "todo": "Todo list"
+        case "calendar": "Calendar"
         case "gen_ui": "Gen UI"
         default: "Artifact"
         }
@@ -263,12 +297,10 @@ extension Strings {
 
     // The composer's pickers (desktop's ComposerModelControl, flattened).
     public static let model = "Model"
-    /// The four permission modes a message runs with (API.md's `permissionMode`).
+    /// The permission modes a message runs with (API.md's `permissionMode`).
     public static let permission = "Permission"
     public static func permissionName(_ mode: String) -> String {
         switch mode {
-        case "read_only": "Read only"
-        case "workspace_write": "Workspace write"
         case "auto": "Auto"
         case "full_access": "Full access"
         default: mode
@@ -276,8 +308,6 @@ extension Strings {
     }
     public static func permissionDetail(_ mode: String) -> String? {
         switch mode {
-        case "read_only": "Reads files; changes nothing."
-        case "workspace_write": "Changes files in its workspace only."
         case "auto": "Anything past its workspace is reviewed first."
         case "full_access": "Acts on the whole computer without asking."
         default: nil
@@ -286,6 +316,12 @@ extension Strings {
 
     public static let provider = "Provider"
     public static let effort = "Effort"
+    /// Desktop's Speed menu; its choices are named by the computer.
+    public static let speed = "Speed"
+    /// The effort chip's name when it opens the speeds too.
+    public static let effortAndSpeedKind = "Effort and speed"
+    /// The effort chip with a speed other than the default: "High · Fast".
+    public static func effortAndSpeed(_ effort: String, _ speed: String) -> String { "\(effort) · \(speed)" }
     public static let modelsNotConfigured = "Models not configured"
     public static let hiddenAccount = "Hidden account. It still works; it’s only kept out of the lists."
     public static func accountRemoved(_ name: String) -> String { "The \(name) account is no longer configured on this Happy Agent." }
@@ -308,8 +344,16 @@ extension Strings {
     public static func chipLabel(_ kind: String, _ value: String) -> String { "\(kind): \(value)" }
     /// The lists' names, as desktop labels its panels.
     public static let selectModel = "Select model"
+    /// Under a team endpoint's model: the exact name it is sent as.
+    public static func sentAs(_ wire: String) -> String { "Sent as \(wire)" }
     public static let selectEffort = "Select effort"
+    public static let selectSpeed = "Select speed"
+    public static let selectEffortAndSpeed = "Select effort and speed"
     public static func accountsOf(_ service: String) -> String { "\(service) account" }
+    /// A Happy Cloud connection as a choice: the provider picks which of its accounts.
+    public static let anyAccount = "Any account"
+    /// Under a connection's accounts: a pick is where a chat starts, not a promise.
+    public static let fallsBack = "Falls back to another account if refused"
     /// A service's heading, read aloud: its account and each window it shows.
     public static func headingLabel(_ service: String, _ account: String, _ windows: [String]) -> String {
         (["\(service) account: \(account)"] + windows).joined(separator: ", ")

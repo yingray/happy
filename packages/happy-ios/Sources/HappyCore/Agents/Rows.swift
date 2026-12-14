@@ -69,7 +69,8 @@ public struct Row: Equatable, Sendable, Identifiable {
     public enum Mark: Equatable, Sendable {
         /// No mark and no lane: the label starts where the mark would.
         case none
-        /// Happy's own logo.
+        /// The Chief of Staff without a picture of its own: its own picture
+        /// as happy-agent draws it.
         case happy
         /// The seedling, its shape seeded by the space ID.
         case seedling(seed: String)
@@ -128,17 +129,39 @@ public struct Row: Equatable, Sendable, Identifiable {
     public var hasShownSessions = false
     /// A Surface row's type: `todo`, `document`, `calendar`, `system_monitor` or `chat`.
     public var surfaceType: String?
+    /// The artifact a Surface kept for one opens (desktop's `surfaceTargetOpen`).
+    public var artifactId: String?
+    /// A Space the user opened on this account, in its last chosen scope.
+    public var openSpace: SpaceApp.Opened?
     /// When the conversation last did something (ms since 1970, to the
     /// minute): what search's recent conversations are ordered by.
     public var activityTime: Double?
     public var lineChanges: GitLineChanges?
     /// A muted bot's, or under one: drawn with no status or dot.
     public var muted = false
+    /// A bot whose name, picture and instructions the person may change
+    /// (its `editable`).
+    public var editable = false
     /// A count at the row's end, as iOS's lists show one (the Feed's unread
     /// entries); nil for none.
     public var count: Int?
+    /// A subtask's row, under its task or bot: its unread stands out only
+    /// where the person asked for it (`HomeSnapshot.quietingSubtasks`).
+    public var isSubtask = false
     /// A line under the title: what a search found in the content.
     public var detail: String?
+    /// The pin group a task's row stands in, or a group's heading heads;
+    /// nil for anything else.
+    public var pinGroupId: String?
+    /// A task's own row on a server with pins: the person may pin it, and
+    /// Recent's order is the server's, not one a finger sets.
+    public var pinnable = false
+    /// A draft task, nobody else's to see until its first message: the row
+    /// says "Draft" where a count would stand.
+    public var isDraft = false
+    /// A channel's or DM's unread messages (`MessagingRules.badge`): a count
+    /// at the row's end, or a dot in its trailing square.
+    public var badge: MessagingRules.Badge = .none
 
     public init(id: String, nodeId: String, kind: Kind, depth: Int = 0, label: String, mark: Mark = .none, status: Status = .none, unread: Bool = false, collapsed: Bool? = nil, isHappy: Bool = false, agentId: String? = nil, workspaceId: String? = nil, spaceId: String? = nil, targetKind: String? = nil, isUntouchedSeedling: Bool = false) {
         self.id = id
@@ -162,7 +185,7 @@ public struct Row: Equatable, Sendable, Identifiable {
 
     /// Something stands in the trailing square: a question, a wait, or a new
     /// row's dot.
-    public var hasTrailingMark: Bool { status != .working && (status == .waiting || status == .awaitingInput || isNew) }
+    public var hasTrailingMark: Bool { status != .working && (status == .waiting || status == .awaitingInput || isNew || badge == .dot) }
 }
 
 /// The document as the rows the sidebar draws.
@@ -247,6 +270,11 @@ public enum Rows {
     }
 
     private static func spaceRows(_ node: SpaceSidebarNode, _ space: AgentWire.Space, depth: Int, spaces: [String: AgentWire.Space], places: Places, agentIcons: [String: AgentWire.LibraryIcon], labels: Labels, held: Set<String>) -> [Row] {
+        // A Surface the phone doesn't show isn't listed; what was put under
+        // it stays, in its place.
+        if space.target.kind == "surface", !SurfaceKinds.shown(places.surface(space.target.id)?.type) {
+            return nested(node.children, depth: depth, spaces: spaces, places: places, agentIcons: agentIcons, labels: labels, held: held)
+        }
         let children = nested(node.children, depth: depth + 1, spaces: spaces, places: places, agentIcons: agentIcons, labels: labels, held: held)
         let conversation = places.conversation(space)
         var row = Row(
@@ -283,7 +311,7 @@ public enum Rows {
     static func minute(_ ms: Double) -> Double { (ms / 60_000).rounded(.down) * 60_000 }
 
     static func sessionTree(_ agents: [AgentWire.Agent]) -> [SidebarDocumentEdits.SessionTree] {
-        agents.filter { $0.archivedAt == nil }.map { SidebarDocumentEdits.SessionTree(id: $0.id, children: sessionTree($0.subtasks ?? [])) }
+        agents.filter { !$0.isArchived }.map { SidebarDocumentEdits.SessionTree(id: $0.id, children: sessionTree($0.subtasks ?? [])) }
     }
 
     /// Whether showing `node`'s sessions would bring any, as
@@ -318,6 +346,7 @@ public enum Rows {
                 collapsed: children.isEmpty ? nil : !node.expanded,
                 agentId: agent.id, workspaceId: agent.workspaceId
             )
+            row.isSubtask = true
             row.activityTime = agent.activityAt.map(minute)
             // A subtask's own subtasks show and hide under it as a row's do.
             row.sessions = sessionTree(agent.subtasks ?? [])
@@ -331,13 +360,14 @@ public enum Rows {
         return rows
     }
 
-    /// `happyAgentSpaceMark`: Happy's logo; the seedling while the work takes
+    /// `happyAgentSpaceMark`: the Chief of Staff's own picture where its
+    /// computer serves none; the seedling while the work takes
     /// shape; the chosen clay icon or picture; a face; then the seedling for
     /// unnamed work. Past that a bot, task or agent wears its placeholder
     /// where desktop draws the plain glyph of what it is; a Surface keeps
     /// its glyph.
     static func mark(_ space: AgentWire.Space, places: Places) -> Row.Mark {
-        if places.isHappy(space) { return .happy }
+        if places.isHappy(space), places.bot(space.target.id)?.avatar == nil { return .happy }
         switch space.icon {
         case .seedling?: return .seedling(seed: space.id)
         case .library(let slug)? where ClayIcons.contains(slug): return .clay(slug)
@@ -391,7 +421,7 @@ public enum Rows {
     /// scheduled wait is the low modifier, so a session waiting while its
     /// subtasks work is working.
     static func activity(_ agent: AgentWire.Agent) -> Row.Status {
-        let children = (agent.subtasks ?? []).filter { $0.archivedAt == nil }
+        let children = (agent.subtasks ?? []).filter { !$0.isArchived }
         let below = children.map(activity)
         if agent.pendingQuestionId != nil || below.contains(.awaitingInput) { return .awaitingInput }
         // The host's count takes in the subtasks; only hidden children need it.

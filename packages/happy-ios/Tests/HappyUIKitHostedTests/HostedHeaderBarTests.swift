@@ -94,24 +94,48 @@ final class HostedHeaderBarTests: XCTestCase {
         ListState(ids: sidebar.rows.map(\.id), offset: sidebar.contentOffsetY, inset: sidebar.contentInsets, frame: sidebar.frame)
     }
 
-    func testAgentHomeBarIsClearWithTheSwitcherAloneAtTheLeft() async throws {
+    /// An iPhone's ☰ (its drawer's) at the left and the switcher the
+    /// bar's title, centred; the iPad's switcher at the left.
+    func testAgentHomeBarIsClearWithTheSwitcherAtTheLeft() async throws {
         let (window, _, home, _) = try await agentHome(style: .light)
         defer { window.isHidden = true }
         let item = home.navigationItem
         XCTAssertTrue(item.searchController === home.search.controller)
-        XCTAssertEqual(item.leftBarButtonItems?.count, 1)
-        XCTAssertEqual(item.leftBarButtonItem?.customView?.accessibilityIdentifier, "account-switcher")
-        let switcher = try XCTUnwrap(item.leftBarButtonItem?.customView)
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
+        let left = item.leftBarButtonItems?.map { $0.customView?.accessibilityIdentifier ?? $0.accessibilityIdentifier } ?? []
+        XCTAssertEqual(left, phone ? ["drawer-menu"] : ["account-switcher"])
+        let switcher = try XCTUnwrap(item.accountSwitcher)
+        XCTAssertEqual(item.titleView === switcher, phone)
+        if phone, let bar = home.navigationController?.navigationBar {
+            let frame = switcher.convert(switcher.bounds, to: bar)
+            XCTAssertEqual(frame.midX, bar.bounds.midX, accuracy: 1, "the switcher isn't centred")
+        }
         // The bar gives a custom item 36: the picture must sit inside it.
-        for child in switcher.subviews where !child.isHidden {
+        // The title's own glass reaches round it, as the bar's does.
+        for child in switcher.subviews where !child.isHidden && !(child is GlassCapsuleView) {
             XCTAssertTrue(switcher.bounds.contains(child.frame), "\(child) is cut by the bar")
         }
         let right = item.rightBarButtonItems?.map(\.accessibilityIdentifier) ?? []
-        // Right to left: Settings, then the call.
-        XCTAssertEqual(right, ["settings", "voice-call"])
+        // Right to left: Settings, then the call; an iPhone's Settings is
+        // its drawer's.
+        XCTAssertEqual(right, UIDevice.current.userInterfaceIdiom == .phone ? ["voice-call"] : ["settings", "voice-call"])
         XCTAssertTrue(home.toolbarItems?.contains { $0.accessibilityIdentifier == "compose" } == true)
         let bar = try XCTUnwrap(home.navigationController?.navigationBar)
         Self.assertClear(bar)
+    }
+
+    /// As the sidebar, the call stays beside the switcher, as on the phone;
+    /// only settings leaves, for the sidebar's foot.
+    func testAsTheSidebarTheCallStaysInTheHeader() async throws {
+        let (window, navigation, home, _) = try await agentHome(style: .light)
+        defer { window.isHidden = true }
+        navigation.traitOverrides.isSidebarColumn = true
+        navigation.updateTraitsIfNeeded()
+        home.updateTraitsIfNeeded()
+        XCTAssertTrue(home.traitCollection.isSidebarColumn)
+        let right = home.navigationItem.rightBarButtonItems?.map(\.accessibilityIdentifier) ?? []
+        XCTAssertEqual(right, ["voice-call"])
+        XCTAssertEqual(home.navigationItem.accountSwitcher?.accessibilityIdentifier, "account-switcher")
     }
 
     func testSearchOpensFindsAndClosesWithoutMovingHome() async throws {
@@ -129,9 +153,11 @@ final class HostedHeaderBarTests: XCTestCase {
             home.search.begin()
             try await Task.sleep(for: .milliseconds(600))
             XCTAssertTrue(home.search.isActive)
-            // The header stays as it was: account and settings, while search is open.
-            XCTAssertEqual(home.navigationItem.leftBarButtonItem?.customView?.accessibilityIdentifier, "account-switcher")
-            XCTAssertEqual(home.navigationItem.rightBarButtonItems?.first?.accessibilityIdentifier, "settings")
+            // The header stays as it was: account and settings (an
+            // iPhone's call, its settings the drawer's), while search is open.
+            let outermost = UIDevice.current.userInterfaceIdiom == .phone ? "voice-call" : "settings"
+            XCTAssertEqual(home.navigationItem.accountSwitcher?.accessibilityIdentifier, "account-switcher")
+            XCTAssertEqual(home.navigationItem.rightBarButtonItems?.first?.accessibilityIdentifier, outermost)
             XCTAssertEqual(state(sidebar), before, "opening search moved home")
             let results = try XCTUnwrap(Self.subview(HomeSearchResultsView.self, in: home.view))
             XCTAssertTrue(results.showsResults, "empty search also covers home")
@@ -174,8 +200,8 @@ final class HostedHeaderBarTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(600))
             XCTAssertFalse(home.search.isActive)
             XCTAssertFalse(results.showsResults)
-            XCTAssertEqual(home.navigationItem.leftBarButtonItem?.customView?.accessibilityIdentifier, "account-switcher")
-            XCTAssertEqual(home.navigationItem.rightBarButtonItems?.first?.accessibilityIdentifier, "settings")
+            XCTAssertEqual(home.navigationItem.accountSwitcher?.accessibilityIdentifier, "account-switcher")
+            XCTAssertEqual(home.navigationItem.rightBarButtonItems?.first?.accessibilityIdentifier, outermost)
             XCTAssertEqual(state(sidebar), before, "closing search moved home")
             keep(window, "search-closed-\(name)")
         }
@@ -249,12 +275,18 @@ final class HostedHeaderBarTests: XCTestCase {
         defer { window.isHidden = true }
         window.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(home.navigationItem.leftBarButtonItem?.customView?.accessibilityIdentifier, "account-switcher")
+        XCTAssertEqual(home.navigationItem.accountSwitcher?.accessibilityIdentifier, "account-switcher")
         // Read on screen from the left: filter, compose (when this home
-        // composes), settings outermost. Named, so a test needs no label.
+        // composes), settings outermost; an iPhone's settings is its
+        // drawer's, behind ☰ at the left. Named, so a test needs no label.
         let trailing = (home.navigationItem.rightBarButtonItems ?? []).reversed().compactMap(\.accessibilityIdentifier)
         XCTAssertEqual(trailing.first, "filter")
-        XCTAssertEqual(trailing.last, "settings")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            XCTAssertFalse(trailing.contains("settings"))
+            XCTAssertEqual(home.navigationItem.leftBarButtonItem?.accessibilityIdentifier, "drawer-menu")
+        } else {
+            XCTAssertEqual(trailing.last, "settings")
+        }
         XCTAssertNil(home.navigationItem.standardAppearance)
         Self.assertClear(navigation.navigationBar)
         keep(window, "legacy-home-light")
@@ -292,11 +324,11 @@ final class HostedHeaderBarTests: XCTestCase {
         // The button draws the first active one, so the tick belongs there.
         let shown = try XCTUnwrap(accounts.first(where: \.isActive))
         XCTAssertEqual(ticked.first?.accessibilityIdentifier, "account-\(shown.id)")
-        // Every account is still offered, with Add and, in a preview build,
-        // Happy Cloud; Manage Accounts is gone (Settings' accounts card
-        // signs one out from its row).
-        XCTAssertEqual(actions.dropFirst(accounts.count).map(\.accessibilityIdentifier), ["account-add", "account-cloud"])
-        XCTAssertEqual(actions.count, accounts.count + 2)
+        // Every account is still offered, with one Add (Self Hosted or
+        // Happy Cloud, or a scanned code); Manage Accounts is gone
+        // (Settings' accounts card signs one out from its row).
+        XCTAssertEqual(actions.dropFirst(accounts.count).map(\.accessibilityIdentifier), ["account-add"])
+        XCTAssertEqual(actions.count, accounts.count + 1)
         XCTAssertFalse(actions.contains { $0.accessibilityIdentifier == "account-manage" })
     }
 

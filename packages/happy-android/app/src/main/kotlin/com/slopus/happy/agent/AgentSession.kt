@@ -7,16 +7,20 @@ import com.slopus.happy.connection.AgentIdentity
 import com.slopus.happy.connection.RequestCategory
 import com.slopus.happy.connection.agentTransport
 import com.slopus.happy.connection.Transport
+import com.slopus.happy.conversation.AccountUsage
 import com.slopus.happy.conversation.HeldConversations
 import com.slopus.happy.conversation.Mode
 import com.slopus.happy.conversation.ModelPreferences
 import com.slopus.happy.conversation.NewSessionStart
+import com.slopus.happy.conversation.ScrollPlace
 import com.slopus.happy.conversation.UnsentWork
 import com.slopus.happy.data.DiskThread
 import com.slopus.happy.diagnostics.Timing
 import com.slopus.happy.diagnostics.traced
 import com.slopus.happy.documents.DocumentLibrary
 import com.slopus.happy.documents.DocumentStreams
+import com.slopus.happy.viewers.AgentViewersBackend
+import com.slopus.happy.viewers.Viewers
 import com.slopus.happy.feed.AgentFeedRoutes
 import com.slopus.happy.feed.FeedLibrary
 import com.slopus.happy.feed.FeedCovers
@@ -103,11 +107,27 @@ class AgentSession internal constructor(
     private val random: Random = Random.Default,
     /** Plays desktop's completion chime ([CompletionWatch] decides when). */
     private val chime: () -> Unit = {},
+    /** Plays the sound of a person's message in a channel or DM ([com.slopus.happy.messaging.HumanSoundWatch] decides when). */
+    private val humanSound: () -> Unit = {},
     private val openChat: () -> String? = { null },
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     initiallyActive: Boolean = false,
     /** Appearance's Group tool calls, which this connection's chats follow ([com.slopus.happy.conversation.ToolSections]). */
     val toolCallsGrouped: StateFlow<Boolean> = MutableStateFlow(false),
+    /** Appearance's Show thinking, which this connection's chats follow: off, they hold no thinking rows. */
+    val thinkingShown: StateFlow<Boolean> = MutableStateFlow(false),
+    /** Each Happy Cloud server's last onboarding: [onboarding] starts from it, and keeps what it reads. */
+    private val onboardingCache: com.slopus.happy.onboarding.CloudOnboardingMarks? = null,
+    /** Onboarding completed here: the agent the server landed the person in, null for home. */
+    private val onboardingCompleted: (landing: String?) -> Unit = {},
+    /** A new message queued by the person on this device, once per send. */
+    internal val onUserMessage: () -> Unit = {},
+    /**
+     * Takes away the push alerts shown for a chat (the agent's id), and any
+     * named by their notification ids: the person wrote there, from this
+     * phone or another device (`push.notification.cleared`).
+     */
+    internal val clearPushes: (agentId: String, notificationIds: List<String>) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]) + Dispatchers.IO)
     private val linkLock = Mutex()
@@ -130,7 +150,13 @@ class AgentSession internal constructor(
         val renew: (suspend (String) -> String)? = if (credentials.oauth != null) { stale -> connections.renew(connectionId, stale) } else null
         // The sign-in this request is made under: only its refusal signs out, never a newer one's.
         val grant = connections.grant(connectionId)
-        AgentClient.Link(transport, connections.bearer(connectionId, credentials), renew, credentials.oauth?.let { { profile -> connections.signedOut(connectionId, profile, grant) } })
+        AgentClient.Link(
+            transport,
+            connections.bearer(connectionId, credentials),
+            renew,
+            credentials.oauth?.let { { profile -> connections.signedOut(connectionId, profile, grant) } },
+            credentials.oauth?.let { { access -> connections.update(connectionId) { it.copy(access = access) } } },
+        )
     }
 
     // Empty until the kept catalog is read off the main thread (init), then live.
@@ -154,6 +180,15 @@ class AgentSession internal constructor(
     private var healthStopped = false
     private var healthClosed = false
     val phase: StateFlow<SyncPhase> = phaseState.asStateFlow()
+    private val drainingState = MutableStateFlow(false)
+    /**
+     * The daemon said it is draining to restart (its hello's `draining`, or
+     * `daemon.draining`): writes are refused until a new process says hello.
+     * Kept through the reconnect in between (iOS's `HomeSnapshot.draining`).
+     */
+    val draining: StateFlow<Boolean> = drainingState.asStateFlow()
+    /** The process the last hello came from: a `daemon.draining` replayed from the one before isn't this one's. */
+    @Volatile private var helloDaemon: String? = null
     /** Home's P0 only; later resource refreshes never keep its title updating. */
     val homeUpdating: StateFlow<Boolean> = phase.map { it == SyncPhase.P0Connecting || it == SyncPhase.P0Live }
         .stateIn(scope, SharingStarted.Eagerly, false)
@@ -306,8 +341,9 @@ class AgentSession internal constructor(
     val server: String? = connections.accounts.value.firstOrNull { it.id == connectionId }?.server
 
     /**
-     * What the person may do here: a Happy Cloud server's role, read on
-     * every connect and `role.*` event; any other server gates nothing.
+     * What the person may do here: what a Happy Cloud server's teams grant
+     * them, read on every connect and `team.*` and `member.updated` event;
+     * any other server gates nothing.
      */
     val permissions: StateFlow<ServerPermissions> =
         if (com.slopus.happy.connection.HappyCloud.isServer(server)) {
@@ -317,6 +353,9 @@ class AgentSession internal constructor(
         }
 
     private val gitSnapshots = MutableStateFlow<Map<String, WorkspaceLineChanges>>(emptyMap())
+    private val taskChanges = MutableStateFlow(TaskLineChanges())
+    private val taskChangesQueued = AtomicBoolean(false)
+    private val taskChangesLock = Mutex()
     private val chatReads = MutableStateFlow(0)
 
     /** Only bookkeeping: chat reads are never held behind secondary work. */
@@ -352,13 +391,82 @@ class AgentSession internal constructor(
         keep = { value -> withContext(Dispatchers.IO) { keepResource(FeedLibrary.RESOURCE, value) } },
     )
 
+    /** Only the explicit health flag enables Spaces. Never probe a server that did not offer them. */
+    private val spacesAvailability = keptCapability("spaces-available")
+    val spacesAvailable: StateFlow<Boolean> get() = spacesAvailability.available
+
     /** Whether home lists Plugins: bootstrap health's `capabilities.plugins`. */
     private val pluginsAvailability = keptCapability(com.slopus.happy.plugins.PluginsAvailability.RESOURCE)
     val pluginsAvailable: StateFlow<Boolean> get() = pluginsAvailability.available
 
-    /** Whether home lists Pipelines: bootstrap health's `capabilities.pipelines`, never probed. */
+    /** Whether the server runs pipelines: bootstrap health's `capabilities.pipelines`, never probed. */
     private val pipelinesAvailability = keptCapability(PIPELINES_AVAILABLE)
-    val pipelinesAvailable: StateFlow<Boolean> get() = pipelinesAvailability.available
+
+    /** Whether the server has feature plugins: bootstrap health's `capabilities.features`, never probed. */
+    private val featuresAvailability = keptCapability(FEATURES_AVAILABLE)
+
+    /**
+     * Which of Happy's features are available to the person here
+     * (happy-cluster API.md, "Feature plugins"): whether their account has
+     * each feature plugin installed. Without health's flag, every one is.
+     */
+    val features = FeaturesSource(
+        ClusterFeatures(client), events, served = featuresAvailability.available,
+        kept = { withContext(Dispatchers.IO) { cachedResource(FeaturesSource.RESOURCE) } },
+        keep = { value -> withContext(Dispatchers.IO) { keepResource(FeaturesSource.RESOURCE, value) } },
+        scope = scope,
+    )
+
+    /** The person uninstalled the Pipelines plugin: every way to Pipelines hides, and a pipeline page open leaves. */
+    val pipelinesTurnedOff: StateFlow<Boolean> = features.unavailable(Feature.PIPELINES)
+
+    /** Whether home lists Pipelines: the server runs them and the person has the Pipelines plugin installed. */
+    val pipelinesAvailable: StateFlow<Boolean> = combine(pipelinesAvailability.available, pipelinesTurnedOff) { served, off -> served && !off }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, false)
+
+    /** Whether Settings lists Inference (the agent's accounts): bootstrap health's `capabilities.providerSignIn`, never probed. */
+    private val providerSignInAvailability = keptCapability(PROVIDER_SIGN_IN_AVAILABLE)
+    val providerSignInAvailable: StateFlow<Boolean> get() = providerSignInAvailability.available
+
+    /**
+     * Whether Settings lists Billing: `GET /v0/payments` answered (happy-cluster
+     * API.md, "Payments"; a 403 without `payments.manage` hides it, silently).
+     * Kept, so the row doesn't come and go; asked again each time Settings
+     * shows ([checkBilling]), never on connect, so startup asks nothing more.
+     */
+    private val billingAvailability = CapabilityAvailability(
+        probe = { ClusterPayments.readable(client) },
+        kept = { withContext(Dispatchers.IO) { (cachedResource(BILLING_AVAILABLE)?.get("available") as? kotlinx.serialization.json.JsonPrimitive)?.content?.toBooleanStrictOrNull() } },
+        keep = { value -> withContext(Dispatchers.IO) { keepResource(BILLING_AVAILABLE, JsonObject(mapOf("available" to kotlinx.serialization.json.JsonPrimitive(value)))) } },
+        scope = scope,
+    )
+    val billingAvailable: StateFlow<Boolean> get() = billingAvailability.available
+
+    /** Asks `GET /v0/payments` again: no health flag advertises it, so the probe always runs. */
+    fun checkBilling() = billingAvailability.noteHealth(false)
+
+    /** Whether an artifact's page sets and removes its picture: bootstrap health's `capabilities.artifactImages`. */
+    private val artifactImagesAvailability = keptCapability(ARTIFACT_IMAGES_AVAILABLE)
+    val artifactImagesAvailable: StateFlow<Boolean> get() = artifactImagesAvailability.available
+
+    /** Whether Settings lists System monitor: bootstrap health's `capabilities.systemMonitorSurfaces` or `hostSystemMonitor`. */
+    private val systemMonitorAvailability = keptCapability(SYSTEM_MONITOR_AVAILABLE)
+    val systemMonitorAvailable: StateFlow<Boolean> get() = systemMonitorAvailability.available
+
+    /** Whether the machine's monitor is read with no Surface (`GET /v0/system-monitor`): bootstrap health's `capabilities.hostSystemMonitor`. */
+    private val hostSystemMonitorAvailability = keptCapability(HOST_SYSTEM_MONITOR_AVAILABLE)
+    val hostSystemMonitorAvailable: StateFlow<Boolean> get() = hostSystemMonitorAvailability.available
+
+    /**
+     * Whether new work is made as a draft task the moment compose opens it: bootstrap health's
+     * `capabilities.taskDrafts`. Without it a new chat makes its task on its first send.
+     */
+    private val taskDraftsAvailability = keptCapability(TASK_DRAFTS_AVAILABLE)
+    val taskDraftsAvailable: StateFlow<Boolean> get() = taskDraftsAvailability.available
+
+    /** The provider accounts' sign-ins (Settings › Inference), made when a page first asks. */
+    val providerAccounts: ProviderAccounts by lazy { ProviderAccounts(AgentProviderSignIns(client), events, scope) }
 
     /** A capability kept in the connection's resources under [resource], so home's row doesn't come and go on each start. */
     private fun keptCapability(resource: String) = CapabilityAvailability(
@@ -368,9 +476,143 @@ class AgentSession internal constructor(
         scope = scope,
     )
 
-    /** A Happy Cloud server's onboarding gates for this person, which its flow over home follows; null on any other server. */
-    val onboarding: com.slopus.happy.onboarding.OnboardingSource? =
-        if (client.cloud) com.slopus.happy.onboarding.OnboardingSource({ com.slopus.happy.onboarding.OnboardingApi.read(client) }, events, active, scope) else null
+    private val setupState = MutableStateFlow<Boolean?>(null)
+
+    /**
+     * What a connection whose home waits on a computer
+     * ([com.slopus.happy.connection.AgentConnection.awaitsSetup]) last
+     * heard of the setup under way there: false while it is, null until
+     * something says. A freshly paired computer says it of its own setup
+     * (`completed`), which has nothing to do with a Happy Cloud server's
+     * [onboarding]; a Happy Cloud server whose setup was handed to a
+     * computer ([awaitComputerSetup]) says it of this person's
+     * onboarding (`finished`), which the computer is walking them through.
+     * The phone completes neither while it waits.
+     */
+    val setupCompleted: StateFlow<Boolean?> = setupState.asStateFlow()
+
+    private fun awaitsSetup() = connections.accounts.value.any { it.id == connectionId && it.awaitsSetup }
+
+    /**
+     * The computer's word on its setup, [said] (`completed`): home waits
+     * only on an explicit false. Anything else (done, or a computer that
+     * doesn't say: an older one, or one set up long ago) ends the wait for
+     * good.
+     */
+    private suspend fun setupSaid(said: Boolean?) {
+        if (!awaitsSetup()) return
+        if (said == false) {
+            setupState.value = false
+        } else {
+            setupState.value = true
+            connections.update(connectionId) { it.copy(awaitsSetup = false) }
+        }
+    }
+
+    /**
+     * A Happy Cloud server's word on this person's onboarding, while home
+     * waits for the computer's ([awaitComputerSetup]): [finished] opens
+     * home. A walk begun on this phone before the wait has nothing left to
+     * show then, so it is put away, as its own Save and exit would
+     * (nothing is completed or skipped by that).
+     */
+    private suspend fun cloudSetupSaid(driver: com.slopus.happy.onboarding.OnboardingDriver, finished: Boolean) {
+        if (!awaitsSetup()) return
+        if (finished && driver.flow.value.plan?.blocked != true) driver.send(com.slopus.happy.onboarding.Event.Exit)
+        setupSaid(finished)
+    }
+
+    /**
+     * Asks a freshly paired computer whether its setup is done
+     * (`GET /v0/onboarding`): nothing tells the phone when it is, so the
+     * waiting home asks while it shows. A computer without the route has
+     * nothing to wait for; one that couldn't be asked just now is asked again.
+     */
+    suspend fun checkSetup() {
+        if (!awaitsSetup()) return
+        val driver = onboarding
+        if (driver != null) {
+            // Happy Cloud: the onboarding's own read, which every screen of it then has too. One that couldn't be read is read again.
+            try {
+                driver.check()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return
+            }
+            // Said here as well as by the collector: an answer equal to the last one is not told twice.
+            driver.answered.value?.let { cloudSetupSaid(driver, it.finished) }
+            return
+        }
+        val answer = try {
+            client.decode<JsonObject>("GET", "/v0/onboarding")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AgentApiException) {
+            if (e.status != 404) return
+            null
+        } catch (_: Exception) {
+            return
+        }
+        setupSaid(answer.setupCompleted())
+    }
+
+    /**
+     * The person's Open anyway: home opens, whatever is said of the setup.
+     * On a Happy Cloud server that is the phone's own onboarding again, over
+     * home, for whatever is still open: the way on when the computer's was
+     * abandoned.
+     */
+    suspend fun openWithoutSetup() {
+        connections.update(connectionId) { it.copy(awaitsSetup = false) }
+    }
+
+    /**
+     * The person handed the rest of this Happy Cloud server's onboarding to
+     * a computer (the AI step's Set up AI on your computer): the computer
+     * walks them through what is left, so home here waits for that
+     * ("Continue setup on your computer") rather than asking the same steps
+     * on the phone, and opens by itself once the server says they are
+     * finished. Nothing is completed or skipped meanwhile. Not at all where
+     * it last said nothing is left, and never on a server that is not Happy
+     * Cloud's.
+     */
+    suspend fun awaitComputerSetup() {
+        val driver = onboarding ?: return
+        if ((driver.answered.value ?: driver.flow.value.onboarding)?.finished == true) return
+        connections.update(connectionId) { it.copy(awaitsSetup = true) }
+        // Waiting at once on what it has said while this ran (read after the wait began: an answer that lands now is
+        // heard by the collector); what was kept from an earlier run only says it is connecting.
+        val heard = driver.answered.value
+        if (heard != null) cloudSetupSaid(driver, heard.finished) else setupState.value = null
+    }
+
+    /**
+     * A Happy Cloud server's onboarding for this person, the flow over its
+     * home, from what it last answered on this phone until read; null on
+     * any other server.
+     */
+    val onboarding: com.slopus.happy.onboarding.OnboardingDriver? =
+        if (client.cloud) {
+            com.slopus.happy.onboarding.OnboardingDriver(
+                read = {
+                    val answer = client.decode<JsonObject>("GET", "/v0/onboarding")
+                    server?.let { onboardingCache?.keepOnboarding(it, answer) }
+                    com.slopus.happy.onboarding.CloudOnboarding.parse(answer)
+                },
+                // Never from a phone that waits for the computer's setup ([awaitComputerSetup]): the computer completes it.
+                complete = { if (awaitsSetup()) null else com.slopus.happy.onboarding.OnboardingApi.complete(client).also(onboardingCompleted) },
+                events = events, active = active, scope = scope,
+                initial = server?.let { onboardingCache?.onboarding(it) },
+            )
+        } else {
+            null
+        }
+
+    init {
+        // A wait for the computer's setup ([awaitComputerSetup]) follows the server: each answer its onboarding gives ends it or keeps it.
+        onboarding?.let { driver -> scope.launch { driver.answered.collect { answer -> answer?.let { cloudSetupSaid(driver, it.finished) } } } }
+    }
 
     /** What Feed entries name that the catalog doesn't hold: artifacts, and the todos they made. */
     val feedLookups: FeedLookups by lazy {
@@ -398,13 +640,48 @@ class AgentSession internal constructor(
         keep = { value -> withContext(Dispatchers.IO) { keepResource(TeamDirectory.RESOURCE, value) } },
     )
 
+    /** A change to the pins made here, when it was made, and the tasks it put back in Recent then. */
+    private class PendingPin(val change: PinChange, val at: Long, val returned: Map<String, Long>)
+
+    /** Pin changes made here and not yet answered, in the order they were made: shown over the server's state. */
+    private val pinChanges = MutableStateFlow<List<PendingPin>>(emptyList())
+
+    /** Sends pin changes one at a time, in order. */
+    private val pinLock = Mutex()
+
+    /**
+     * Happy Messaging on a Happy Cloud server (happy-cluster `/v0/messaging`):
+     * the person's channels and DMs, kept beside the catalog and read on
+     * every connect; null on any other server.
+     */
+    val messaging: com.slopus.happy.messaging.MessagingSource? =
+        if (client.cloud) {
+            com.slopus.happy.messaging.MessagingSource(
+                com.slopus.happy.messaging.ClusterMessaging(client), events, scope, me = { catalogState.value.userId },
+                kept = { withContext(Dispatchers.IO) { cachedResource(com.slopus.happy.messaging.MessagingSource.RESOURCE) } },
+                keep = { value -> withContext(Dispatchers.IO) { keepResource(com.slopus.happy.messaging.MessagingSource.RESOURCE, value) } },
+                fileClient = client,
+                keptDrafts = { cachedResource(com.slopus.happy.messaging.MessagingTextDrafts.RESOURCE) },
+                keepDrafts = { keepResource(com.slopus.happy.messaging.MessagingTextDrafts.RESOURCE, it) },
+                humanSound = humanSound,
+            )
+        } else {
+            null
+        }
+
     /** Home's rows, derived off the main thread; equal rows keep their instances. */
     val feed: StateFlow<AgentFeed> = combine(
-        catalogState, intents.pending, gitSnapshots,
+        combine(catalogState, pinChanges, ::Pair), intents.pending, combine(gitSnapshots, taskChanges, ::Pair),
         feedLibrary.state.map { if (it.available == true) it.unread else null }.distinctUntilChanged(),
-        combine(team.users, pluginsAvailable, pipelinesAvailable, ::Triple),
-    ) { catalog, pending, git, feedUnread, (users, plugins, pipelines) ->
-        AgentFeed.derive(catalog.withSurfaceIntents(pending), git = git, intents = IntentOverlay.of(pending), feedUnread = feedUnread, users = users, plugins = plugins, pipelines = pipelines)
+        combine(team.users, pluginsAvailable, pipelinesAvailable, messaging?.list ?: MutableStateFlow(null), spacesAvailable) { users, plugins, pipelines, channels, spaces ->
+            FeedExtras(users, plugins, pipelines, channels, spaces)
+        },
+    ) { (catalog, changes), pending, (git, tasks), feedUnread, extras ->
+        val (pins, returned) = shownPins(catalog, changes)
+        AgentFeed.derive(
+            catalog.withSurfaceIntents(pending).withTaskIntents(pending), git = git, taskChanges = tasks, intents = IntentOverlay.of(pending), feedUnread = feedUnread, users = extras.users,
+            plugins = extras.plugins, pipelines = extras.pipelines, pins = pins, returned = returned, messaging = extras.channels, spaces = extras.spaces,
+        )
     }
         .distinctUntilChanged()
         .scan(null as AgentFeed?) { previous, next -> AgentFeed.reuse(previous, next) }
@@ -501,13 +778,40 @@ class AgentSession internal constructor(
 
     /** The computer's accounts' plan usage, followed while a composer shows ([AgentUsageSource.follow]). */
     val usage: AgentUsageSource by lazy {
-        AgentUsageSource({ awaitBootstrap(); client.decode<JsonObject>("GET", "/v0/usage") }, events, scope) { accounts ->
-            client.send("POST", "/v0/usage/refresh", buildJsonObject { put("providerIds", JsonArray(accounts.map(::JsonPrimitive))) })
+        AgentUsageSource(
+            { awaitBootstrap(); client.decode<JsonObject>("GET", "/v0/usage") },
+            events,
+            scope,
+            askAgain = { accounts ->
+                client.send("POST", "/v0/usage/refresh", buildJsonObject { put("providerIds", JsonArray(accounts.map(::JsonPrimitive))) })
+            },
+            // Happy Cloud: each connection's accounts and their pool, as desktop's picker reads them.
+            readCloud = if (!client.cloud) null else ({
+                awaitBootstrap()
+                val connections = CloudProviders.list(client).filter { !it.included && it.credentialsListed && it.credentials.isNotEmpty() }
+                val usage = CloudAccountUsage.readAll(client, connections)
+                val now = System.currentTimeMillis()
+                connections.associate { it.id to AccountUsage.cloud(it, usage[it.id], now) }
+            }),
+        )
+    }
+
+    /**
+     * Whether the server [url] is locked to is this connection: its
+     * installation, as its health last said, or its Happy Cloud server by
+     * name. Its share and web app links read as its own.
+     */
+    fun isHere(url: HappyUrl): Boolean {
+        val connection = connection ?: return false
+        return when {
+            url.instanceId != null -> connection.instanceId == url.instanceId
+            url.server != null -> com.slopus.happy.connection.HappyCloud.serverName(connection.server) == url.server
+            else -> true
         }
     }
 
-    /** Whether [instanceId] is this connection's installation, as its health last said: its share links read as its own. */
-    fun isHere(instanceId: String): Boolean = connections.accounts.value.firstOrNull { it.id == connectionId }?.instanceId == instanceId
+    /** The connection as it is kept now; null once it is gone from the phone. */
+    val connection: com.slopus.happy.connection.AgentConnection? get() = connections.accounts.value.firstOrNull { it.id == connectionId }
 
     /** What the Happy references in this connection's messages read as, and the titles and names they need read. */
     val references: com.slopus.happy.references.ReferenceReader by lazy {
@@ -546,6 +850,9 @@ class AgentSession internal constructor(
      * `<connection>.documents/`; their live frames come off this session's stream.
      */
     val documents = DocumentLibrary(client, cacheFile?.let { File(it.parentFile, it.nameWithoutExtension + ".documents") }, scope)
+
+    /** Who else is on the conversations and Surfaces this phone shows. */
+    val viewers = Viewers(scope, AgentViewersBackend(client))
 
     val artifacts = com.slopus.happy.artifacts.ArtifactCatalogFeed(
         scope, fetch = { cursor -> ArtifactClient(client).catalog(cursor) },
@@ -592,6 +899,73 @@ class AgentSession internal constructor(
     suspend fun rename(kind: String, id: String, title: String): Intent =
         intents.enqueue(Intent.RENAME, id, buildJsonObject { put("kind", kind); put("title", title) })
 
+    /** The server's pins with [changes] over them, and the `returnedAt` they gave; null where the server has no pins. */
+    private fun shownPins(catalog: AgentCatalog, changes: List<PendingPin>): Pair<TaskPins?, Map<String, Long>> {
+        var pins = catalog.pins() ?: return null to emptyMap()
+        val returned = HashMap<String, Long>()
+        for (pending in changes) {
+            returned += pending.returned
+            pins = pending.change.apply(pins, pending.at)
+        }
+        return pins to returned
+    }
+
+    /**
+     * Changes the person's pins (happy-cluster docs/pinned-tasks.md): shown
+     * at once, then sent in order and retried with the same body and
+     * `mutationId` until the server answers; its answer (the higher
+     * revision) then shows. A refusal drops the change and says why in
+     * home's notice. Nothing happens where the server has no pins.
+     */
+    fun changePins(change: PinChange) {
+        val catalog = catalogState.value
+        val (pins, _) = shownPins(catalog, pinChanges.value)
+        pins ?: return
+        val at = System.currentTimeMillis()
+        val pending = PendingPin(change, at, change.returned(pins, at))
+        pinChanges.update { it + pending }
+        scope.launch { pinLock.withLock { deliverPin(pending) } }
+    }
+
+    private suspend fun deliverPin(pending: PendingPin) {
+        var attempt = 0
+        try {
+            while (true) {
+                phase.first { it == SyncPhase.Verified }
+                try {
+                    val (method, path, body) = pending.change.request()
+                    val image = pending.change as? PinChange.Image
+                    val response = if (image != null) client.sendBytes(method, path, image.bytes, mapOf("Content-Type" to image.mime))
+                        else client.send(method, path, body)
+                    val answer = AgentClient.json.parseToJsonElement(response.text) as? JsonObject
+                    catalogLock.withLock { catalogState.update { it.withTaskPins(answer?.get("taskPins")).withReturned(pending.returned) } }
+                    return
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: AgentApiException) {
+                    if (e.status in 400..499 && e.status != 408 && e.status != 429) {
+                        notice(if (Permission.refused(e.status, e.code, e.message)) IntentRefusal.FORBIDDEN else e.message.orEmpty())
+                        return
+                    }
+                } catch (_: Exception) {
+                    // Not heard: tried again once the link is back.
+                }
+                delay(settingsBackoff(attempt++))
+            }
+        } finally {
+            pinChanges.update { list -> list.filterNot { it === pending } }
+        }
+    }
+
+    /** The computer's refusal of something done here, in home's notice for a few seconds. */
+    private fun notice(reason: String) {
+        scope.launch {
+            noticeState.value = reason
+            delay(NOTICE_MILLIS)
+            if (noticeState.value == reason) noticeState.value = null
+        }
+    }
+
     /**
      * Leaves a Surface (iOS's `leave(surfaceId:)`): its row goes from home
      * at once and comes back if the agent refuses. It takes the Surface out
@@ -629,6 +1003,14 @@ class AgentSession internal constructor(
                         ?: throw AgentConnectionException(AgentConnectionException.Reason.InvalidResponse)
                     catalogLock.withLock { catalogState.update { it.withSurface(surface) } }
                 }
+                TASK_JOIN -> joinTask(id, mutation)
+                // Back, then in their list: a server that already joins on unarchive takes the join as nothing new.
+                Intent.UNARCHIVE -> if (intent.of == "task") {
+                    unarchiveAt("/v0/tasks/$id", intent.id)
+                    joinTask(id, JsonObject(emptyMap()))
+                } else {
+                    throw IntentRefusal("")
+                }
                 Intent.READ -> client.send("POST", "/v0/agents/$id/read", JsonObject(emptyMap()))
                 Intent.LEAVE -> client.send("POST", if (intent.of == "surface") "/v0/surfaces/$id/leave" else "/v0/tasks/$id/leave", mutation)
                 Intent.ARCHIVE -> when (intent.of) {
@@ -651,12 +1033,34 @@ class AgentSession internal constructor(
             if (e.status in 400..499 && (e.status != 404 || intent.kind == SURFACE_JOIN) && e.status != 408 && e.status != 429) throw IntentRefusal(e.message.orEmpty())
             if (e.status != 404) throw e
         }
-        // Left or archived: out of the catalog too, so it stays gone once the intent is.
-        if (intent.kind == Intent.LEAVE || intent.kind == Intent.ARCHIVE) {
+        // Left or archived: out of the catalog too, so it stays gone once the intent is. A task left is
+        // out of the list only, so opening it again joins the person ([TaskAccess]).
+        if (intent.kind == Intent.LEAVE && (intent.of ?: "task") == "task") {
+            catalogLock.withLock { catalogState.update { it.withoutMembership(intent.target) } }
+        } else if (intent.kind == Intent.LEAVE || intent.kind == Intent.ARCHIVE) {
             catalogLock.withLock { catalogState.update { it.withoutListed(intent.of ?: "task", intent.target) } }
         }
         val title = (intent.value["title"] as? JsonPrimitive)?.contentOrNull
         if (intent.kind == Intent.RENAME && title != null) catalogLock.withLock { catalogState.update { it.withName(intent.of ?: "task", intent.target, title) } }
+    }
+
+    /** Joins [id]'s task; it takes its place in the person's list with the answer's membership. */
+    private suspend fun joinTask(id: String, body: JsonObject) {
+        val answer = client.decode<JsonObject>("POST", "/v0/tasks/$id/join", body)
+        val task = answer["task"] as? JsonObject ?: return
+        catalogLock.withLock { catalogState.update { it.withTask(task, answer["membership"] as? JsonObject) } }
+    }
+
+    /** A restore names the version it restores (`If-Match`); one that lost a race reads the newer version and restores that. */
+    private suspend fun unarchiveAt(path: String, mutationId: String) {
+        repeat(2) { attempt ->
+            try {
+                client.send("POST", "$path/unarchive", buildJsonObject { put("mutationId", mutationId) }, headers = mapOf("If-Match" to versionOf(path, "task")))
+                return
+            } catch (e: AgentApiException) {
+                if (e.status != 409 || attempt == 1) throw e
+            }
+        }
     }
 
     /** Archival names the version it archives (`If-Match`). */
@@ -721,21 +1125,37 @@ class AgentSession internal constructor(
         refusal
     }
 
+    /** What opening [agentId]'s conversation means for its task, live ([TaskAccess]); null for no task's. */
+    fun taskAccess(agentId: String): Flow<TaskAccess?> = combine(catalogState, intents.pending) { catalog, pending ->
+        TaskAccess.of(catalog, agentId, TaskAccess.brought(pending).keys)?.let { access ->
+            val existing = pending.lastOrNull { it.target == access.taskId && (it.kind == TASK_JOIN || it.kind == Intent.UNARCHIVE && it.of == "task") }
+            access.copy(pendingId = existing?.id)
+        }
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+
     /**
-     * Makes a Surface of [type] named [name] (`POST /v0/surfaces`), under an
-     * id chosen here so a retry makes the same one; it is in the catalog,
-     * and the person's list, once the computer answers.
+     * Brings the person into a task they opened (iOS SyncEngine's `bringIn`):
+     * joins one they left, and restores one archived (or still being
+     * archived) that is theirs to restore, then joins it. It is in their list
+     * at once ([withTaskIntents]), kept and sent as any intent, tried at once.
+     * Runs in the session, so leaving the screen doesn't cancel it. Null when
+     * there is nothing to do; otherwise whether the server took it.
      */
-    suspend fun createSurface(type: String, name: String, id: String = AgentClient.newId()): Surface {
-        val body = client.decode<JsonObject>("POST", "/v0/surfaces", buildJsonObject {
-            put("id", id)
-            put("type", type)
-            put("name", name)
-            put("mutationId", AgentClient.newId())
-        })
-        val surface = body["surface"] as? JsonObject ?: throw AgentConnectionException(AgentConnectionException.Reason.InvalidResponse)
-        catalogLock.withLock { catalogState.update { it.withSurface(surface) } }
-        return Surface.parse(surface) ?: throw AgentConnectionException(AgentConnectionException.Reason.InvalidResponse)
+    fun bringIn(access: TaskAccess): Deferred<Boolean>? {
+        access.pendingId?.let { id -> return scope.async { intents.verdict(id) is IntentOutbox.Verdict.Taken } }
+        val kind = when (access.state) {
+            TaskAccess.State.Join -> TASK_JOIN
+            TaskAccess.State.Restore -> Intent.UNARCHIVE
+            TaskAccess.State.Archiving -> Intent.UNARCHIVE.takeIf { access.mayRestore }
+            TaskAccess.State.Member, TaskAccess.State.Locked -> null
+        } ?: return null
+        return scope.async {
+            val result = intents.enqueueAndAttempt(kind, access.taskId, of("task"))
+            val verdict = if (result.verdict == IntentOutbox.Verdict.Waiting) intents.verdict(result.intent.id) else result.verdict
+            verdict is IntentOutbox.Verdict.Taken
+        }
     }
 
     /**
@@ -787,7 +1207,14 @@ class AgentSession internal constructor(
         return true
     }
 
-    /** A bot as `POST /v0/bots` answered: home lists it before `bot.created` comes. */
+    /**
+     * Whether people make bots here: nowhere for now (Kirill), so new work
+     * is always a task. Happy Cloud refuses a person's `POST /v0/bots`
+     * anyway: its bots come from its admin bot.
+     */
+    val makesBots: Boolean get() = false
+
+    /** A bot as `POST /v0/bots` or a change to it answered: home lists it before `bot.created` or `bot.updated` comes. */
     fun upsertBot(bot: JsonObject) {
         catalogState.update { it.withResource("bot", bot) }
     }
@@ -802,10 +1229,13 @@ class AgentSession internal constructor(
     /** Each agent's one conversation, for whoever shows or follows it ([HeldConversations]). */
     val conversations = HeldConversations(scope)
 
+    /** Where the reader left each agent's conversation, to open on again; read and kept on the main thread. */
+    val scrollPlaces = HashMap<String, ScrollPlace>()
+
     init {
         scope.coroutineContext[Job]!!.invokeOnCompletion { stopHealth(closing = true) }
         scope.coroutineContext[Job]?.invokeOnCompletion { chatStarting.value = false }
-        intents.handle(setOf(Intent.READ, Intent.ARCHIVE, Intent.LEAVE, Intent.RENAME, SURFACE_JOIN), ::deliver)
+        intents.handle(setOf(Intent.READ, Intent.ARCHIVE, Intent.LEAVE, Intent.RENAME, SURFACE_JOIN, TASK_JOIN, Intent.UNARCHIVE), ::deliver)
         feedLibrary.start()
         // Disk and journal here; startSecondary owns the once-per-connect catalog read.
         artifacts.start(events, verified = flowOf(false))
@@ -942,6 +1372,7 @@ class AgentSession internal constructor(
         chatStarting.value = false
         // Open documents keep what they hold and say goodbye, briefly: a lost link must not hold the close up.
         withContext(kotlinx.coroutines.NonCancellable) { kotlinx.coroutines.withTimeoutOrNull(2_000) { documents.stop() } }
+        messaging?.clearAttachmentDrafts()
         scope.cancel()
         withContext(kotlinx.coroutines.NonCancellable) {
             media?.stop()
@@ -1057,32 +1488,63 @@ class AgentSession internal constructor(
         val info = AgentIdentity.bootstrap(bootstrap.health, bootstrap.config, known?.name.orEmpty())
         bootstrapConfig = bootstrap.config ?: JsonObject(emptyMap())
         client.noteHealth(bootstrap.health ?: JsonObject(emptyMap()))
+        spacesAvailability.noteHealth(info.spaces)
         pluginsAvailability.noteHealth(info.plugins)
         pipelinesAvailability.noteHealth(info.pipelines)
+        featuresAvailability.noteHealth(info.features)
+        providerSignInAvailability.noteHealth(info.providerSignIn)
+        artifactImagesAvailability.noteHealth(info.artifactImages)
+        systemMonitorAvailability.noteHealth(info.systemMonitorSurfaces || info.hostSystemMonitor)
+        hostSystemMonitorAvailability.noteHealth(info.hostSystemMonitor)
+        taskDraftsAvailability.noteHealth(info.taskDrafts)
         avatarHash = info.thumbhash?.takeIf { it != known?.thumbhash || known.avatarFile == null }
         if (known != null) {
             val hasNode = bootstrap.config?.get("node") is JsonObject
-            connections.update(connectionId, info.avatar) { it.copy(name = info.name, thumbhash = if (hasNode) info.thumbhash else it.thumbhash, revoked = false, instanceId = info.instanceId ?: it.instanceId, daemonVersion = info.daemonVersion ?: it.daemonVersion, protocol = info.protocol ?: it.protocol) }
+            // A pairing acts for whoever its daemon says, a team's member or (standalone) nobody; a sign-in for who signed in.
+            // Said only by a `profile.userId` that is there, a member or null: an older daemon's bootstrap has none, and says nothing.
+            val said = bootstrap.profile?.containsKey("userId") == true
+            val member = bootstrap.profile?.string("userId")
+            connections.update(connectionId, info.avatar) {
+                val pairing = it.server == null && said
+                it.copy(name = info.name, thumbhash = if (hasNode) info.thumbhash else it.thumbhash, revoked = false, instanceId = info.instanceId ?: it.instanceId, userId = if (pairing) member else it.userId, memberRead = it.memberRead || pairing, daemonVersion = info.daemonVersion ?: it.daemonVersion, protocol = info.protocol ?: it.protocol, pushRegistrations = info.pushRegistrations ?: it.pushRegistrations)
+            }
         }
     }
+
+    /** For each snapshot read under way, the events applied since it was asked for. Under [catalogLock]. */
+    private val snapshotWindows = ArrayList<MutableList<AgentEvent>>()
 
     private suspend fun readSnapshot() {
         reads.update { it + 1 }
         val span = Timing.begin("link.snapshot")
         val response = com.slopus.happy.connection.ResponseTiming()
+        val window = ArrayList<AgentEvent>()
+        catalogLock.withLock { snapshotWindows += window }
         try {
             val bootstrap = withContext(response) { client.decode<WireDesktopBootstrap>("GET", "/v0/bootstrap/desktop") }
+                // Happy Cloud has no projects or workspaces (hc-api 879dff0ad): none listed, so none read.
+                .let { if (client.cloud) it.copy(projects = emptyList(), workspaces = emptyList()) else it }
             val decoded = Timing.now()
-            val owner = connections.accounts.value.firstOrNull { it.id == connectionId }?.userId
+            val owner = connections.accounts.value.firstOrNull { it.id == connectionId }?.takeIf { it.server != null }?.userId
             if (owner != null && bootstrap.profile?.string("userId") != owner) {
                 throw AgentConnectionException(AgentConnectionException.Reason.SignInRequired)
             }
             bootstrapIdentity(bootstrap)
+            // A Happy Cloud server's word is its onboarding's (`finished`), read by its driver on every hello, never this `completed`.
+            if (awaitsSetup() && onboarding == null) {
+                // Its own word decides; a bootstrap that says nothing of it is asked outright before the wait is given up.
+                val said = bootstrap.onboarding.setupCompleted()
+                if (said != null) setupSaid(said) else scope.launch { checkSetup() }
+            }
             team.bootstrap(bootstrap.teammates, bootstrap.profile)
-            catalogLock.withLock { catalogState.update { it.withBootstrap(bootstrap) } }
+            catalogLock.withLock {
+                snapshotWindows.removeAll { it === window }
+                catalogState.update { it.withBootstrap(bootstrap, window) }
+            }
             feedLibrary.bootstrap(bootstrap.feedUnread, bootstrap.cursor, bootstrap.health?.let(com.slopus.happy.feed.FeedCapabilities::of))
             span.end("send=${response.sent - span.startedAt} ${response.describe()} decode=${decoded - response.lastByte} apply=${Timing.now() - decoded}")
         } finally {
+            withContext(kotlinx.coroutines.NonCancellable) { catalogLock.withLock { snapshotWindows.removeAll { it === window } } }
             reads.update { it - 1 }
         }
     }
@@ -1103,16 +1565,25 @@ class AgentSession internal constructor(
                         documents.frame(frame.event, frame.data)
                         continue
                     }
+                    if (frame.event == Viewers.FRAME) {
+                        viewers.frame(frame.data)
+                        continue
+                    }
                     val event = frame.toAgentEvent() ?: continue
                     if (event.type == AgentEvent.HELLO) {
                         Timing.mark("link.hello")
                         documents.streams.opened(event.data)
-                        feedLibrary.hello()
+                        val hello = AgentHello.of(event)
+                        feedLibrary.hello(continues = hello.resumed && !hello.gap)
                         val wasVerified = phaseState.value == SyncPhase.Verified
+                        // A fresh stream or a gap lives from the hello's cursor, lower or not.
+                        catalogLock.withLock { catalogState.update { it.withHello(hello) } }
+                        helloDaemon = hello.daemonId
+                        drainingState.value = hello.draining
                         statusState.value = AgentLinkStatus.Connected
                         phaseState.value = SyncPhase.P0Live
+                        viewers.opened(event.data.string("streamId"))
                         snapshot.await()
-                        val hello = AgentHello.of(event)
                         if (hello.gap && (resumed || wasVerified)) readSnapshot()
                         resumeAllowed = true
                         phaseState.value = SyncPhase.Verified
@@ -1131,8 +1602,17 @@ class AgentSession internal constructor(
                         }
                         onConnected()
                     } else {
+                        if (event.type == "daemon.draining" && event.data["draining"]?.toString() != "false") {
+                            val from = event.data.string("daemonId")
+                            if (from == null || helloDaemon == null || from == helloDaemon) drainingState.value = true
+                        }
+                        if (event.type == PUSH_NOTIFICATION_CLEARED) event.data.string("agentId")?.let { agentId ->
+                            val ids = (event.data["notificationIds"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                            clearPushes(agentId, ids)
+                        }
                         snapshot.await()
                         if (event.type == "config.updated") bootstrapConfig = null
+                        if (client.cloud && event.type in TaskLineChanges.REREAD_BY) scope.launch { rereadTaskChanges() }
                         if (event.type == "git.updated") {
                             val id = event.data.string("workspaceId")
                             val state = WorkspaceLineChanges.parse(event.data["git"])
@@ -1150,6 +1630,7 @@ class AgentSession internal constructor(
         } finally {
             secondary?.cancel()
             documents.closed()
+            viewers.closed()
             feedLibrary.disconnected()
             stream.close()
         }
@@ -1161,6 +1642,8 @@ class AgentSession internal constructor(
         feedLibrary.connected().join()
         awaitChatReads()
         artifacts.refresh().join()
+        awaitChatReads()
+        readTaskChanges()
         awaitChatReads()
         val ids = gitWorkspaceIds(feed.value)
         readGit(ids)
@@ -1236,6 +1719,29 @@ class AgentSession internal constructor(
         }
     }
 
+    /** Happy Cloud's line counts, every task's in one read; rows never read their own. A failed read keeps what shows. */
+    private suspend fun readTaskChanges() {
+        if (!client.cloud) return
+        taskChangesLock.withLock {
+            try {
+                taskChanges.value = TaskLineChanges.parse(client.decode<JsonObject>("GET", TaskLineChanges.PATH))
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Counts are optional; never block the home feed. */ }
+        }
+    }
+
+    /** Reads the counts again once for a burst of checkout and repository events. */
+    private suspend fun rereadTaskChanges() {
+        if (!taskChangesQueued.compareAndSet(false, true)) return
+        try {
+            delay(SNAPSHOT_COALESCE)
+        } finally {
+            // Events from here on queue the next read.
+            taskChangesQueued.set(false)
+        }
+        readTaskChanges()
+    }
+
     private fun receiveGit(states: Map<String, WorkspaceLineChanges>) {
         gitSnapshots.update { previous ->
             previous + states.filter { (id, state) -> state.scannedAt >= (previous[id]?.scannedAt ?: 0.0) }
@@ -1244,6 +1750,7 @@ class AgentSession internal constructor(
 
     private suspend fun apply(event: AgentEvent) {
         val stale = catalogLock.withLock {
+            snapshotWindows.forEach { it += event }
             val applied = catalogState.value.apply(event)
             catalogState.value = applied.catalog
             applied.stale
@@ -1270,8 +1777,8 @@ class AgentSession internal constructor(
             }
             return
         }
-        // Happy Cloud has no folders to read.
-        if (stale.kind == "workspace" && client.cloud) return
+        // Happy Cloud has no projects or workspaces to read.
+        if ((stale.kind == "workspace" || stale.kind == "project") && client.cloud) return
         reads.update { it + 1 }
         val (path, key) = when (stale.kind) {
             "project" -> "/v0/projects/${AgentClient.escape(stale.id)}" to "project"
@@ -1404,6 +1911,16 @@ class AgentSession internal constructor(
     private companion object {
         /** Where the connection keeps whether it has pipelines. */
         const val PIPELINES_AVAILABLE = "pipelines-available"
+        const val BILLING_AVAILABLE = "billing-available"
+        const val FEATURES_AVAILABLE = "features-available"
+        /** Where the connection keeps whether its accounts sign in here. */
+        const val PROVIDER_SIGN_IN_AVAILABLE = "provider-sign-in-available"
+        const val ARTIFACT_IMAGES_AVAILABLE = "artifact-images-available"
+        const val SYSTEM_MONITOR_AVAILABLE = "system-monitor-available"
+        const val HOST_SYSTEM_MONITOR_AVAILABLE = "host-system-monitor-available"
+        const val TASK_DRAFTS_AVAILABLE = "task-drafts-available"
+        /** The person wrote in a chat: its push alerts go (happy-cluster's private event). */
+        const val PUSH_NOTIFICATION_CLEARED = "push.notification.cleared"
 
         /** Surface events that come together read the snapshot once. */
         const val SNAPSHOT_COALESCE = 300L
@@ -1415,3 +1932,16 @@ class AgentSession internal constructor(
         const val JITTER = 0.5
     }
 }
+
+/** What home's rows take besides the catalog. */
+private data class FeedExtras(
+    val users: Map<String, TeamUser>,
+    val plugins: Boolean,
+    val pipelines: Boolean,
+    val channels: com.slopus.happy.messaging.MessagingList?,
+    val spaces: Boolean,
+)
+
+/** `completed` of a computer's onboarding answer when it is a JSON boolean; null when it isn't there or is anything else. */
+internal fun JsonObject?.setupCompleted(): Boolean? =
+    (this?.get("completed") as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toBooleanStrictOrNull()

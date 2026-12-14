@@ -2,6 +2,12 @@
   "code": "zh-Hant",
   "rule": "one-other",
   "entries": {
+    "cloudSettings.secrets": "機密",
+    "cloudSettings.noSecrets": "沒有可顯示的機密",
+    "cloudSettings.loadFailed": "無法載入清單",
+    "cloudSettings.ownerTeam": "伺服器",
+    "cloudSettings.ownerMine": "我的",
+    "cloudSettings.ownerAgent": "代理",
     "voiceStatusBar.tapToEnd": "點按結束",
     "voiceStatusBar.connecting": "連接中…",
     "voiceStatusBar.error": "連接錯誤",
@@ -1063,6 +1069,12 @@
     "imageUpload.fileTooLargeTitle": "檔案太大",
     "imageUpload.fileTooLargeMessage": {
       "t": "\"${name}\"超過了 ${maxMb}MB 的限制，未能新增。"
+    },
+    "imageUpload.filesAtMost": {
+      "t": "檔案最大為 ${maxMb} MB。"
+    },
+    "imageUpload.photosAtMost": {
+      "t": "相片最大為 ${maxMb} MB。"
     },
     "imageUpload.uploadFailedTitle": "上傳失敗",
     "imageUpload.uploadFailedMessage": {

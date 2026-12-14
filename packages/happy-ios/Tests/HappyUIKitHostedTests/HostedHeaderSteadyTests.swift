@@ -105,7 +105,7 @@ final class HostedHeaderSteadyTests: XCTestCase {
         window.layoutIfNeeded()
         try await until { home.children.contains { $0 is SessionListViewController } }
         try await Task.sleep(for: .milliseconds(400))
-        let switcher = try XCTUnwrap(home.navigationItem.leftBarButtonItem?.customView as? AccountSwitcherButton)
+        let switcher = try XCTUnwrap(home.navigationItem.accountSwitcher)
         let list = try XCTUnwrap(home.children.compactMap { $0 as? SessionListViewController }.first)
         let scroll = try XCTUnwrap((list.view as? UIScrollView) ?? Self.subviews(UIScrollView.self, in: list.view).first { $0.bounds.height > 200 })
 
@@ -238,16 +238,19 @@ final class HostedHeaderSteadyTests: XCTestCase {
         await sidebar.settle()
         try await Task.sleep(for: .milliseconds(200))
         window.layoutIfNeeded()
-        let switcher = try XCTUnwrap(home.navigationItem.leftBarButtonItem?.customView as? AccountSwitcherButton)
+        let switcher = try XCTUnwrap(home.navigationItem.accountSwitcher)
         let name = switcher.nameLabel
-        /// The switcher's width follows its title; its place doesn't.
+        /// The switcher's width follows its title; its place doesn't: an
+        /// item's left edge, a centred title's (an iPhone's) middle.
         func frames() -> [CGRect] {
             window.layoutIfNeeded()
             // The bar's glass round it is placed in fractions of a point.
-            let switcherFrame = switcher.convert(switcher.bounds, to: window).rounded()
+            let exact = switcher.convert(switcher.bounds, to: window)
+            let switcherFrame = exact.rounded()
+            let x = home.navigationItem.titleView === switcher ? exact.midX.rounded() : switcherFrame.minX
             // The name in its lane: the lane lifts it away as the status comes.
             return [navigation.navigationBar, sidebar].map { $0.convert($0.bounds, to: window) } + [name.frame.rounded()]
-                + [CGRect(origin: switcherFrame.origin, size: CGSize(width: 0, height: switcherFrame.height))]
+                + [CGRect(x: x, y: switcherFrame.minY, width: 0, height: switcherFrame.height)]
         }
         /// The first row, as it rests. A notice is the list's first row
         /// (`SidebarList.notice`), so the row would stand under it.
@@ -293,7 +296,7 @@ final class HostedHeaderSteadyTests: XCTestCase {
         XCTAssertEqual(Strings.HeaderStatus.text(.online, activity: nil, loaded: true), "online")
         XCTAssertEqual(Strings.HeaderStatus.text(.online, activity: Activity(phase: .awaitingAnswer, startedAt: nil), loaded: true), "Waiting for your answer")
         XCTAssertEqual(Set(Strings.HeaderStatus.translations.keys), Set(AppLanguage.supported.map(\.code)))
-        for text in Strings.HeaderStatus.translations.values { XCTAssertEqual(text.count, 7); XCTAssertTrue(text.allSatisfy { !$0.isEmpty }) }
+        for text in Strings.HeaderStatus.translations.values { XCTAssertEqual(text.count, 8); XCTAssertTrue(text.allSatisfy { !$0.isEmpty }) }
         var snapshot = HomeSnapshot()
         XCTAssertEqual(Session.headerState(snapshot: snapshot), .connecting)
         XCTAssertEqual(Session.headerState(snapshot: snapshot), .connecting, "connecting until the stream's hello")

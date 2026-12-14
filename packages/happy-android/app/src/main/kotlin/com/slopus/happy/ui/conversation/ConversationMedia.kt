@@ -4,6 +4,7 @@ import android.util.Base64
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -13,6 +14,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -115,6 +118,9 @@ fun MediaFlowLayout(
 /** Only where a flow is given no width to fill (never in the transcript). */
 private const val FALLBACK_WIDTH = 360f
 
+/** True inside a bubble made of its pictures ([com.slopus.happy.ui.chat.PeerMediaBubble]): tiles are drawn square and unlined, the bubble clipping them. */
+internal val LocalMediaBare = androidx.compose.runtime.staticCompositionLocalOf { false }
+
 /**
  * One picture of a conversation's, as iOS's `ChatMediaView` draws it: the
  * picture whole in a tile of its own shape, on surfacePressed until it
@@ -123,7 +129,7 @@ private const val FALLBACK_WIDTH = 360f
  * then. A picture that couldn't be had keeps its ground under a quiet image
  * glyph. A recording ([video]) shows its first frame under a 48 play
  * circle (a 22 glyph on the play fill), and its length ([duration]) in a
- * pill 6 in from its bottom left (20 high, 6 either side of 12/16
+ * pill 6 in from its bottom left, its top left in a bubble of its own (20 high, 6 either side of 12/16
  * semibold), as the artifact gallery shows it. [more] photos not shown
  * read "+N" (22/28 semibold, white) over a darkened tile. Where the tile
  * is not the picture's own shape ([crop]), the picture covers it.
@@ -137,15 +143,21 @@ fun MediaTile(
     onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
     placeholder: ImageBitmap? = null,
+    /** A recording's first frame, once read: it dissolves in over [placeholder], the tile's box as it was. */
+    still: ImageBitmap? = null,
     video: Boolean = false,
     duration: String? = null,
     more: Int = 0,
     /** A recording's play circle; off where a ring shows it instead. */
     playButton: Boolean = true,
     crop: Boolean = false,
+    /** A hold: what the picture offers as a file ([MediaExportMenu]); null where nothing is. */
+    onLongClick: (() -> Unit)? = null,
 ) {
     val colors = HappyTheme.colors
-    val shape = RoundedCornerShape(ConversationMediaSpec.radius)
+    // In a bubble of its own the bubble is its edge: no corners or hairline of the tile's inside it.
+    val bare = LocalMediaBare.current
+    val shape = if (bare) androidx.compose.ui.graphics.RectangleShape else RoundedCornerShape(ConversationMediaSpec.radius)
     Box(
         modifier
             .testTag(ConversationMediaTags.TILE)
@@ -153,8 +165,14 @@ fun MediaTile(
             .then(if (onClick != null) Modifier.viewerOrigin(cacheKey, ConversationMediaSpec.radius) else Modifier)
             .clip(shape)
             .background(colors.surfacePressed)
-            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .border(ConversationMediaSpec.outline, colors.divider, shape)
+            .then(
+                when {
+                    onLongClick != null -> Modifier.combinedClickable(role = Role.Button, onLongClick = onLongClick, onClick = onClick ?: {})
+                    onClick != null -> Modifier.clickable(role = Role.Button, onClick = onClick)
+                    else -> Modifier
+                },
+            )
+            .then(if (bare) Modifier else Modifier.border(ConversationMediaSpec.outline, colors.divider, shape))
             .then(if (video && contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier),
         contentAlignment = Alignment.Center,
     ) {
@@ -168,8 +186,17 @@ fun MediaTile(
                 placeholder = placeholder,
                 modifier = Modifier.matchParentSize(),
             )
-        } else if (placeholder != null && !failed) {
-            androidx.compose.foundation.Image(placeholder, null, Modifier.matchParentSize(), contentScale = if (crop) ContentScale.Crop else if (video) ContentScale.Fit else ContentScale.FillBounds)
+        } else if (!failed) {
+            // A thumbhash is the picture's shape, as the tile is: it fills it.
+            if (placeholder != null) androidx.compose.foundation.Image(placeholder, null, Modifier.matchParentSize(), contentScale = if (crop) ContentScale.Crop else ContentScale.FillBounds)
+            if (still != null) {
+                val shown = remember(cacheKey) { androidx.compose.animation.core.Animatable(0f) }
+                androidx.compose.runtime.LaunchedEffect(shown) { shown.animateTo(1f, androidx.compose.animation.core.tween(com.slopus.happy.ui.components.HappyImageLoader.FADE_MS)) }
+                androidx.compose.foundation.Image(
+                    still, null, Modifier.matchParentSize().graphicsLayer { alpha = shown.value },
+                    contentScale = if (crop) ContentScale.Crop else ContentScale.Fit,
+                )
+            }
         }
         if (video && playButton) {
             Box(
@@ -182,7 +209,8 @@ fun MediaTile(
         if (video && duration != null) {
             Box(
                 Modifier
-                    .align(Alignment.BottomStart)
+                    // In a bubble of its own the time has the foot: the length goes to the top.
+                    .align(if (bare) Alignment.TopStart else Alignment.BottomStart)
                     .padding(ConversationMediaSpec.badgeInset)
                     .testTag(ConversationMediaTags.DURATION)
                     .heightIn(min = ConversationMediaSpec.badgeHeight)

@@ -19,13 +19,14 @@
     <string name="settings_appearance_file_diffs_sidebar">Barra lateral de alterações de arquivos</string>
     <string name="settings_appearance_file_diffs_sidebar_description">Mostrar alterações do git ao lado do chat no desktop</string>
     <string name="chat_scroll_to_bottom">Rolar até o fim</string>
-    <string name="voice_clear_search">Limpar busca</string>
     <string name="scan_unavailable">O leitor de QR não está disponível neste dispositivo. Cole o link em vez disso.</string>
     <string name="scan_not_happy_code">Este código QR não é do Happy.</string>
     <string name="scan_terminal_code_elsewhere">Este código conecta um terminal. Escaneie-o em Configurações › Escaneie o código QR para autenticar.</string>
     <string name="scan_account_code_elsewhere">Este código vincula um novo dispositivo. Escaneie-o em Configurações › Backup e restauração › Vincular novo dispositivo.</string>
     <string name="scan_pairing_unavailable">Este código conecta o Happy Agent. Use Adicionar no menu de contas da tela inicial.</string>
     <string name="scan_close">Fechar</string>
+    <!-- ui/components/Toast.kt: its close button, for TalkBack. -->
+    <string name="toast_close">Fechar</string>
     <string name="scan_hint">Aponte a câmera para o código QR</string>
     <string name="scan_open_settings">Abrir configurações</string>
     <string name="scan_torch_on">Ligar a lanterna</string>
@@ -33,7 +34,7 @@
     <string name="state_animation_replay">Reproduzir de novo</string>
     <string name="scan_no_camera">Este dispositivo não tem câmera. Cole o link.</string>
     <string name="scan_camera_failed">Não foi possível iniciar a câmera. Tente de novo ou cole o link.</string>
-    <string name="voice_microphone_title">Acesso ao microfone necessário</string>
-    <string name="voice_microphone_ask">O Happy precisa de acesso ao microfone para o chat de voz. Conceda a permissão quando for solicitado.</string>
-    <string name="voice_microphone_settings">O Happy precisa de acesso ao microfone para o chat de voz. Ative o acesso ao microfone nas configurações do dispositivo.</string>
+    <string name="scan_explanation">Pareie este celular enquanto configura o Local Happy no computador, ou depois em Settings › Mobile access.</string>
+    <string name="review_enjoying_happy">Está gostando do Happy?</string>
+    <string name="review_yeah">Sim!</string>
 </resources>

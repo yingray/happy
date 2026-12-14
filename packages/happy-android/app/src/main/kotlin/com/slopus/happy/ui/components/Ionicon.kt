@@ -63,6 +63,7 @@ enum class Ionicon(val codepoint: Int) {
     Close(0xf24a), // close
     CloseCircle(0xf24b), // close-circle
     CloudOfflineOutline(0xf25b), // cloud-offline-outline
+    CloudOutline(0xf25d), // cloud-outline
     CodeOutline(0xf26c), // code-outline
     CodeSlash(0xf26e), // code-slash
     CodeSlashOutline(0xf26f), // code-slash-outline
@@ -80,6 +81,7 @@ enum class Ionicon(val codepoint: Int) {
     DocumentTextOutline(0xf2b4), // document-text-outline
     DownloadOutline(0xf2ba), // download-outline
     EllipseOutline(0xf2cc), // ellipse-outline
+    EllipsisHorizontal(0xf2ce), // ellipsis-horizontal
     EllipsisVertical(0xf2d4), // ellipsis-vertical
     ExitOutline(0xf2de), // exit-outline
     ExpandOutline(0xf2e1), // expand-outline
@@ -122,7 +124,11 @@ enum class Ionicon(val codepoint: Int) {
     LogIn(0xf3cd), // log-in
     LogOut(0xf3d0), // log-out
     LogOutOutline(0xf3d1), // log-out-outline
+    LogoDiscord(0xf3e6), // logo-discord
     LogoGithub(0xf3f3), // logo-github
+    LogoTwitter(0xf41c), // logo-twitter
+    LogoX(0xf64b), // logo-x
+    MailOutline(0xf434), // mail-outline
     Mic(0xf454), // mic
     MicOutline(0xf45e), // mic-outline
     MicOff(0xf458), // mic-off

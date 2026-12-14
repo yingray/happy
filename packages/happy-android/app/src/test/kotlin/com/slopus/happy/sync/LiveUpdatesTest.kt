@@ -8,6 +8,8 @@ import com.slopus.happy.net.ConnectionStatus
 import com.slopus.happy.net.HappyHttp
 import com.slopus.happy.net.HappyJson
 import com.slopus.happy.testing.FakeHappyServer
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,12 +45,15 @@ class AccountHarness(
     var now: Long = 1_000_000L,
     reconnectDelayMs: Long = 50,
     network: Flow<Boolean> = flowOf(true),
+    io: CoroutineDispatcher = Dispatchers.IO,
+    onUserMessage: () -> Unit = {},
 ) {
     val database = HappyDatabase(ApplicationProvider.getApplicationContext(), name = null)
     val store = HappyStore(database)
     val foreground = MutableStateFlow(true)
     private val parent = Job()
     val account = AccountSync(
+        onUserMessage = onUserMessage,
         http = HappyHttp(OkHttpClient(), serverUrl = { server.url }, clientId = "android/test"),
         okHttp = OkHttpClient(),
         serverUrl = { server.url },
@@ -61,6 +66,7 @@ class AccountHarness(
         clock = { now },
         reconnectDelayMs = { reconnectDelayMs },
         network = network,
+        io = io,
     )
 
     fun startAndSync(): AccountHarness {

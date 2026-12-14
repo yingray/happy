@@ -16,7 +16,9 @@ import kotlinx.serialization.json.jsonObject
  * Result types): its [key] (`<type>:<id>`, the same one the phone's own
  * search gives it), its 1-based [rank] in the daemon's whole list, and the
  * fields its row shows. Skills (`skill`) have no page on the phone, so
- * they are left out as types it doesn't know are.
+ * they are left out as types it doesn't know are. A document's, todo's or
+ * calendar event's `surfaceId` is the artifact that holds it (the wire's
+ * `artifactId`, which it repeats).
  */
 @Immutable
 sealed interface SearchHit {
@@ -80,6 +82,17 @@ sealed interface SearchHit {
     data class Artifact(override val key: String, override val rank: Int, val artifactId: String, val title: String, val artifactType: String = "", val match: String = "name", val snippet: String? = null) : SearchHit
 
     @Serializable
+    data class Space(
+        override val key: String,
+        override val rank: Int = 1,
+        val spaceId: String,
+        val title: String,
+        val spaceType: String,
+        val publishedVersion: Int?,
+        val joined: Boolean,
+    ) : SearchHit
+
+    @Serializable
     data class Surface(override val key: String, override val rank: Int, val surfaceId: String, val surfaceType: String = "", val name: String) : SearchHit
 
     /** A conversation: `chat`, `task`, `subtask` or `bot`; [workspaceId] and [projectId] where it is, null where it is in none. */
@@ -107,7 +120,7 @@ sealed interface SearchHit {
 
     companion object {
         /** The types in the daemon's provider order, which the phone's own search ranks in too. */
-        val TYPES = listOf("vault_file", "vault_folder", "document", "message", "todo", "calendar_event", "artifact", "surface", "agent", "project", "workspace", "user")
+        val TYPES = listOf("vault_file", "vault_folder", "document", "message", "todo", "calendar_event", "artifact", "space", "surface", "agent", "project", "workspace", "user")
 
         /**
          * [value] as the hit its `type` names, any field this phone doesn't
@@ -124,6 +137,7 @@ sealed interface SearchHit {
                 "todo" -> Todo.serializer()
                 "calendar_event" -> CalendarEvent.serializer()
                 "artifact" -> Artifact.serializer()
+                "space" -> Space.serializer()
                 "surface" -> Surface.serializer()
                 "agent" -> Agent.serializer()
                 "project" -> Project.serializer()
@@ -132,7 +146,9 @@ sealed interface SearchHit {
                 else -> return null
             }
             return try {
-                AgentClient.json.decodeFromJsonElement(serializer, obj)
+                AgentClient.json.decodeFromJsonElement(serializer, obj).takeIf {
+                    it !is Space || (it.spaceType == "html" && com.slopus.happy.spaces.Space.validId(it.spaceId))
+                }
             } catch (_: Exception) {
                 null
             }

@@ -6,7 +6,10 @@ import com.slopus.happy.crypto.RandomSource
 import com.slopus.happy.data.OutboxKind
 import com.slopus.happy.data.OutboxRecord
 import com.slopus.happy.data.OutboxState
+import com.slopus.happy.net.ConnectionStatus
 import com.slopus.happy.net.HappyJson
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -28,6 +31,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * The user record against happy-app's own `sendMessage` output
@@ -92,6 +97,7 @@ class MessageSenderVectorsTest {
 /** Sending and the outbox against the fake server: sync.send.test.ts and the transport half of sync.receipts.spec.ts. */
 @RunWith(AndroidJUnit4::class)
 class MessageSenderTest {
+    private var userMessages = 0
     private lateinit var h: AccountHarness
     private val server get() = h.server
     private val store get() = h.store
@@ -99,7 +105,7 @@ class MessageSenderTest {
 
     @Before
     fun setUp() {
-        h = AccountHarness()
+        h = AccountHarness(onUserMessage = { userMessages++ })
         server.addSession("s1", updatedAt = 100, metadata = buildJsonObject { put("path", "/repo"); put("host", "mac"); put("flavor", "claude") })
     }
 
@@ -141,6 +147,7 @@ class MessageSenderTest {
         val result = sender.send("s1", "persist", SendOptions(awaitDelivery = true))
         assertTrue(result is SendResult.Accepted)
         assertEquals(3, server.requestsTo("/v3/sessions/s1/messages").count { it.method == "POST" })
+        assertEquals(1, userMessages)
         assertEquals(1, server.sentRecords("s1").size)
         eventually(message = "row retired") { outbox().isEmpty() }
     }
@@ -157,6 +164,7 @@ class MessageSenderTest {
 
         sender.retry("s1", failed.localId)
         eventually(message = "sent after retry") { server.sentRecords("s1").size == 1 }
+        assertEquals(1, userMessages)
         eventually(message = "row retired") { outbox().isEmpty() }
     }
 
@@ -244,6 +252,7 @@ class MessageSenderTest {
         h.startAndSync()
         val result = sender.send("missing", "do not lose me")
         assertEquals(SendResult.NotSent(MessageSender.NOT_SYNCED), result)
+        assertEquals(0, userMessages)
         assertTrue(server.requestsTo("/v3/sessions/missing/messages").isEmpty())
         assertTrue(store.outbox().isEmpty())
     }
@@ -294,6 +303,50 @@ class MessageSenderTest {
         assertEquals(SendFailure.TimedOut, MessageSender.failure(outbox().single().error))
         assertEquals(SendFailure.Refused(403), MessageSender.failure("Server error: 403"))
         assertNull(MessageSender.failure("HTTP 500"))
+    }
+
+    /**
+     * A cold start: the account starts while MainActivity is still on its
+     * way, and the activity starts before the account's watcher of the
+     * foreground has run. The sender is in the foreground all the same, so a
+     * send a minute later that needs a second POST goes, rather than failing
+     * at once as "failed in background after 30s" (build 167).
+     */
+    @Test
+    fun theForegroundReachedBeforeTheAccountWatchesItStillCounts() = runBlocking {
+        h.close()
+        val held = HeldDispatcher(Dispatchers.IO)
+        h = AccountHarness(io = held)
+        server.addSession("s1", updatedAt = 100, metadata = buildJsonObject { put("path", "/repo"); put("host", "mac"); put("flavor", "claude") })
+        h.foreground.value = false
+        h.account.start()
+        h.foreground.value = true
+        held.release()
+        eventually(message = "socket connected") { h.account.connectionStatus.value == ConnectionStatus.CONNECTED }
+        h.account.syncNow()
+
+        h.now += 60_000
+        server.failSends += 503
+        sender.send("s1", "after a minute")
+        eventually(message = "sent or failed") { server.sentRecords("s1").isNotEmpty() || outbox().any { it.state == OutboxState.FAILED } }
+        assertNull(outbox().firstOrNull { it.state == OutboxState.FAILED }?.error)
+        assertEquals(1, server.sentRecords("s1").size)
+    }
+
+    /** Holds what is dispatched until [release], as a busy pool at cold start does. */
+    private class HeldDispatcher(private val target: CoroutineDispatcher) : CoroutineDispatcher() {
+        private val held = mutableListOf<Runnable>()
+        private var open = false
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            val now = synchronized(this) { open.also { if (!it) held += block } }
+            if (now) target.dispatch(context, block)
+        }
+
+        fun release() {
+            val blocks = synchronized(this) { open = true; held.toList().also { held.clear() } }
+            blocks.forEach { target.dispatch(EmptyCoroutineContext, it) }
+        }
     }
 
     /** sync.send.test.ts: the synced Happy Agent draft is spent once its text is accepted. */

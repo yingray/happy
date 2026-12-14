@@ -29,9 +29,9 @@ import UIKit
 /// account's, in the same places: Account and Backup & Restore where the
 /// computer has Profile; Language, Voice and Agents beside Appearance;
 /// connecting a terminal before Support us. Those pages write to that
-/// account's synced settings, so they are on its page alone. Voice is
-/// a Happy account's only: the assistant runs on its server's credentials
-/// and its sessions, and a computer has neither.
+/// account's synced settings, so they are on its page alone. Voice is on
+/// both: its time is this device's (`CallAllowance`), whichever profile
+/// spends it.
 final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISearchResultsUpdating, UISearchControllerDelegate {
     /// Pushes settings over `controller`, on `computer`'s page (the active
     /// profile's when nil), showing the row `reveal` names if there is one.
@@ -104,6 +104,21 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
     private var prioritizing: Bool?
     private var connectionSettingsWatch: Task<Void, Never>?
     private var projectsHidden = false
+    /// Whether the shown computer serves provider sign-in; read from its
+    /// health each time it is shown.
+    private var providerSignIn = false
+    /// Whether the shown computer serves plugins: its home has their row.
+    private var pluginsServed = false
+    /// The shown server keeps phones to notify: Happy Cloud always, any
+    /// other where its health says `capabilities.pushRegistrations`.
+    private var pushServed = false
+    private var pushServedRead: Task<Void, Never>?
+    /// The shown server's billing, where the reader may manage it
+    /// (`payments.manage`): Billing shows only once `GET /v0/payments`
+    /// has answered, and never after a refusal.
+    private var billing: PaymentsAccount?
+    private var billingRead: Task<Void, Never>?
+    private var providerSignInRead: Task<Void, Never>?
     /// What the shown computer's new sessions start on, and its models
     /// followed while its page shows, for New Sessions.
     private var modelPreferences = ModelPreferences()
@@ -203,6 +218,7 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        Analytics.shared.screenViewed(.settings)
         appeared = true
         guard reveal != nil else { return }
         showRevealed()
@@ -333,7 +349,9 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
             guard self?.wanted ?? profile.id == profile.id,
                   account.accounts.first(where: { $0.id == profile.id })?.isActive == false else { return }
             do {
+                let switched = Analytics.shared.accountSwitch()
                 try await account.switchAccount(to: profile.id)
+                switched()
             } catch {
                 guard let self, view.window != nil, shownID == profile.id else { return }
                 shownID = account.accounts.first(where: \.isActive)?.id
@@ -361,9 +379,10 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
         UIView.transition(with: scroll, duration: AppCoordinator.rootCrossfade, options: [.transitionCrossDissolve, .allowUserInteraction], animations: apply)
     }
 
-    /// Telegram's "Add Account": the one Add flow (`AccountAdding`).
+    /// Telegram's "Add Account": the one Add flow, Happy Cloud or Local
+    /// Happy as the account menu's Add asks (`AccountAdding.connect`).
     private func connectAgent() {
-        AccountAdding.begin(context: context, from: self)
+        AccountAdding.connect(context: context, from: self)
     }
 
     /// Another Happy account, beside the profiles there are.
@@ -376,6 +395,13 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
         watchProfile()
         connectionSettingsWatch?.cancel(); connectionSettingsWatch = nil
         projectsHidden = false
+        pluginsServed = false
+        pushServed = false
+        pushServedRead?.cancel(); pushServedRead = nil
+        billing = nil
+        billingRead?.cancel(); billingRead = nil
+        providerSignIn = false
+        providerSignInRead?.cancel(); providerSignInRead = nil
         modelPreferences = ModelPreferences()
         modelsWatch?.invalidate()
         modelsWatch = nil
@@ -404,14 +430,35 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
                 guard !Task.isCancelled, let self else { return }
                 let hidden = DesktopSettingKeys.projectsHidden(snapshot.settings)
                 let preferences = ModelPreferences(snapshot.settings)
-                guard hidden != projectsHidden || preferences != modelPreferences else { continue }
+                let plugins = snapshot.allRows.contains { $0.targetKind == "plugins" }
+                guard hidden != projectsHidden || preferences != modelPreferences || plugins != pluginsServed else { continue }
                 projectsHidden = hidden
                 modelPreferences = preferences
+                pluginsServed = plugins
                 rebuild()
             }
         }
         modelsWatch = session.models.watch { [weak self] in self?.rebuild() }
         session.models.load()
+        billingRead = Task { [weak self, client = session.client] in
+            guard let account = try? await client.payments(), !Task.isCancelled, let self else { return }
+            billing = account
+            rebuild()
+        }
+        if session.isCloud {
+            pushServed = true
+        } else {
+            pushServedRead = Task { [weak self, client = session.client] in
+                guard (try? await client.health().capabilities?.pushRegistrations) == true, !Task.isCancelled, let self else { return }
+                pushServed = true
+                rebuild()
+            }
+            providerSignInRead = Task { [weak self, client = session.client] in
+                guard (try? await client.servesProviderSignIn()) == true, !Task.isCancelled, let self else { return }
+                providerSignIn = true
+                rebuild()
+            }
+        }
         prioritizingWatch = session.watch { [weak self] snapshot in
             guard let self, prioritizing != snapshot.prioritizing else { return }
             prioritizing = snapshot.prioritizing
@@ -500,25 +547,51 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
             let removal: [[SettingsRow]] = [[
                 Row(id: "disconnect", title: server == nil ? Strings.disconnect : Strings.ServerSignIn.signOut, accessory: .none, destructive: true, action: { [weak self] in self?.remove(id, direct: true) }),
             ]]
-            // Compute follows Inference, as desktop's Agents group has it.
+            // Compute and Secrets follow Inference and policy, as on desktop.
+            let session = Session.session(for: id, context: context)
             let computeRows: [SettingsRow]
-            if let session = Session.session(for: id, context: context), ComputeViewController.offered(session) {
+            if let session, ComputeViewController.offered(session) {
                 computeRows = [Row(Index.computes, action: { [weak self] in
                     guard let self, ComputeViewController.offered(session) else { return }
                     navigationController?.pushViewController(ComputeViewController(session: session), animated: true)
                 })]
             } else { computeRows = [] }
+            let metadataRows: [SettingsRow] = session.flatMap { session in
+                guard session.isCloud else { return nil }
+                return [CloudMetadataViewController.Page.secrets].map { page in
+                    Row(page.entry, action: { [weak self] in
+                        guard let self else { return }
+                        CloudMetadataViewController.open(page, session: session, from: self)
+                    })
+                }
+            } ?? []
             // Usage closes the group, as desktop's Agents group has it; every
             // agent connection has one.
-            let usageRows: [SettingsRow] = Session.session(for: id, context: context).map { session in
+            let usageRows: [SettingsRow] = session.map { session in
                 [Row(Index.usage, action: { [weak self] in
-                    self?.navigationController?.pushViewController(UsageViewController(session: session), animated: true)
+                    guard let self else { return }
+                    TeamActivityViewController.openUsage(session: session, from: self)
                 })]
             } ?? []
+            // The System Monitor, after Usage: the computer's own, else a
+            // System Monitor Surface it keeps (`MonitorScreens`).
+            let monitorRows: [SettingsRow] = session.map { session in
+                [Row(Index.systemMonitor, action: { [weak self] in
+                    guard let self else { return }
+                    MonitorScreens.open(session: session, from: self)
+                })]
+            } ?? []
+            // Plugins ends the group, as desktop's Settings has it, where the
+            // server serves them.
+            let pluginRows: [SettingsRow] = pluginsServed ? Session.session(for: id, context: context).map { session in
+                [Row(Index.plugins, action: { [weak self] in
+                    self?.navigationController?.pushViewController(PluginsViewController(session: session), animated: true)
+                })]
+            } ?? [] : []
             // Desktop's sidebar, group for group: its unheaded first group
             // (General, here Appearance; Account, here Profile; Voice; and
             // the phone's Data and Storage), then Agents (what new sessions
-            // start on, Inference, Compute). The phone's own cards keep their
+            // start on, Inference, Compute, Secrets, Usage). The phone's own cards keep their
             // places: the accounts and the server at the top, Support
             // Happy under the first group, Privacy and About at the end.
             let groups: [[SettingsRow]] = [
@@ -527,13 +600,28 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
                     Row(Index.profile, image: profilePhoto, value: profileName.isEmpty ? nil : profileName, action: { [weak self] in self?.openProfile() }),
                     Row(Index.agentVoice, value: voiceValue(), action: { [weak self] in self?.open(.agentVoice) }),
                     Row(Index.dataStorage, action: { [weak self] in self?.open(.dataStorage) }),
-                ],
+                ] + notificationsRows(session),
                 [supportRow()],
-                ([Row(Index.agents, action: { [weak self] in self?.open(.agents) })] + providersRows(id) + computeRows + usageRows).withHeader(Strings.SettingsGroups.agents),
+                ([Row(Index.agents, action: { [weak self] in self?.open(.agents) })] + providersRows(id) + providerAccountRows(id) + computeRows + metadataRows + usageRows + monitorRows + pluginRows).withHeader(Strings.SettingsGroups.agents),
             ]
+            // Members and Teams, desktop's Server group, on Happy Cloud;
+            // then Billing, wherever the server lets the reader manage it.
+            let serverGroup: [SettingsRow] = session.map { session in
+                let people = session.isCloud ? [
+                    Row(Index.members, action: { [weak self] in self?.navigationController?.pushViewController(MembersViewController(session: session), animated: true) }),
+                    Row(Index.teams, action: { [weak self] in self?.navigationController?.pushViewController(TeamsViewController(session: session), animated: true) }),
+                ] : []
+                let billingRows = billing.map { account in
+                    [Row(Index.billing, action: { [weak self] in
+                        self?.navigationController?.pushViewController(BillingViewController(session: session, account: account), animated: true)
+                    })]
+                } ?? []
+                return (people + billingRows).withHeader(Strings.SettingsGroups.team)
+            } ?? []
             return ([
                 accountRows(),
             ] + serverRows + groups + [
+                serverGroup,
                 [Row(Index.privacySettings, action: { [weak self] in self?.open(.privacy) })],
                 aboutRows(),
             ] + removal).filter { !$0.isEmpty }
@@ -547,6 +635,7 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
             [
                 Row(Index.appearance, action: { [weak self] in self?.push(.settingsAppearance, for: id) }),
                 Row(Index.language, action: { [weak self] in self?.open(.language) }),
+                Row(Index.agentVoice, value: voiceValue(), action: { [weak self] in self?.open(.agentVoice) }),
                 Row(Index.agents, action: { [weak self] in self?.push(.settingsAgents, for: id) }),
                 Row(Index.dataStorage, action: { [weak self] in self?.open(.dataStorage) }),
             ],
@@ -558,7 +647,7 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
             [Row(Index.privacySettings, action: { [weak self] in self?.open(.privacy) })],
             aboutRows(),
             [Row(id: "sign-out", title: Strings.signOut, accessory: .none, destructive: true, action: { [weak self] in self?.remove(id, direct: false) })],
-        ]
+        ].filter { !$0.isEmpty }
     }
 
     /// Support Happy, under Profile: the boba, still, that Happy is open
@@ -596,7 +685,8 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
     /// account's own pages, once that account is the active one.
     private func has(_ page: Page, _ profile: Profile) -> Bool {
         switch page {
-        case .appearance, .agents, .agentVoice: profile.isAgentConnection
+        case .appearance, .agents: profile.isAgentConnection
+        case .agentVoice: profile.isAgentConnection || activeSession != nil
         case .privacy: true
         // An agent connection's is Support Happy, the boba row.
         case .supportUs: !profile.isAgentConnection
@@ -609,7 +699,7 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
         switch page {
         case .appearance: SettingsPageViewController(title: SettingsIndex.appearance.title) { [weak self] in self?.appearanceRows() ?? [] }
         case .agents: SettingsPageViewController(title: SettingsIndex.agents.title) { [weak self] in self?.agentRows() ?? [] }
-        case .privacy: SettingsPageViewController(title: SettingsIndex.privacySettings.title) { [weak self] in self.map { [[$0.analyticsRow()]] } ?? [] }
+        case .privacy: SettingsPageViewController(title: SettingsIndex.privacySettings.title) { [weak self] in self.map { [[$0.analyticsRow()], [$0.privacyPolicyRow()]] } ?? [] }
         case .supportUs: SupportUsViewController()
         case .account: activeSession.map { AccountSettingsViewController(context: context, session: $0) }
         case .backup: activeSession.map { BackupSettingsViewController(context: context, session: $0) }
@@ -679,6 +769,14 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
             [Row(SettingsIndex.groupToolCalls, accessory: .toggle, isOn: context.account.localSettings.groupsToolCalls, toggled: { [weak self] on in
                 self?.context.account.localSettings.groupsToolCalls = on
             })].withFooter(Strings.ToolSections.description),
+            // This phone's: a chat open under Settings reads it as it comes back.
+            [Row(SettingsIndex.showThinking, accessory: .toggle, isOn: context.account.localSettings.showsThinking, toggled: { [weak self] on in
+                self?.context.account.localSettings.showsThinking = on
+            })].withFooter(Strings.ThinkingShown.description),
+            // This phone's: home lays it on as it comes back.
+            [Row(SettingsIndex.highlightSubtasks, accessory: .toggle, isOn: context.account.localSettings.highlightsSubtasks, toggled: { [weak self] on in
+                self?.context.account.localSettings.highlightsSubtasks = on
+            })].withFooter(Strings.SubtaskHighlight.description),
         ]
     }
 
@@ -776,7 +874,12 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
             if !kept, !on, let self {
                 Alerts.show(Strings.Common.error, Strings.SettingsAccount.analyticsNotSaved, on: self.page ?? self)
             }
-        }, footer: Strings.SettingsAccount.privacyDescription)
+        }, footer: Strings.SettingsAccount.analyticsFooter)
+    }
+
+    /// The privacy policy, under the switch whose sending it describes.
+    private func privacyPolicyRow() -> SettingsRow {
+        SettingsRow(SettingsIndex.privacy, action: { [weak self] in self?.openBrowser(Strings.Links.privacy) })
     }
 
     private func aboutRows() -> [SettingsRow] {
@@ -817,11 +920,31 @@ final class SettingsViewController: UIViewController, UIScrollViewDelegate, UISe
         return [providers] + documents
     }
 
+    /// The server's push settings, where it keeps phones to notify.
+    private func notificationsRows(_ session: Session?) -> [SettingsRow] {
+        guard pushServed, let session else { return [] }
+        return [SettingsRow(SettingsIndex.notifications, action: { [weak self] in
+            self?.navigationController?.pushViewController(CloudPushSettingsViewController(session: session), animated: true)
+        })]
+    }
+
+    /// A computer's own Codex, Claude and Grok accounts, where its health
+    /// says it signs them in (`capabilities.providerSignIn`); never on Happy
+    /// Cloud, whose Inference has its own.
+    private func providerAccountRows(_ id: String) -> [SettingsRow] {
+        guard providerSignIn, let session = Session.session(for: id, context: context), !session.isCloud else { return [] }
+        return [SettingsRow(SettingsIndex.providerAccounts, action: { [weak self] in
+            self?.navigationController?.pushViewController(ProviderAccountsViewController(session: session), animated: true)
+        })]
+    }
+
     /// The relay app's words, about keys kept on this phone, aren't true
     /// of a Happy Cloud server, whose agents and data are on the server.
+    /// In developer mode, first: that it is on and how to turn it off.
     private var aboutFooter: String {
         let cloud = shown.flatMap { Session.session(for: $0.id, context: context) }?.isCloud == true
-        return cloud ? Strings.HappyCloud.aboutFooter : Strings.Settings.aboutFooter
+        let about = cloud ? Strings.HappyCloud.aboutFooter : Strings.Settings.aboutFooter
+        return context.account.localSettings.devModeEnabled ? Strings.developerModeFooter + "\n\n" + about : about
     }
 
     /// What search looks through: the page's rows and the profiles.

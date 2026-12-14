@@ -5,6 +5,11 @@ import HappyWire
 /// not: compiled into the server, it gives agents tools. Its auth lists
 /// only the ways in that work on this server.
 public struct Plugin: Decodable, Equatable, Sendable, Identifiable {
+    /// `integration`: a service the team installs and signs in to.
+    /// `feature`: one of Happy's own features, which each person installs
+    /// or uninstalls for their whole account (API.md, "Feature plugins").
+    public enum Kind: String, Equatable, Sendable { case integration, feature }
+
     public struct Tool: Decodable, Equatable, Sendable {
         public var name: String
         public var summary: String
@@ -27,14 +32,28 @@ public struct Plugin: Decodable, Equatable, Sendable, Identifiable {
     /// Whether an installation does nothing until it signs in.
     public var authRequired: Bool
     public var authMethods: [PluginAuthMethod]
+    /// A kind this app doesn't know is an integration's.
+    public var kind: Kind
+    /// Whether the caller's account has it, as the server lists a feature
+    /// plugin; nil where the listing doesn't say.
+    public var installed: Bool?
+    /// Its store page (PluginStore.swift); nil for a plugin without one
+    /// (a custom plugin, or a server from before the store).
+    public var store: PluginStorePage?
+    /// Which button it shows, as the server decides; nil from a server
+    /// from before the store, which the catalog then decides from the
+    /// installations.
+    public var install: PluginInstallState?
 
     public init(id: String, name: String, description: String = "", version: String = "", image: PluginImage? = nil,
-                tools: [Tool] = [], authRequired: Bool = false, authMethods: [PluginAuthMethod] = []) {
+                tools: [Tool] = [], authRequired: Bool = false, authMethods: [PluginAuthMethod] = [], kind: Kind = .integration, installed: Bool? = nil,
+                store: PluginStorePage? = nil, install: PluginInstallState? = nil) {
         self.id = id; self.name = name; self.description = description; self.version = version; self.image = image
-        self.tools = tools; self.authRequired = authRequired; self.authMethods = authMethods
+        self.tools = tools; self.authRequired = authRequired; self.authMethods = authMethods; self.kind = kind; self.installed = installed
+        self.store = store; self.install = install
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, description, version, image, tools, auth }
+    enum CodingKeys: String, CodingKey { case id, name, description, version, image, tools, auth, kind, installed, store, install }
     struct Auth: Decodable { var required: Bool?; var methods: [Lossy<PluginAuthMethod>]? }
 
     public init(from decoder: Decoder) throws {
@@ -48,6 +67,10 @@ public struct Plugin: Decodable, Equatable, Sendable, Identifiable {
         let auth = try? c.decodeIfPresent(Auth.self, forKey: .auth)
         authRequired = auth?.required ?? false
         authMethods = (auth?.methods ?? []).compactMap(\.value)
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)).flatMap(Kind.init(rawValue:)) ?? .integration
+        installed = try? c.decodeIfPresent(Bool.self, forKey: .installed)
+        store = try? c.decodeIfPresent(PluginStorePage.self, forKey: .store)
+        install = try? c.decodeIfPresent(PluginInstallState.self, forKey: .install)
     }
 }
 
@@ -120,7 +143,9 @@ public enum PluginAuthMethod: Decodable, Equatable, Sendable {
 public struct PluginInstallation: Decodable, Equatable, Sendable, Identifiable {
     /// `notConfigured`: installed, waiting for a sign-in.
     /// `methodUnavailable`: signed in a way this server no longer offers.
-    public enum Status: Equatable, Sendable { case active, notConfigured, methodUnavailable }
+    /// `installing`: the server is still setting it up; `failed`: that
+    /// didn't work, and it can be set up again.
+    public enum Status: Equatable, Sendable { case active, installing, failed, notConfigured, methodUnavailable }
 
     public var id: String
     public var pluginId: String
@@ -153,7 +178,12 @@ public struct PluginInstallation: Decodable, Equatable, Sendable, Identifiable {
         label = (try? c.decodeIfPresent(String.self, forKey: .label)).flatMap { $0.isEmpty ? nil : $0 }
         let status = try? c.decodeIfPresent(String.self, forKey: .status)
         let reason = try? c.decodeIfPresent(String.self, forKey: .reason)
-        self.status = status == "active" ? .active : reason == "method_unavailable" ? .methodUnavailable : .notConfigured
+        self.status = switch status {
+        case "active": .active
+        case "installing": .installing
+        case "failed": .failed
+        default: reason == "method_unavailable" ? .methodUnavailable : .notConfigured
+        }
         authMethod = (try? c.decodeIfPresent(String.self, forKey: .authMethod)).flatMap { $0.isEmpty ? nil : $0 }
         toolPrefix = (try? c.decodeIfPresent(String.self, forKey: .toolPrefix)) ?? ""
         image = try? c.decodeIfPresent(PluginImage.self, forKey: .image)
@@ -194,6 +224,24 @@ public struct PluginCatalog: Equatable, Sendable {
         (installations ?? []).filter { $0.pluginId == pluginId }
     }
 
+    /// Whether `pluginId` has an installation that serves: a Gen UI
+    /// `plugin` element that opened its page is submitted then.
+    public func isSetUp(_ pluginId: String) -> Bool {
+        installations(of: pluginId).contains { $0.status == .active }
+    }
+
+    /// Happy's own features, which every member installs or uninstalls for
+    /// themselves, whatever `canManage` says.
+    public var features: [Plugin] { plugins.filter { $0.kind == .feature } }
+    /// What the team installs and signs in to.
+    public var integrations: [Plugin] { plugins.filter { $0.kind == .integration } }
+
+    /// Whether the person's account has a feature plugin: as the listing
+    /// says, else by its installation.
+    public func installed(_ plugin: Plugin) -> Bool {
+        plugin.installed ?? !installations(of: plugin.id).isEmpty
+    }
+
     /// One plugin's name and picture, from the catalog or, once the server
     /// stops offering it, its installations.
     public func name(of pluginId: String) -> String {
@@ -211,7 +259,7 @@ public struct PluginCatalog: Equatable, Sendable {
 
     public func setup(_ installation: PluginInstallation) -> Setup {
         guard installation.available, let plugin = plugin(installation.pluginId) else { return .unavailable }
-        if installation.status == .active { return .ready }
+        if installation.status == .active || installation.status == .installing { return .ready }
         return plugin.authMethods.isEmpty ? .unavailable : .signIn(plugin.authMethods)
     }
 

@@ -1,5 +1,8 @@
 package com.slopus.happy.ui.connection
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.assertCountEquals
@@ -168,14 +171,18 @@ class AgentConnectionSettingsTest {
         assertEquals(listOf("privacy"), done)
     }
 
-    /** Privacy's page: the Analytics switch, the words on what it shares under it. */
+    /** Privacy's page: the Analytics switch, the words on what it sends under it, and the privacy policy. */
     @Test
     fun privacyHoldsTheAnalyticsSwitch() {
         val set = mutableListOf<Boolean>()
         rule.setHappyContent { PrivacyScreen(analytics = true, onAnalytics = { set += it }, onBack = {}) }
         rule.onNodeWithText("Privacy").assertIsDisplayed()
         rule.onNodeWithText("Analytics").assertIsDisplayed()
-        rule.onNodeWithText("Shares usage data", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("This switch is this phone’s own", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Happy sends product analytics to PostHog", substring = true).assertExists()
+        rule.onNodeWithText("Each install has a random ID", substring = true).assertExists()
+        rule.onNodeWithText("Never sent: message content", substring = true).assertExists()
+        rule.node(PrivacyTags.POLICY).assertExists()
         rule.node(PrivacyTags.ANALYTICS_SWITCH).assertIsOn().performClick()
         assertEquals(listOf(false), set)
     }
@@ -197,7 +204,7 @@ class AgentConnectionSettingsTest {
             useUnmergedTree = true,
         ).assertExists()
         rule.onNode(hasTestTag(AgentSharingTags.ROW) and hasAnyDescendant(hasText("Notifications")), useUnmergedTree = true).assertExists()
-        rule.onNodeWithText("TEAM").assertDoesNotExist()
+        rule.onNodeWithText("SERVER").assertDoesNotExist()
         rule.onNodeWithText("Sharing").assertDoesNotExist()
         rule.node(AgentSharingTags.ROW).performScrollTo().performClick()
         assertEquals(1, opened)
@@ -255,13 +262,59 @@ class AgentConnectionSettingsTest {
         assertTrue(rule.onNode(hasTestTag(AgentSharingTags.ROW), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y > rule.onNode(hasTestTag(DataStorageTags.ROW), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y)
         rule.onNode(hasTestTag(ItemGroupTags.CARD) and hasAnyDescendant(hasTestTag(DataStorageTags.ROW)) and hasAnyDescendant(hasTestTag(ComputeTags.ROW)), useUnmergedTree = true).assertDoesNotExist()
         rule.onNodeWithText("AGENTS").assertExists()
-        rule.onNodeWithText("TEAM").assertExists()
+        rule.onNodeWithText("SERVER").assertExists()
         rule.onNodeWithText("ADVANCED").assertDoesNotExist()
         rule.onNode(hasTestTag(ComputeTags.ROW) and hasAnyDescendant(hasText("Compute")), useUnmergedTree = true).assertExists()
         rule.onNode(hasTestTag(CloudProvidersTags.ROW) and hasAnyDescendant(hasText("Inference")), useUnmergedTree = true).assertExists()
         rule.onNode(hasTestTag(AgentUsageTags.ROW) and hasAnyDescendant(hasText("Usage")), useUnmergedTree = true).assertExists()
-        // Usage closes the group, under Compute.
+        // Usage under Compute.
         assertTrue(rule.onNode(hasTestTag(AgentUsageTags.ROW), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y > rule.onNode(hasTestTag(ComputeTags.ROW), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y)
+        // No plugins served, no Plugins row.
+        rule.onNode(hasTestTag(com.slopus.happy.ui.plugins.PluginsTags.ROW), useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    /** Where the server serves plugins, Plugins closes Agents, under Usage, and opens the plugins page (desktop's place for it). */
+    @Test
+    fun pluginsCloseTheAgentsGroup() {
+        var opened = 0
+        rule.setHappyContent {
+            AgentConnectionSettingsScreen(
+                profile = SettingsProfile("agent-connection-1", "Studio", "Connected"),
+                accounts = accounts,
+                actions = AgentSettingsActions(onAgents = {}, onProviders = {}, onCompute = {}, onUsage = {}, onMembers = {}, onPlugins = { opened++ }),
+                about = AboutInfo("1.8.0 (412)"),
+            )
+        }
+        val plugins = com.slopus.happy.ui.plugins.PluginsTags.ROW
+        rule.onNode(hasTestTag(ItemGroupTags.CARD) and hasAnyDescendant(hasTestTag(AgentUsageTags.ROW)) and hasAnyDescendant(hasTestTag(plugins)), useUnmergedTree = true).assertExists()
+        rule.onNode(hasTestTag(ItemGroupTags.CARD) and hasAnyDescendant(hasTestTag(CloudTags.MEMBERS)) and hasAnyDescendant(hasTestTag(plugins)), useUnmergedTree = true).assertDoesNotExist()
+        rule.onNode(hasTestTag(plugins) and hasAnyDescendant(hasText("Plugins")), useUnmergedTree = true).assertExists()
+        assertTrue(rule.onNode(hasTestTag(plugins), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y > rule.onNode(hasTestTag(AgentUsageTags.ROW), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y)
+        rule.node(plugins).performScrollTo().performClick()
+        assertEquals(1, opened)
+    }
+
+    /** Where the agent serves a system monitor, System monitor follows Members in Server (desktop ce24ec454) and opens it; else no row. */
+    @Test
+    fun theSystemMonitorFollowsMembersInServer() {
+        var opened = 0
+        var monitor by mutableStateOf(true)
+        rule.setHappyContent {
+            AgentConnectionSettingsScreen(
+                profile = SettingsProfile("agent-connection-1", "Studio", "Connected"),
+                accounts = accounts,
+                actions = AgentSettingsActions(onAgents = {}, onUsage = {}, onMembers = {}, onSystemMonitor = if (monitor) ({ opened++ }) else null),
+                about = AboutInfo("1.8.0 (412)"),
+            )
+        }
+        val row = com.slopus.happy.ui.monitor.SystemMonitorTags.ROW
+        rule.onNode(hasTestTag(ItemGroupTags.CARD) and hasAnyDescendant(hasTestTag(CloudTags.MEMBERS)) and hasAnyDescendant(hasTestTag(row)), useUnmergedTree = true).assertExists()
+        rule.onNode(hasTestTag(row) and hasAnyDescendant(hasText("System monitor")), useUnmergedTree = true).assertExists()
+        assertTrue(rule.onNode(hasTestTag(row), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y > rule.onNode(hasTestTag(CloudTags.MEMBERS), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y)
+        rule.node(row).performScrollTo().performClick()
+        assertEquals(1, opened)
+        monitor = false
+        rule.onNode(hasTestTag(row), useUnmergedTree = true).assertDoesNotExist()
     }
 
     /**
@@ -429,7 +482,7 @@ class AgentConnectionSettingsTest {
             AgentConnectionSettingsScreen(
                 profile = SettingsProfile("agent-connection-1", "Studio", "Connected"),
                 accounts = accounts,
-                actions = AgentSettingsActions(onAgents = {}, onProviders = {}, onPolicy = { opened = it }, onCompute = {}, onUsage = {}),
+                actions = AgentSettingsActions(onAgents = {}, onProviders = {}, onPolicy = { opened = it }, onCompute = {}, onSecrets = {}, onUsage = {}),
                 about = AboutInfo("1.8.0 (412)"),
             )
         }
@@ -439,6 +492,8 @@ class AgentConnectionSettingsTest {
         fun y(tag: String) = rule.onNode(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
         assertTrue(y(PolicyDocumentTags.row(com.slopus.happy.agent.PolicyDocument.Instructions)) > y(CloudProvidersTags.ROW))
         assertTrue(y(ComputeTags.ROW) > y(PolicyDocumentTags.row(com.slopus.happy.agent.PolicyDocument.Security)))
+        assertTrue(y(AgentSettingsTags.SECRETS) > y(ComputeTags.ROW))
+        assertTrue(y(AgentUsageTags.ROW) > y(AgentSettingsTags.SECRETS))
         rule.onNodeWithText("Instructions").performScrollTo().performClick()
         assertEquals(com.slopus.happy.agent.PolicyDocument.Instructions, opened)
     }

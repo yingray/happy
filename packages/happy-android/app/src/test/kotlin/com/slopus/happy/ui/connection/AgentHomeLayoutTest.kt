@@ -50,6 +50,11 @@ import androidx.compose.ui.unit.width
 import com.slopus.happy.ui.home.AccountMenu
 import com.slopus.happy.ui.home.AccountMenuEntry
 import com.slopus.happy.ui.home.AccountMenuTags
+import com.slopus.happy.ui.tablet.LocalMainPanel
+import com.slopus.happy.ui.tablet.MainPanel
+import com.slopus.happy.ui.tablet.MainPanelTags
+import androidx.compose.runtime.remember
+import androidx.navigation.compose.rememberNavController
 import com.slopus.happy.ui.node
 import com.slopus.happy.ui.setHappyContent
 import kotlinx.serialization.json.JsonObject
@@ -59,6 +64,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import com.slopus.happy.agent.SurfaceType
+import org.junit.Assume.assumeTrue
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -76,7 +83,6 @@ class AgentHomeLayoutTest {
     private var settings = 0
     private val settingsRows = mutableListOf<AgentSettingsRow>()
     private var artifacts = 0
-    private var todos = 0
     private val surfaces = mutableListOf<AgentFeedRow.Surface>()
     private val actions = AgentHomeActions(
         onOpenConversation = { opened += it },
@@ -87,7 +93,6 @@ class AgentHomeLayoutTest {
         onSwitchAccount = {},
         onAdd = {},
         onOpenArtifacts = { artifacts++ },
-        onOpenTodos = { todos++ },
         onOpenSurface = { surfaces += it },
         onOpenArtifact = { openedArtifacts += it.id },
     )
@@ -100,13 +105,9 @@ class AgentHomeLayoutTest {
         fun catalog(bootstrap: JsonObject) =
             AgentCatalog().withBootstrap(AgentClient.json.decodeFromJsonElement(WireDesktopBootstrap.serializer(), bootstrap))
 
-        /** A fixture: two Surfaces, a bot with a subtask, three tasks, and a project with a worktree. */
+        /** A fixture: a Surface (no row on home), a bot with a subtask, three tasks, and a project with a worktree. */
         val sample = Wire.bootstrap(
-            surfaces = listOf(
-                Wire.surface("s2", "Groceries", "todo", mapOf(Wire.USER to "2")),
-                Wire.surface("s1", "Launch plan", "document", mapOf(Wire.USER to "1")),
-                Wire.surface("s3", "Someone else's", "todo", mapOf("u2" to "1")),
-            ),
+            surfaces = listOf(Wire.surface("s4", "Drive", "vault", mapOf(Wire.USER to "3"))),
             bots = listOf(
                 Wire.bot("b1", "Happy", Wire.agent("ab1", updatedAt = NOW - 20 * 60_000, subtasks = listOf(Wire.agent("as1", title = "Review the PR", subtask = true, parent = "ab1", updatedAt = NOW - 5 * 60_000)))),
                 Wire.bot("b2", "Research", Wire.agent("ab2", updatedAt = NOW - 3 * 3_600_000), orderKey = "2"),
@@ -234,12 +235,36 @@ class AgentHomeLayoutTest {
         assertDp("compose at the end", list.right - 16.dp, compose.right)
         assertDp("compose at the bottom", list.bottom - 16.dp, compose.bottom)
         assertDp("compose is a 56 FAB", 56, compose.width)
-        // New work is "New task" (happy-ios 7a605f6ce).
-        rule.onNodeWithContentDescription("New task", useUnmergedTree = true).assertExists()
+        // New work is "New thread" (was "New task", happy-ios 7a605f6ce).
+        rule.onNodeWithContentDescription("New thread", useUnmergedTree = true).assertExists()
         rule.node(AgentHomeTags.COMPOSE).performClick()
         rule.node(AgentHomeTags.SETTINGS).performClick()
         assertEquals(1, composed)
         assertEquals(1, settings)
+    }
+
+    @Test
+    fun withTheDrawerTheBarStartsWithItsMenuThenTheAccountWhichStillSwitches() {
+        rule.setHappyContent {
+            val nav = rememberNavController()
+            val panel = remember(nav) { MainPanel(nav).apply { drawer = true } }
+            CompositionLocalProvider(LocalMainPanel provides panel) { AgentHomeScreen("Studio", feed(), AgentLinkStatus.Connected, accounts, actions) }
+        }
+        val bar = rule.node(AgentHomeTags.BAR).bounds
+        val drawer = rule.node(MainPanelTags.DRAWER).bounds
+        val menu = rule.node(AccountMenuTags.BUTTON).bounds
+        // The ☰'s 24 glyph on the rows' marks, 32 in, in a 48 target 4 in from the bar's (Material's icon button draws 40 of it).
+        assertDp("the ☰ glyph 32 in", 32, (drawer.left + drawer.right) / 2 - 12.dp)
+        val touch = rule.node(MainPanelTags.DRAWER).fetchSemanticsNode().touchBoundsInRoot
+        assertTrue("the ☰ takes a 48 touch: $touch", touch.width / rule.density.density >= 47.5f)
+        // The account's 48 follows the ☰'s target, 4 out, as in a bar's slot.
+        assertBox("account button", menu, 16.dp + 4.dp + 48.dp + 4.dp, bar.bottom - 56.dp, 48.dp, 48.dp)
+        assertDp("the title 16 after the avatar, as without the drawer", 16, rule.node(AgentHomeTags.TITLE).bounds.left - ((menu.left + menu.right) / 2 + 16.dp))
+        // Settings is the drawer's; search stays.
+        rule.onAllNodesWithTag(AgentHomeTags.SETTINGS, useUnmergedTree = true).assertCountEquals(0)
+        rule.node(AgentHomeTags.SEARCH).assertExists()
+        rule.node(AccountMenuTags.BUTTON).performClick()
+        rule.node(AccountMenuTags.MENU).assertExists()
     }
 
     @Test
@@ -260,21 +285,16 @@ class AgentHomeLayoutTest {
         rule.node(AgentHomeTags.VOICE).assertDoesNotExist()
     }
 
+    /** Desktop c17b54ce: the first group is Activity and Artifacts; a Surface the person joined is no row. */
     @Test
-    fun artifactsAndTheJoinedSurfacesOpenTheFirstCard() {
+    fun artifactsAloneIsTheFirstCard() {
         show(feed())
-        val rows = listOf("artifacts", "todos", "surface-s1", "surface-s2").map { rule.node(AgentHomeTags.row(it)).bounds }
-        rows.zipWithNext().forEach { (a, b) -> assertDp("rows touch", a.bottom, b.top) }
-        assertDp("the bots' card follows", rows.last().bottom, rule.node(AgentHomeTags.row("section-bots")).bounds.top)
-        // Only the Surfaces the person joined, in their own order.
-        rule.onAllNodesWithTag(AgentHomeTags.row("surface-s3"), useUnmergedTree = true).assertCountEquals(0)
-        rule.onNodeWithText("Artifacts", useUnmergedTree = true).assertExists()
+        val row = rule.node(AgentHomeTags.row("artifacts")).bounds
+        assertDp("the bots' card follows", row.bottom, rule.node(AgentHomeTags.row("section-bots")).bounds.top)
+        rule.onAllNodesWithTag(AgentHomeTags.row("surface-s4"), useUnmergedTree = true).assertCountEquals(0)
+        for (gone in listOf("Documents", "TODOs", "Drive")) rule.onAllNodesWithText(gone, useUnmergedTree = true).assertCountEquals(0)
         rule.node(AgentHomeTags.row("artifacts")).performClick()
-        rule.node(AgentHomeTags.row("todos")).performClick()
-        rule.node(AgentHomeTags.row("surface-s2")).performClick()
         assertEquals(1, artifacts)
-        assertEquals(1, todos)
-        assertEquals(listOf(AgentFeedRow.Surface("s2", "Groceries", "todo")), surfaces)
         assertTrue(opened.isEmpty())
     }
 
@@ -321,10 +341,10 @@ class AgentHomeLayoutTest {
     @Test
     fun botsTasksAndProjectsWearAMarkAndSubtasksAndProjectConversationsNone() {
         show(feed())
-        // Artifacts, Todos, the two Surfaces, the two bots, the three tasks and the project.
-        rule.onAllNodesWithTag(AgentHomeTags.ROW_MARK, useUnmergedTree = true).assertCountEquals(10)
+        // Artifacts, the two bots, the three tasks and the project.
+        rule.onAllNodesWithTag(AgentHomeTags.ROW_MARK, useUnmergedTree = true).assertCountEquals(7)
         val bot = rule.node(AgentHomeTags.row("agent-ab1")).bounds
-        val mark = rule.onAllNodesWithTag(AgentHomeTags.ROW_MARK, useUnmergedTree = true)[4].bounds
+        val mark = rule.onAllNodesWithTag(AgentHomeTags.ROW_MARK, useUnmergedTree = true)[1].bounds
         // The card 16 in from the window, the mark 16 in from the card.
         assertBox("bot mark", mark, 32.dp, bot.top + 9.dp, 30.dp, 30.dp)
         fun titleStart(title: String) = rule.onNodeWithText(title, useUnmergedTree = true).bounds.left
@@ -382,8 +402,8 @@ class AgentHomeLayoutTest {
         }
         rule.waitForIdle()
         assertEquals(listOf("/v0/bots/b1/avatar"), read)
-        // Artifacts, Todos and the two bots.
-        rule.onAllNodesWithTag(AgentHomeTags.ROW_MARK, useUnmergedTree = true).assertCountEquals(4)
+        // Artifacts and the two bots.
+        rule.onAllNodesWithTag(AgentHomeTags.ROW_MARK, useUnmergedTree = true).assertCountEquals(3)
     }
 
     /** A bot without a picture, a task and a project without one wear the placeholder their own ids pick, as on happy-ios. */
@@ -551,16 +571,16 @@ class AgentHomeLayoutTest {
         rule.node(AgentSearchTags.FIELD).performTextInput("appear")
         rule.waitForIdle()
         rule.node(AgentSearchTags.result("entry-${AgentSettingsTags.APPEARANCE}")).assertExists()
-        // happy-ios 7a605f6ce: "New task", and "New task with a picture" opening new work with "+"'s sheet up.
-        rule.node(AgentSearchTags.FIELD).performTextReplacement("new task")
-        rule.onNodeWithText("New task with a picture").assertExists()
+        // happy-ios 7a605f6ce: "New thread", and "New thread with a picture" opening new work with "+"'s sheet up.
+        rule.node(AgentSearchTags.FIELD).performTextReplacement("new thread")
+        rule.onNodeWithText("New thread with a picture").assertExists()
         rule.node(AgentSearchTags.result("entry-new-work-picture")).performClick()
         assertEquals(1, composedWithPicture)
         // New work takes the screen, so the search gives it back first.
         rule.waitForIdle()
         rule.onAllNodesWithTag(AgentSearchTags.FIELD, useUnmergedTree = true).assertCountEquals(0)
         rule.node(AgentHomeTags.SEARCH).performClick()
-        rule.node(AgentSearchTags.FIELD).performTextInput("new task")
+        rule.node(AgentSearchTags.FIELD).performTextInput("new thread")
         rule.node(AgentSearchTags.result("entry-new-work")).performClick()
         assertEquals(1, composed)
         rule.waitForIdle()
@@ -577,18 +597,21 @@ class AgentHomeLayoutTest {
     }
 
     /**
-     * Search's phone half: a Surface not joined, an open todo and an
-     * artifact in the one card with home's rows, read while search is
-     * open; a todo opens its list, an artifact itself.
+     * Search's phone half: a Surface not joined and the artifacts, a todo
+     * list among them, in the one card with home's rows, read while search
+     * is open; an artifact opens itself.
      */
     @Test
-    fun searchFindsSurfacesTodosAndArtifactsAfterHomesRows() {
+    fun searchFindsSurfacesAndArtifactsAfterHomesRows() {
+        // Searches chats and vaults, hidden for now (desktop ce24ec454 skips its own).
+        assumeTrue(SurfaceType.CHATS_AND_VAULTS_ENABLED)
         var reads = 0
-        val errands = AgentFeedRow.Surface("l2", "Errands", "todo")
         val sources = AgentSearchSources(
-            surfaces = listOf(AgentSearchSources.Surface(AgentFeedRow.Surface("d2", "Plan for Q3", "document"), joined = false)),
-            todos = listOf(AgentSearchSources.Todo("todo1", "Plan the offsite", errands)),
-            artifacts = listOf(AgentSearchSources.Artifact(com.slopus.happy.artifacts.ArtifactRef("a1", 2, "html", "Sprint plan", followsLatest = true))),
+            surfaces = listOf(AgentSearchSources.Surface(AgentFeedRow.Surface("v2", "Plan for Q3", "vault"), joined = false)),
+            artifacts = listOf(
+                AgentSearchSources.Artifact(com.slopus.happy.artifacts.ArtifactRef("l2", 1, "todo", "Plan the offsite", followsLatest = true)),
+                AgentSearchSources.Artifact(com.slopus.happy.artifacts.ArtifactRef("a1", 2, "html", "Sprint plan", followsLatest = true)),
+            ),
         )
         rule.setHappyContent { AgentHomeScreen("Studio", feed(), AgentLinkStatus.Connected, accounts, actions, searchSources = { reads++; sources }) }
         assertEquals(0, reads)
@@ -596,19 +619,17 @@ class AgentHomeLayoutTest {
         rule.node(AgentSearchTags.FIELD).performTextInput("plan")
         rule.waitForIdle()
         assertTrue(reads >= 1)
-        // One card, as desktop ranks it: the task that starts with it, the document not joined, the todo; then the artifact a word of which does.
+        // One card, as desktop ranks it: the task and the todo list that start with it, the vault not joined; then the artifact a word of which does.
         val home = rule.node(AgentSearchTags.result("agent:at3")).bounds
-        val document = rule.node(AgentSearchTags.result("document:d2")).bounds
-        val todo = rule.node(AgentSearchTags.result("todo:todo1")).bounds
+        val list = rule.node(AgentSearchTags.result("artifact:l2")).bounds
+        val vault = rule.node(AgentSearchTags.result("surface:v2")).bounds
         val artifact = rule.node(AgentSearchTags.result("artifact:a1")).bounds
-        assertTrue(home.bottom <= document.top && document.bottom <= todo.top && todo.bottom <= artifact.top)
+        assertTrue(home.bottom <= list.top && list.bottom <= vault.top && vault.bottom <= artifact.top)
         // Each says what it is, or where, on a second line: 66 high.
-        for (row in listOf(document, todo, artifact)) assertDp("result row height", 66, row.height)
-        rule.onNodeWithText("Errands").assertExists()
-        rule.node(AgentSearchTags.result("todo:todo1")).performClick()
-        assertEquals(listOf(errands), surfaces)
+        for (row in listOf(list, vault, artifact)) assertDp("result row height", 66, row.height)
+        rule.node(AgentSearchTags.result("artifact:l2")).performClick()
         rule.node(AgentSearchTags.result("artifact:a1")).performClick()
-        assertEquals(listOf("a1"), openedArtifacts)
+        assertEquals(listOf("l2", "a1"), openedArtifacts)
         // What a result opens leaves the search for coming back.
         rule.node(AgentSearchTags.FIELD).assertExists()
     }
@@ -621,6 +642,8 @@ class AgentHomeLayoutTest {
      */
     @Test
     fun whatTheDaemonFindsJoinsTheCard() {
+        // Searches chats and vaults, hidden for now (desktop ce24ec454 skips its own).
+        assumeTrue(SurfaceType.CHATS_AND_VAULTS_ENABLED)
         val asked = mutableListOf<String>()
         val vaultItems = mutableListOf<String>()
         val opening = AgentHomeActions(onOpenConversation = { opened += it }, onCompose = {}, onSettings = {}, onSettingsRow = {}, onSwitchAccount = {}, onAdd = {}, onOpenVaultItem = { surfaceId, id, folder, name -> vaultItems += "$surfaceId/$id/$folder/$name" })

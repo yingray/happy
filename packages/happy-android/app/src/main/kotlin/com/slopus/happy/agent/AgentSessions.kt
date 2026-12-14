@@ -45,6 +45,8 @@ class AgentSessions(
     private val identityRefreshMillis: Long = 60_000,
     /** Desktop's completion chime, for a conversation that finished while its connection is open ([CompletionWatch]). */
     private val chime: () -> Unit = {},
+    /** The sound of a person's message, for one that arrives while its connection is open ([com.slopus.happy.messaging.HumanSoundWatch]). */
+    private val humanSound: () -> Unit = {},
     /**
      * Files read through any connection and staged for another app to open
      * or share ([com.slopus.happy.conversation.MediaFiles.DIRECTORY]), not
@@ -55,6 +57,15 @@ class AgentSessions(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     /** Appearance's Group tool calls, which every connection's chats follow. */
     private val toolCallsGrouped: StateFlow<Boolean> = MutableStateFlow(false),
+    /** Appearance's Show thinking, which every connection's chats follow. */
+    private val thinkingShown: StateFlow<Boolean> = MutableStateFlow(false),
+    /** Each Happy Cloud server's last onboarding, which its session starts from. */
+    private val onboardingCache: com.slopus.happy.onboarding.CloudOnboardingMarks? = null,
+    /** A connection's onboarding completed: the agent its server landed the person in, null for home. */
+    private val onboardingCompleted: (connectionId: String, landing: String?) -> Unit = { _, _ -> },
+    /** Takes away a connection's push alerts for a chat, and any named by their notification ids ([AgentSession.clearPushes]). */
+    private val clearPushes: (connectionId: String, agentId: String, notificationIds: List<String>) -> Unit = { _, _, _ -> },
+    private val onUserMessage: () -> Unit = {},
     private val makeTransport: (AgentConnectionCredentials) -> Transport = { agentTransport(it.address, it.port, it.publicUrl, it.tailcatAvailable != false) },
 ) {
     private val sessions = HashMap<String, AgentSession>()
@@ -121,7 +132,13 @@ class AgentSessions(
         val client = AgentClient.lazy {
             // The sign-in this request is made under: only its refusal signs out, never a newer one's.
             val grant = connections.grant(id)
-            AgentClient.Link(transport, connections.bearer(id, credentials), renew, credentials.oauth?.let { { profile -> connections.signedOut(id, profile, grant) } })
+            AgentClient.Link(
+                transport,
+                connections.bearer(id, credentials),
+                renew,
+                credentials.oauth?.let { { profile -> connections.signedOut(id, profile, grant) } },
+                credentials.oauth?.let { { access -> connections.update(id) { it.copy(access = access) } } },
+            )
         }
         try {
             while (true) {
@@ -131,7 +148,7 @@ class AgentSessions(
                 if (!known.signInRequired) try {
                     val etag = known.avatarFile?.takeIf { File(it).isFile }?.let { known.avatarETag }
                     val info = AgentIdentity.refresh(client.requester, known.name, etag, oauth = credentials.oauth != null)
-                    connections.update(id, info.avatar) { it.copy(name = info.name, thumbhash = info.thumbhash ?: it.thumbhash, instanceId = info.instanceId, daemonVersion = info.daemonVersion, protocol = info.protocol) }
+                    connections.update(id, info.avatar) { it.copy(name = info.name, thumbhash = info.thumbhash ?: it.thumbhash, instanceId = info.instanceId, daemonVersion = info.daemonVersion, protocol = info.protocol, pushRegistrations = info.pushRegistrations ?: it.pushRegistrations) }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: AgentConnectionException) {
@@ -166,23 +183,36 @@ class AgentSessions(
         synchronized(sessions) { sessions.values.toList() }.forEach { it.backgrounded() }
     }
 
+    /** [connectionId]'s session if one is running, never starting one. */
+    fun running(connectionId: String): AgentSession? = synchronized(sessions) { sessions[connectionId] }
+
     /** The session for [connectionId]; null when no such connection is on the phone, or its team server's session ended. */
     fun session(connectionId: String): AgentSession? {
         if (connections.accounts.value.none { it.id == connectionId && !it.sessionEnded }) return null
         return synchronized(sessions) {
             sessions.getOrPut(connectionId) {
                 AgentSession(
+                    onUserMessage = onUserMessage,
                     connectionId = connectionId,
                     connections = connections,
                     cacheFile = cacheFile(connectionId),
-                    active = combine(openId, foreground) { open, front -> open == connectionId && front },
+                    active = combine(openId, foreground, connections.accounts) { open, front, accounts ->
+                        open == connectionId && front && accounts.none { it.id == connectionId && it.needsKeptCloudProfile }
+                    },
                     parent = scope,
                     makeTransport = makeTransport,
                     chime = chime,
+                    humanSound = humanSound,
                     openChat = { openChat?.takeIf { it.first == connectionId }?.second },
                     clock = clock,
-                    initiallyActive = openId.value == connectionId && foreground.value && connections.accounts.value.none { it.id == connectionId && it.signInRequired },
+                    initiallyActive = openId.value == connectionId && foreground.value && connections.accounts.value.none {
+                        it.id == connectionId && (it.signInRequired || it.needsKeptCloudProfile)
+                    },
                     toolCallsGrouped = toolCallsGrouped,
+                    thinkingShown = thinkingShown,
+                    onboardingCache = onboardingCache,
+                    onboardingCompleted = { onboardingCompleted(connectionId, it) },
+                    clearPushes = { agentId, ids -> clearPushes(connectionId, agentId, ids) },
                 )
             }
         }

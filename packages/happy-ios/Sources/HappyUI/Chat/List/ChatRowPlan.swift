@@ -116,7 +116,9 @@ struct ChatSelectable {
     var card: Bool
 
     var run: SelectionText {
-        SelectionText(texts.map { SelectionText.Piece($0.layout.string.string, lead: $0.lead, joiner: $0.joiner) })
+        SelectionText(texts.map {
+            SelectionText.Piece($0.layout.string.string, lead: $0.lead, joiner: $0.joiner, replacements: $0.layout.string.chatSelectionReplacements)
+        })
     }
 
     /// What an agent's words lift as: the marks of `items` together.
@@ -136,6 +138,33 @@ struct ChatBox {
     var alpha: CGFloat = 1
     /// Which corners `radius` rounds.
     var corners: CACornerMask = .all
+    /// Each corner's own radius, in place of `radius` and `corners`: a
+    /// channel's bubble in its run.
+    var radii: MessageLayout.Corners? = nil
+    /// A shadow a point under it, this colour: a channel's bubble on its
+    /// wallpaper (soft in light, a hard edge in dark).
+    var depth: ColorToken? = nil
+}
+
+extension MessageLayout.Corners {
+    /// `rect` with each corner rounded by its own radius (a circular arc,
+    /// as CSS's border-radius draws it), each kept within half the side.
+    func path(in rect: CGRect) -> CGPath {
+        let limit = min(rect.width, rect.height) / 2
+        let (tl, tr, bl, br) = (min(topLeft, limit), min(topRight, limit), min(bottomLeft, limit), min(bottomRight, limit))
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: rect.minX + tl, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - tr, y: rect.minY))
+        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.minY + tr), radius: tr)
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - br))
+        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.maxX - br, y: rect.maxY), radius: br)
+        path.addLine(to: CGPoint(x: rect.minX + bl, y: rect.maxY))
+        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.maxY - bl), radius: bl)
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + tl))
+        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.minX + tl, y: rect.minY), radius: tl)
+        path.closeSubpath()
+        return path
+    }
 }
 
 extension CACornerMask {
@@ -194,23 +223,30 @@ enum ChatDrawItem {
     /// A tool section's one line (`ChatToolLineView`): it keeps what it
     /// showed and replaces it letter by letter.
     case toolLine(ChatToolLine, frame: CGRect)
+    /// Another person's face beside their message (`ChatFaceView`).
+    case face(ChatPersonFace, frame: CGRect)
+    /// An artifact's picture across its card's top (`ChatCoverView`).
+    case cover(ChatCover, frame: CGRect)
+}
+
+/// An artifact's picture as its card shows it: filling the frame, its top
+/// corners rounded by `radius`.
+struct ChatCover: Equatable, Sendable {
+    var preview: References.Preview
+    var radius: CGFloat
+}
+
+/// A person's face as a channel shows it beside their message: their
+/// picture over its ThumbHash, else their placeholder, round.
+struct ChatPersonFace: Equatable, Sendable {
+    var userId: String
+    var mark: Row.Mark
 }
 
 /// What an embedded view shows.
 enum ChatEmbed: Equatable, Sendable {
-    /// An HTML artifact's page (`InlinePageView`).
-    case page(InlinePage)
-    /// A `gen_ui` artifact's document (`GenUIBlockView`).
-    case genUI(GenUIEmbed)
+    /// A `gen_ui` tool call's document (`GenUIBlockView`).
     case genUIMessage(GenUIMessageEmbed)
-}
-
-/// An artifact's page shown inline in a V2 conversation: the
-/// version and entry its web view loads through the paired computer.
-struct InlinePage: Equatable, Sendable {
-    var artifactId: String
-    var title: String
-    var page: References.Page
 }
 
 /// A diagram in a row: `index` is its place among the row's diagrams, so
@@ -242,6 +278,12 @@ struct ChatMedia: Equatable, Sendable {
     /// It fills its tile, cropped, as a `media` component's items do,
     /// rather than fitting inside it.
     var covers = false
+    /// Under something it is one shape with (a name's bar in a channel):
+    /// its top corners aren't rounded.
+    var squareTop = false
+    /// Each corner's own radius, as a channel rounds its bubbles (nil:
+    /// the chat's tile).
+    var corners: MessageLayout.Corners? = nil
 }
 
 /// A picture or video of a message on its way: how far it is lives on
@@ -336,6 +378,9 @@ enum ChatRowAction: Equatable, Sendable {
     case openPipelineRun(runId: String, pipelineName: String?)
     /// A finished V2 turn's "View traces" / "Hide traces", by its run.
     case toggleTurn(String)
+    /// A person in a channel or DM, by user ID (their name, face or
+    /// "@Name" on a message, or a service line's name): their profile.
+    case openPerson(String)
 
     // Long presses
 

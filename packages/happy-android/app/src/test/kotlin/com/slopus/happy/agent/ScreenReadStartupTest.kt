@@ -46,7 +46,7 @@ class ScreenReadStartupTest {
 
     @Test fun artifactCatalogAndDocumentInitialStateReadWithoutStartingTheSession(): Unit = runBlocking {
         agent.resources["/v0/artifacts?limit=100"] = json("""{"artifacts":[],"nextPageCursor":null}""")
-        agent.resources["/v0/surfaces/document/d1/state"] = json("""{"seq":0,"update":"AAA=","stateVector":"AA=="}""")
+        agent.resources["/v0/artifacts/d1/document/state"] = json("""{"seq":0,"update":"AAA=","stateVector":"AA=="}""")
         val session = manager().session(id)!!
         session.artifacts.refresh().join()
         assertTrue(session.artifacts.state.value.loaded)
@@ -55,12 +55,12 @@ class ScreenReadStartupTest {
         assertEquals(SyncPhase.Offline, session.phase.value)
         assertTrue(agent.streamCursors.isEmpty())
         assertTrue(agent.calls.toString(), agent.calls.contains("GET /v0/artifacts?limit=100"))
-        assertTrue(agent.calls.contains("GET /v0/surfaces/document/d1/state"))
+        assertTrue(agent.calls.contains("GET /v0/artifacts/d1/document/state"))
         assertTrue(agent.calls.none { it.endsWith("/subscribe") })
     }
 
     @Test fun firstFeedPageAndPagingAndHighlightsReadWhileChatHoldsSecondaryStartup(): Unit = runBlocking {
-        agent.bootstrap = agent.bootstrap.with("health", json("""{"ready":true,"version":{"protocol":30},"capabilities":{"feed":true,"feedSubjectFilter":true}}""")).with("feedUnread", 0)
+        agent.bootstrap = agent.bootstrap.with("health", json("""{"ready":true,"version":{"protocol":30},"capabilities":{"feed":true,"feedHighlights":true}}""")).with("feedUnread", 0)
         val home = CompletableDeferred<Unit>()
         val releaseHome = CompletableDeferred<Unit>()
         val chat = CompletableDeferred<Unit>()
@@ -99,8 +99,9 @@ class ScreenReadStartupTest {
         session.feedLibrary.loadMore()
         eventually { session.feedLibrary.state.value.items.size == 2 }
         assertTrue(agent.calls.any { "before=c2" in it })
-        session.feedLibrary.show(FeedFilter.Highlights)
-        eventually { agent.calls.any { "subjects=" in it } }
+        assertTrue(agent.calls.filter { it.startsWith("GET /v0/feed?") }.all { "highlights=true" in it })
+        session.feedLibrary.show(FeedFilter.All)
+        eventually { agent.calls.any { it.startsWith("GET /v0/feed?") && "highlights=true" !in it } }
         assertTrue(agent.calls.none { it.startsWith("GET /v0/artifacts") || it == "POST /v0/git/watch" })
         releaseChat.complete(Unit)
     }
@@ -112,14 +113,14 @@ class ScreenReadStartupTest {
         val transport = object : Transport by agent {
             override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory): TransportResponse {
                 if (path == "/v0/bootstrap/desktop") { home.complete(Unit); releaseHome.await() }
-                if (path == "/v0/surfaces/document/d1/subscribe") {
+                if (path == "/v0/artifacts/d1/document/subscribe") {
                     subscriptions.incrementAndGet()
                     return TransportResponse(200, body = """{"seq":0}""".toByteArray())
                 }
                 return agent.request(method, path, credential, body, headers, category)
             }
         }
-        agent.resources["/v0/surfaces/document/d1/state"] = json("""{"seq":0,"update":"AAA=","stateVector":"AA=="}""")
+        agent.resources["/v0/artifacts/d1/document/state"] = json("""{"seq":0,"update":"AAA=","stateVector":"AA=="}""")
         open.value = id
         val session = manager(transport).session(id)!!
         home.await()
@@ -142,7 +143,7 @@ class ScreenReadStartupTest {
             }
         }
         agent.resources["/v0/artifacts/a1"] = json("""{"artifact":{"id":"a1","title":"A title","type":"markdown","latestVersion":1}}""")
-        agent.resources["/v0/surfaces/todo/s1/td1"] = json("""{"todo":{"text":"A todo"}}""")
+        agent.resources["/v0/artifacts/s1/todos/td1"] = json("""{"todo":{"text":"A todo"}}""")
         open.value = id
         val session = manager(transport).session(id)!!
         home.await()
@@ -152,7 +153,7 @@ class ScreenReadStartupTest {
         session.references.read("<happy-artifact id=\"a1\"/> <happy-user id=\"u2\"/>")
         session.feedLookups.want(listOf(
             FeedItem("f1", "1", "c1", FeedSubject("artifact", "a1"), firstAt = 1, lastAt = 2),
-            FeedItem("f2", "1", "c2", FeedSubject("surface", "s1"), firstAt = 1, lastAt = 2, latest = FeedLatest("todo.created", todoId = "td1")),
+            FeedItem("f2", "1", "c2", FeedSubject("artifact", "s1"), firstAt = 1, lastAt = 2, latest = FeedLatest("todo.created", todoId = "td1")),
         ))
         eventually {
             session.references.references.value.artifacts.containsKey("a1") &&

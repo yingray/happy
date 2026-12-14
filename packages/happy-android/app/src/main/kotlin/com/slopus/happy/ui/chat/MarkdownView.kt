@@ -8,6 +8,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -19,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -27,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -34,9 +38,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.Layout
+import androidx.annotation.StringRes
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -65,6 +77,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.TextUnit
 import com.slopus.happy.R
 import com.slopus.happy.chat.markdown.MarkdownBlock
 import com.slopus.happy.chat.markdown.MarkdownSpan
@@ -86,6 +99,7 @@ import com.slopus.happy.ui.components.shimmerBoxes
 import com.slopus.happy.ui.theme.HappyTheme
 import com.slopus.happy.ui.theme.AppMono
 import com.slopus.happy.ui.theme.happyTextStyle
+import io.ratex.DisplayList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -99,12 +113,17 @@ object MarkdownTags {
     const val CODE_BLOCK = "markdown.codeBlock"
     const val CODE_COPY = "markdown.codeCopy"
     const val CODE_COPY_GLYPH = "markdown.codeCopy.glyph"
+    const val QUOTE = "markdown.quote"
+    const val QUOTE_COPY = "markdown.quoteCopy"
+    const val QUOTE_COPY_GLYPH = "markdown.quoteCopy.glyph"
     const val RULE = "markdown.rule"
     const val OPTION = "markdown.option"
     const val TABLE = "markdown.table"
     const val BUTTON = "markdown.button"
     /** A button's link that opens nothing here, shown as its words. */
     const val BUTTON_INERT = "markdown.button.inert"
+    const val INLINE_MATH = "markdown.math.inline"
+    const val DISPLAY_MATH = "markdown.math.display"
 }
 
 /** MarkdownView.tsx's stylesheet. */
@@ -151,6 +170,9 @@ object MarkdownSpec {
     const val ICON_COPIED_MILLIS = 1600L
     /** A long code block whose words are streaming in is coloured again once they pause this long. */
     const val CODE_SETTLE_MILLIS = 200L
+    /** A quote: its blocks [quoteIndent] in, past a round-ended [quoteBar] bar in the divider colour (iOS `MarkdownLayout.Metrics.quoteBar`, `quoteLead`). */
+    val quoteBar = 3.dp
+    val quoteIndent = 16.dp
     val ruleMargin = 8.dp
     /** Link buttons: 8 above and below their stack, 8 apart. */
     val buttonMargin = 8.dp
@@ -183,6 +205,10 @@ object MarkdownSpec {
  *   button (12/16 on surfaceHighest with a divider border, radius 4) sits
  *   8 from the top right; on phones it is always there. It turns success
  *   green and reads "Copied" for 1.5 s (happy-app alerts instead).
+ * - Quotes (a message's `>` lines): their blocks 16 in past a 3 divider
+ *   bar, a nested quote one more level in; the outermost has the code
+ *   block's copy button at its top right, copying its Markdown with one
+ *   level of `>` taken off, and its words keep clear of it.
  * - Mermaid: a diagram in a WebView (see MermaidView); the code block where
  *   there is no WebView to use.
  * - Rule: 1 high, divider colour, 8 above and below.
@@ -242,6 +268,7 @@ internal fun MarkdownBlockView(
                 .padding(top = MarkdownSpec.textMarginTop, bottom = MarkdownSpec.textMarginBottom)
                 .testTag(MarkdownTags.TEXT),
             onLayout = trailing?.let { slot -> { slot.report(it, with(density) { MarkdownSpec.textMarginBottom.toPx() }) } },
+            displayMath = true,
         )
         is MarkdownBlock.Header -> {
             val (style, margins) = LocalMarkdownHeadings.current[(block.level - 1).coerceIn(0, 5)]
@@ -271,6 +298,52 @@ internal fun MarkdownBlockView(
         is MarkdownBlock.Table -> TableBlock(block)
         is MarkdownBlock.Image -> image?.invoke(block) ?: MarkdownImage(block.alt, block.url)
         is MarkdownBlock.Buttons -> LinkButtons(block.links)
+        is MarkdownBlock.Quote -> QuoteBlock(block, onOptionPress, image, copies = true)
+    }
+}
+
+/** A quote's blocks past its bar; the outermost ([copies]) offers [CopyButton] for its [MarkdownBlock.Quote.text], its words kept clear of it. */
+@Composable
+private fun QuoteBlock(
+    quote: MarkdownBlock.Quote,
+    onOptionPress: ((String) -> Unit)?,
+    image: (@Composable (MarkdownBlock.Image) -> Unit)?,
+    copies: Boolean,
+) {
+    val bar = HappyTheme.colors.divider
+    val icon = LocalCodeCopy.current == CodeCopy.Icon
+    Layout(
+        modifier = Modifier
+            .testTag(MarkdownTags.QUOTE)
+            .fillMaxWidth()
+            .drawBehind {
+                val left = if (layoutDirection == LayoutDirection.Rtl) size.width - MarkdownSpec.quoteBar.toPx() else 0f
+                val width = MarkdownSpec.quoteBar.toPx()
+                drawRoundRect(bar, Offset(left, 0f), Size(width, size.height), CornerRadius(width / 2))
+            },
+        content = {
+            Column(Modifier.padding(start = MarkdownSpec.quoteIndent)) {
+                for (block in quote.blocks) {
+                    if (block is MarkdownBlock.Quote) QuoteBlock(block, onOptionPress, image, copies = false)
+                    else MarkdownBlockView(block, onOptionPress, image)
+                }
+            }
+            if (copies) CopyButton(quote.text, Color.Transparent, R.string.common_copy, MarkdownTags.QUOTE_COPY, MarkdownTags.QUOTE_COPY_GLYPH)
+        },
+    ) { measurables, constraints ->
+        val button = measurables.getOrNull(1)?.measure(constraints.copy(minWidth = 0, minHeight = 0))
+        // The icon's reach may reach over the words; its box may not.
+        val clear = when {
+            button == null -> 0
+            icon -> (MarkdownSpec.copyIconInset + MarkdownSpec.copyIconBox).roundToPx()
+            else -> button.width
+        }
+        val words = measurables[0].measure(constraints.copy(minWidth = 0, maxWidth = (constraints.maxWidth - clear).coerceAtLeast(0)))
+        val width = constraints.maxWidth
+        layout(width, maxOf(words.height, button?.height ?: 0)) {
+            words.placeRelative(0, 0)
+            button?.placeRelative(width - button.width, 0)
+        }
     }
 }
 
@@ -302,20 +375,98 @@ private fun LinkButtons(links: List<MarkdownSpan>) {
     }
 }
 
-@Composable
-private fun rememberSpans(spans: List<MarkdownSpan>): AnnotatedString {
-    val text = HappyTheme.colors.text
-    val links = LocalMarkdownLinks.current
-    return remember(spans, text, links) { spansToAnnotatedString(spans, links) }
-}
-
 /**
  * Rendered spans as text; its web links tap and long-press through the
  * screen's [LinkOpener][com.slopus.happy.ui.browser.LinkOpener] where there is one.
  */
 @Composable
-private fun SpansText(spans: List<MarkdownSpan>, style: TextStyle, color: Color, modifier: Modifier = Modifier, onLayout: ((TextLayoutResult) -> Unit)? = null) {
-    val text = rememberSpans(spans)
+private fun SpansText(
+    spans: List<MarkdownSpan>,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+    onLayout: ((TextLayoutResult) -> Unit)? = null,
+    displayMath: Boolean = false,
+) {
+    if (spans.none { it.math != null }) {
+        SpanTextRun(spans, style, color, modifier, onLayout)
+        return
+    }
+    val context = LocalContext.current.applicationContext
+    val layoutMath = LocalChatMathLayout.current
+    val argb = color.toArgb()
+    val math = remember(spans, displayMath) {
+        spans.mapIndexedNotNull { index, span ->
+            span.math?.let { index to it.copy(display = it.display && displayMath && span.url == null) }
+        }.toMap()
+    }
+    val resolved by key(math, argb, layoutMath) {
+        produceState<Map<Int, DisplayList>>(emptyMap()) {
+            value = buildMap {
+                for ((index, formula) in math) layoutMath(context, formula, argb)?.let { put(index, it) }
+            }
+        }
+    }
+    if (resolved.isEmpty()) {
+        SpanTextRun(spans, style, color, modifier, onLayout)
+        return
+    }
+    val density = LocalDensity.current
+    val size = if (style.fontSize == TextUnit.Unspecified) MarkdownSpec.text.fontSize else style.fontSize
+    BoxWithConstraints(modifier) {
+        val room = constraints.maxWidth.toFloat()
+        val display = remember(math, resolved) { resolved.keys.filter { math[it]?.display == true } }
+        val inline = remember(resolved, display, density, size, room) {
+            resolved.mapNotNull { (index, list) ->
+                if (index in display) null else mathInlineContent(list, density, size, room, display = false)?.let { index to it }
+            }.toMap()
+        }
+        if (display.isEmpty()) {
+            SpanTextRun(spans, style, color, onLayout = onLayout, inline = inline)
+        } else {
+            Column(Modifier.fillMaxWidth()) {
+                var start = 0
+                for (index in display) {
+                    if ((start until index).any { spans[it].text.isNotBlank() }) {
+                        SpanTextRun(spans.subList(start, index), style, color, inline = inline.forRun(start, index))
+                    }
+                    val content = remember(resolved[index], density, size) {
+                        mathInlineContent(resolved.getValue(index), density, size, room, display = true)
+                    }
+                    // Centre a fitting display, and let wide ones scroll without shrinking the notation.
+                    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                        SpanTextRun(
+                            listOf(spans[index]), style, color,
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            onLayout = onLayout.takeIf { index == spans.lastIndex },
+                            inline = if (content == null) emptyMap() else mapOf(0 to content),
+                        )
+                    }
+                    start = index + 1
+                }
+                if (start < spans.size && (start until spans.size).any { spans[it].text.isNotBlank() }) {
+                    SpanTextRun(spans.subList(start, spans.size), style, color, onLayout = onLayout, inline = inline.forRun(start, spans.size))
+                }
+            }
+        }
+    }
+}
+
+private fun Map<Int, InlineTextContent>.forRun(start: Int, end: Int) =
+    entries.filter { it.key in start until end }.associate { it.key - start to it.value }
+
+@Composable
+private fun SpanTextRun(
+    spans: List<MarkdownSpan>,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+    onLayout: ((TextLayoutResult) -> Unit)? = null,
+    inline: Map<Int, InlineTextContent> = emptyMap(),
+) {
+    val links = LocalMarkdownLinks.current
+    val text = remember(spans, links, inline.keys) { annotatedSpans(spans, links, inline.keys) }
+    val inlineContent = remember(inline) { inline.mapKeys { "math-${it.key}" } }
     val layout = remember { mutableStateOf<TextLayoutResult?>(null) }
     // A link to a conversation at work shimmers (desktop's busy reference link).
     val busy = LocalBusyLinks.current?.takeIf { text.hasLinkAnnotations(0, text.length) }
@@ -323,6 +474,7 @@ private fun SpansText(spans: List<MarkdownSpan>, style: TextStyle, color: Color,
     val boxes = remember(text, laid, busy) { if (busy == null || laid == null) emptyList() else busyLinkBoxes(text, laid, busy) }
     Text(
         text = text,
+        inlineContent = inlineContent,
         style = style,
         color = color,
         onTextLayout = {
@@ -350,25 +502,45 @@ private val LocalMarkdownLinks = staticCompositionLocalOf<((String) -> Unit)?> {
 private val LinkStyles = TextLinkStyles(style = ComposeSpanStyle(textDecoration = TextDecoration.Underline))
 
 /** RenderSpans: each span's styles over the block's, http(s) links tappable. */
-fun spansToAnnotatedString(spans: List<MarkdownSpan>, onLink: ((String) -> Unit)? = null): AnnotatedString = buildAnnotatedString {
-    for (span in spans) {
+fun spansToAnnotatedString(spans: List<MarkdownSpan>, onLink: ((String) -> Unit)? = null): AnnotatedString =
+    annotatedSpans(spans, onLink, emptySet())
+
+private fun annotatedSpans(spans: List<MarkdownSpan>, onLink: ((String) -> Unit)?, inline: Set<Int>): AnnotatedString = buildAnnotatedString {
+    for ((index, span) in spans.withIndex()) {
+        fun appendSpan() {
+            // Android's text placeholders cannot cross a line break. The message's Copy
+            // and the raw fallback retain the untouched source, including these line breaks.
+            if (index in inline) appendInlineContent("math-$index", span.text.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' '))
+            else append(span.text)
+        }
         val style = ComposeSpanStyle(
-            fontWeight = if (SpanStyle.Bold in span.styles || SpanStyle.Semibold in span.styles) FontWeight.SemiBold else null,
+            fontWeight = when {
+                SpanStyle.OwnMention in span.styles -> FontWeight.Bold
+                SpanStyle.Mention in span.styles || SpanStyle.Bold in span.styles || SpanStyle.Semibold in span.styles -> FontWeight.SemiBold
+                else -> null
+            },
+            background = messageMentionBackground(span),
             fontStyle = if (SpanStyle.Italic in span.styles) FontStyle.Italic else null,
             fontFamily = if (SpanStyle.Code in span.styles) AppMono else null,
         )
         val url = span.url
         if (url != null && com.slopus.happy.references.HappyReferences.mention(url)) {
             // A person: in the strong face, opening nothing, as in a conversation.
-            withStyle(style.copy(fontWeight = FontWeight.SemiBold)) { append(span.text) }
+            withStyle(style.copy(fontWeight = FontWeight.SemiBold)) { appendSpan() }
         } else if (url != null && onLink != null) {
-            withLink(LinkAnnotation.Clickable(url, LinkStyles) { onLink(url) }) { withStyle(style) { append(span.text) } }
+            withLink(LinkAnnotation.Clickable(url, LinkStyles) { onLink(url) }) { withStyle(style) { appendSpan() } }
         } else if (url != null && isHttpMarkdownLink(url)) {
-            withLink(LinkAnnotation.Url(url, LinkStyles)) { withStyle(style) { append(span.text) } }
+            withLink(LinkAnnotation.Url(url, LinkStyles)) { withStyle(style) { appendSpan() } }
         } else {
-            withStyle(style) { append(span.text) }
+            withStyle(style) { appendSpan() }
         }
     }
+}
+
+internal fun messageMentionBackground(span: MarkdownSpan): Color = when {
+    SpanStyle.OwnMention in span.styles -> Color(0x40FFB020)
+    SpanStyle.Mention in span.styles -> Color(0x302BACCC)
+    else -> Color.Unspecified
 }
 
 @Composable
@@ -386,7 +558,7 @@ private fun ListBlock(items: List<Triple<String, Int, List<MarkdownSpan>>>) {
                     color = color,
                     modifier = Modifier.padding(end = MarkdownSpec.bulletGap, top = 1.dp),
                 )
-                SpansText(spans = spans, style = MarkdownSpec.text, color = color, modifier = Modifier.weight(1f))
+                SpansText(spans = spans, style = MarkdownSpec.text, color = color, modifier = Modifier.weight(1f), displayMath = true)
             }
         }
     }
@@ -396,15 +568,6 @@ private fun ListBlock(items: List<Triple<String, Int, List<MarkdownSpan>>>) {
 private fun CodeBlock(content: String, language: String?) {
     val colors = HappyTheme.colors
     val chat = ChatTheme.colors
-    val copy = rememberCopyText()
-    var copied by remember { mutableStateOf(false) }
-    val style = LocalCodeCopy.current
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(if (style == CodeCopy.Icon) MarkdownSpec.ICON_COPIED_MILLIS else MarkdownSpec.COPIED_MILLIS)
-            copied = false
-        }
-    }
     // A row scrolled away loses its `remember`; the cache spares the tokenizer when it comes back.
     // A short block is coloured in place; a longer one is drawn plain while the tokenizer runs off the main thread.
     // While words stream in, the lines coloured last keep their colour and the tokenizer waits for the words to settle.
@@ -438,60 +601,78 @@ private fun CodeBlock(content: String, language: String?) {
                 CodeChunks(chunks, chat.syntaxDefault, Modifier.padding(MarkdownSpec.codePadding))
             }
         }
-        if (style == CodeCopy.Icon) {
-            val label = stringResource(if (copied) R.string.common_copied else R.string.markdown_copy_code)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .size(MarkdownSpec.copyIconReach)
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                        copy(content)
-                        copied = true
-                    }
-                    .clearAndSetSemantics {
-                        contentDescription = label
-                        role = Role.Button
-                        testTag = MarkdownTags.CODE_COPY
-                    },
-            ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = MarkdownSpec.copyIconInset, end = MarkdownSpec.copyIconInset)
-                        .size(MarkdownSpec.copyIconBox)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(colors.surfaceHighest),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        if (copied) Ionicon.CheckmarkOutline else Ionicon.CopyOutline,
-                        MarkdownSpec.copyIcon,
-                        if (copied) colors.success else colors.textSecondary,
-                        Modifier.testTag(MarkdownTags.CODE_COPY_GLYPH),
-                    )
+        CopyButton(content, colors.surfaceHighest, R.string.markdown_copy_code, MarkdownTags.CODE_COPY, MarkdownTags.CODE_COPY_GLYPH, Modifier.align(Alignment.TopEnd))
+    }
+}
+
+/**
+ * A code block's copy ([LocalCodeCopy]) for [content], at the top right of
+ * what it sits on: desktop's icon on a box of [background], read as
+ * [label], or the "Copy" pill. A quote offers the same.
+ */
+@Composable
+private fun CopyButton(content: String, background: Color, @StringRes label: Int, tag: String, glyphTag: String, modifier: Modifier = Modifier) {
+    val colors = HappyTheme.colors
+    val copy = rememberCopyText()
+    var copied by remember { mutableStateOf(false) }
+    val style = LocalCodeCopy.current
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(if (style == CodeCopy.Icon) MarkdownSpec.ICON_COPIED_MILLIS else MarkdownSpec.COPIED_MILLIS)
+            copied = false
+        }
+    }
+    if (style == CodeCopy.Icon) {
+        val description = stringResource(if (copied) R.string.common_copied else label)
+        Box(
+            modifier = modifier
+                .size(MarkdownSpec.copyIconReach)
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                    copy(content)
+                    copied = true
                 }
-            }
-        } else {
+                .clearAndSetSemantics {
+                    contentDescription = description
+                    role = Role.Button
+                    testTag = tag
+                },
+        ) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 8.dp, end = 8.dp)
-                    .testTag(MarkdownTags.CODE_COPY)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (copied) colors.success else colors.surfaceHighest)
-                    .border(1.dp, if (copied) colors.success else colors.divider, RoundedCornerShape(4.dp))
-                    .clickable(role = Role.Button) {
-                        copy(content)
-                        copied = true
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(top = MarkdownSpec.copyIconInset, end = MarkdownSpec.copyIconInset)
+                    .size(MarkdownSpec.copyIconBox)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(background),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = stringResource(if (copied) R.string.common_copied else R.string.common_copy),
-                    style = MarkdownSpec.copyButtonText,
-                    color = colors.text,
+                Icon(
+                    if (copied) Ionicon.CheckmarkOutline else Ionicon.CopyOutline,
+                    MarkdownSpec.copyIcon,
+                    if (copied) colors.success else colors.textSecondary,
+                    Modifier.testTag(glyphTag),
                 )
             }
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .padding(top = 8.dp, end = 8.dp)
+                .testTag(tag)
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (copied) colors.success else colors.surfaceHighest)
+                .border(1.dp, if (copied) colors.success else colors.divider, RoundedCornerShape(4.dp))
+                .clickable(role = Role.Button) {
+                    copy(content)
+                    copied = true
+                }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            Text(
+                text = stringResource(if (copied) R.string.common_copied else R.string.common_copy),
+                style = MarkdownSpec.copyButtonText,
+                color = colors.text,
+            )
         }
     }
 }

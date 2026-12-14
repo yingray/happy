@@ -287,6 +287,81 @@ final class AgentConnectionsTests: XCTestCase {
         XCTAssertFalse(relaunched.signedOut(team.id), "a team's own server refreshes wherever it says")
     }
 
+    /// A Happy Cloud server that turned its account away is held as that
+    /// (`refusals`), told once, signed in all the while; asking it again
+    /// with its bearer holds what it says now, and active lets it in.
+    func testAWaitlistedServerIsHeldUntilItSaysActive() async throws {
+        let manager = AgentConnections(credentials: InMemoryAgentConnectionCredentialStore(), directory: nil, makeTransport: { _ in IdentityTransport() })
+        await manager.setForeground(false)
+        let origin = HappyCloud.server(named: "acme")
+        let http = AccessHTTP()
+        manager.tokens = OAuthTokenClient(http: http)
+        let record = ServerSignInRecord(method: HappyCloud.method(server: origin), grant: OAuthGrant(refreshToken: "r", refreshUrl: HappyCloud.api + "/token", clientId: "happy"), userId: "u1")
+        let server = try await manager.addServer(try AgentOrigin(origin), signIn: record, access: OAuthAccess(token: "a", expiresAt: nil), name: "Acme")
+        var changes = 0
+        manager.onChange = { changes += 1 }
+        manager.refused(server.id, .waitlisted)
+        manager.refused(server.id, .waitlisted)
+        XCTAssertEqual(manager.refusals, [server.id: .waitlisted])
+        XCTAssertEqual(changes, 1)
+        XCTAssertFalse(manager.signedOut(server.id))
+
+        await http.answer(#"{"access":"banned"}"#)
+        let banned = try await manager.access(server.id)
+        XCTAssertEqual(banned, .banned)
+        XCTAssertEqual(manager.refusals, [server.id: .banned])
+        await http.answer(#"{"access":"active"}"#)
+        let active = try await manager.access(server.id)
+        XCTAssertEqual(active, .active)
+        XCTAssertTrue(manager.refusals.isEmpty)
+        let sent = await http.requests
+        XCTAssertEqual(sent.map(\.url.absoluteString), [origin + "/v0/server/access", origin + "/v0/server/access"])
+        XCTAssertEqual(sent.first?.headers["Authorization"], "Bearer a")
+        XCTAssertFalse(manager.signedOut(server.id))
+        XCTAssertNotNil(manager.credential(for: server.id)?.signIn?.grant.refreshToken)
+    }
+
+    /// The kept waitlisted servers asked quietly: the one let in is a
+    /// normal server again and named; one still waiting stays as it was.
+    func testWaitlistedServersAreAskedAgain() async throws {
+        let manager = AgentConnections(credentials: InMemoryAgentConnectionCredentialStore(), directory: nil, makeTransport: { _ in IdentityTransport() })
+        await manager.setForeground(false)
+        let http = AccessHTTP()
+        manager.tokens = OAuthTokenClient(http: http)
+        func keep(_ name: String) async throws -> String {
+            let origin = HappyCloud.server(named: name)
+            let record = ServerSignInRecord(method: HappyCloud.method(server: origin), grant: OAuthGrant(refreshToken: "r", refreshUrl: HappyCloud.api + "/token", clientId: "happy"), userId: nil)
+            return try await manager.addServer(try AgentOrigin(origin), signIn: record, access: OAuthAccess(token: "a", expiresAt: nil), name: name, select: false, waitlisted: true).id
+        }
+        let acme = try await keep("acme")
+        XCTAssertEqual(manager.waitlisted.map(\.id), [acme])
+        let none = await manager.recheckWaitlisted()
+        XCTAssertEqual(none, [])
+        XCTAssertTrue(manager.isWaitlisted(acme))
+        await http.answer(#"{"access":"active"}"#)
+        let admitted = await manager.recheckWaitlisted()
+        XCTAssertEqual(admitted, [acme])
+        XCTAssertFalse(manager.isWaitlisted(acme))
+        XCTAssertTrue(manager.refusals.isEmpty)
+        XCTAssertFalse(manager.signedOut(acme), "its sign-in kept")
+        let after = await manager.recheckWaitlisted()
+        XCTAssertEqual(after, [], "nothing left to ask")
+    }
+
+    /// The waitlist's refusal is never a revocation: the check that read
+    /// `403 server_waitlisted` as revoked ended the kept server's session,
+    /// so it could never be asked again (the bug).
+    func testTheWaitlistsRefusalIsNoRevocation() async throws {
+        let refusing = RefusingTransport()
+        let account = AgentConnection(id: "s", name: "acme")
+        do {
+            _ = try await AgentIdentity.refresh(account, transport: refusing, token: "t")
+            XCTFail("refused")
+        } catch PairingError.revoked {
+            XCTFail("read as revoked")
+        } catch {}
+    }
+
     /// A Happy Cloud server wears the placeholder its name picks, as
     /// desktop's rail draws `@acme`; another server is picked by its origin.
     func testACloudServerIsPickedByItsName() async throws {
@@ -301,10 +376,10 @@ final class AgentConnectionsTests: XCTestCase {
         XCTAssertEqual(manager.placeholderSeed(for: other.id), "agent:https://happy.acme.example")
     }
 
-    /// Signing out of a Happy Cloud server says its farewell (the app takes
-    /// its push registration off) while its session still works; a server
-    /// of the team's own says none.
-    func testSigningOutOfACloudServerSaysFarewellFirst() async throws {
+    /// Leaving a server says its farewell (the app takes its push
+    /// registration off) while its session still works, a server of the
+    /// team's own as a Happy Cloud one.
+    func testLeavingAServerSaysFarewellFirst() async throws {
         actor Farewells {
             var ids: [String] = []
             func add(_ id: String) { ids.append(id) }
@@ -316,7 +391,7 @@ final class AgentConnectionsTests: XCTestCase {
         let record = ServerSignInRecord(method: method, grant: OAuthGrant(clientId: "happy"), userId: "u1")
         let access = OAuthAccess(token: "a", expiresAt: nil)
         let farewells = Farewells()
-        manager.cloudFarewell = { id, _ in await farewells.add(id) }
+        manager.cloudFarewell = { id, _, _ in await farewells.add(id) }
         let acme = try await manager.addServer(try AgentOrigin(HappyCloud.server(named: "acme")), signIn: record, access: access, name: "Acme")
         let globex = try await manager.addServer(try AgentOrigin(HappyCloud.server(named: "globex")), signIn: record, access: access, name: "Globex")
         let own = try await manager.addServer(try AgentOrigin("https://happy.acme.example"), signIn: record, access: access, name: "Own")
@@ -325,9 +400,9 @@ final class AgentConnectionsTests: XCTestCase {
         XCTAssertEqual(said, [acme.id], "remove waits for the farewell")
         try await manager.remove(own.id)
         _ = manager.forget(globex.id)
-        for _ in 0..<50 where await farewells.ids.count < 2 { try await Task.sleep(for: .milliseconds(20)) }
+        for _ in 0..<50 where await farewells.ids.count < 3 { try await Task.sleep(for: .milliseconds(20)) }
         let all = await farewells.ids
-        XCTAssertEqual(all, [acme.id, globex.id])
+        XCTAssertEqual(all, [acme.id, own.id, globex.id])
     }
 
     /// Happy Cloud's list joins several servers before one is opened: one
@@ -597,6 +672,17 @@ final class AgentConnectionsTests: XCTestCase {
     }
 }
 
+/// A Happy Cloud server's `/v0/server/access`, answering what it was told.
+private actor AccessHTTP: HTTPTransport {
+    var requests: [HTTPRequest] = []
+    private var body = #"{"access":"waitlisted"}"#
+    func answer(_ body: String) { self.body = body }
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        return HTTPResponse(status: 200, body: Data(body.utf8))
+    }
+}
+
 private final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
@@ -635,4 +721,11 @@ final class ProfileRequiredIdentityTests: XCTestCase {
         XCTAssertEqual(read.status, .connected)
         XCTAssertEqual(read.name, "Acme")
     }
+}
+
+private actor RefusingTransport: AgentTransport {
+    func request(method: String, path: String, credential: String, body: Data?, headers: [String: String]) async throws -> HTTP1Response {
+        HTTP1Response(status: 403, headers: ["content-type": "application/json"], body: Data(#"{"code":"server_waitlisted","error":"This server is on the wait list."}"#.utf8))
+    }
+    func close() {}
 }

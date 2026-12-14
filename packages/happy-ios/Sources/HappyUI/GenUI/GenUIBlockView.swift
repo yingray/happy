@@ -33,18 +33,25 @@ struct GenUIFolderFiles: GenUIFiles {
 }
 
 /// What was done to one version of a Gen UI: each single-choice group's
-/// answer and the secret each secret element's form saved. One per version
-/// per computer client (`of`), shared by every view that shows it, the
-/// chat's card and the artifact page alike, so what is done in one shows
-/// in the others. Kept on this phone only, for as long as its client
-/// lives; nothing is sent.
+/// answer, and each element's result (`GenUIActionBoard`), joined from the
+/// messages loaded for its origin agent's conversation and this phone's
+/// own submission. One
+/// per version per computer client (`of`), shared by every view that shows
+/// it, the chat's card and the artifact page alike, so what is done in one
+/// shows in the others. On a server that keeps no results, the secret each
+/// form saved (`saved`) is the mark, kept on this phone only.
 @MainActor
 final class GenUIAnswers {
     /// Each group's chosen element.
     private(set) var chosen: [String: String] = [:]
     /// The secret each secret element's form saved, by the element's key:
-    /// the name its form opens on when tapped again.
+    /// the name its form opens on when tapped again. Only where the server
+    /// keeps no results.
     private(set) var saved: [String: String] = [:]
+    private(set) var results = GenUIActionBoard()
+    /// Elements drawn done before the server answered, and still unanswered
+    /// (their tries ran out): a new try goes under the same IDs.
+    var unsettled: Set<String> = []
     private let shown = NSHashTable<GenUIInteraction>.weakObjects()
 
     nonisolated init() {}
@@ -60,6 +67,71 @@ final class GenUIAnswers {
     func save(_ key: String, secret id: String) {
         saved[key] = id
         for interaction in shown.allObjects { interaction.showSaved(key) }
+    }
+
+    /// What the loaded messages say of this version now; every element
+    /// that changed is marked again wherever the version shows.
+    func join(_ told: [GenUIActionResult]) {
+        let before = results
+        results.join(told)
+        guard results != before else { return }
+        for key in results.elements.union(before.elements) where results.result(key) != before.result(key) {
+            for interaction in shown.allObjects { interaction.showSaved(key) }
+        }
+    }
+
+    /// The versions each conversation last told of, per client, by agent.
+    private static let told = NSMapTable<AnyObject, Told>.weakToStrongObjects()
+    private final class Told {
+        /// What each agent's loaded messages say, by version.
+        var by: [String: [String: [GenUIActionResult]]] = [:]
+    }
+
+    /// `agentId`'s loaded messages say `results` now: each version they
+    /// tell of, or told of before, is joined again (empty when its
+    /// conversation is no longer loaded).
+    static func join(_ client: AnyObject, agentId: String, _ results: [GenUIActionResult]) {
+        let held = told.object(forKey: client) ?? {
+            let held = Told()
+            told.setObject(held, forKey: client)
+            return held
+        }()
+        let now = Dictionary(grouping: results) { $0.card.answersKey }
+        let before = held.by[agentId] ?? [:]
+        held.by[agentId] = now.isEmpty ? nil : now
+        for key in Set(before.keys).union(now.keys) {
+            guard (now[key] ?? before[key])?.first != nil else { continue }
+            of(client, key: key).join(toldResults(held, key))
+        }
+    }
+
+    /// Every loaded conversation's results for one version.
+    private static func toldResults(_ held: Told, _ key: String) -> [GenUIActionResult] {
+        held.by.values.flatMap { $0[key] ?? [] }
+    }
+
+    /// This phone's own result for `key`: optimistic, a refusal, or nil to
+    /// take it back.
+    func setLocal(_ key: String, _ result: GenUIActionResult?) {
+        results.setLocal(key, result)
+        for interaction in shown.allObjects { interaction.showSaved(key) }
+    }
+
+    /// `key`'s state now: its newest result, else a secret saved here.
+    func state(_ key: String) -> GenUIElementState {
+        if let result = results.result(key) {
+            switch result.outcome {
+            case .success: return .done
+            case .failure: return .failed
+            case .unknown: return .none
+            }
+        }
+        return saved[key] == nil ? .none : .done
+    }
+
+    /// The secret `key`'s form reopens on.
+    func secretId(_ key: String) -> String? {
+        results.result(key)?.secretId ?? saved[key]
     }
 
     fileprivate func watch(_ interaction: GenUIInteraction) { shown.add(interaction) }
@@ -78,7 +150,7 @@ final class GenUIAnswers {
     /// shows. A version never changes, so they are kept while it is among
     /// the client's latest `limit`.
     static func of(_ client: AnyObject, artifactId: String, version: Int) -> GenUIAnswers {
-        of(client, key: "\(artifactId)/\(version)")
+        of(client, key: GenUICard.version(artifactId: artifactId, version: version).answersKey)
     }
 
     static func message(_ client: AnyObject, identity: String) -> GenUIAnswers {
@@ -95,6 +167,8 @@ final class GenUIAnswers {
         versions.order.append(key)
         if let answers = versions.answers[key] { return answers }
         let answers = GenUIAnswers()
+        // A version shown after its conversation was loaded starts from what it said.
+        if let held = told.object(forKey: client) { answers.results.join(toldResults(held, key)) }
         versions.answers[key] = answers
         if versions.order.count > limit { versions.answers[versions.order.removeFirst()] = nil }
         return answers
@@ -154,7 +228,7 @@ final class GenUIInteraction {
 
     private func showAll() {
         for (group, key) in chosen { show(group, chosen: key) }
-        for key in saved.keys { showSaved(key) }
+        for key in Set(saved.keys).union(answers.results.elements) { showSaved(key) }
     }
 
     /// `key`'s form saved the secret `id`: the element is marked, and still
@@ -163,23 +237,30 @@ final class GenUIInteraction {
         answers.save(key, secret: id)
     }
 
-    /// A saved secret button keeps its label and colours, its leading
-    /// glyph a check; a pressable row that opens a form takes the accent's
-    /// soft ground. VoiceOver hears "Saved" on either.
+    /// A done element keeps its label and colours, its leading glyph a
+    /// check (a failed one's an `x` in the danger tone); a pressable row
+    /// that is done takes the accent's soft ground. VoiceOver hears "Set
+    /// up" (a plugin), "Saved" (a secret) or "Failed". Its state can go
+    /// back to none: an optimistic mark the server didn't take.
     fileprivate func showSaved(_ key: String) {
         guard let mark = secrets[key] else { return }
+        let state = answers.state(key)
         switch mark.look {
         case .press(let ground):
-            let fill = Color(GenUITone.accent.fill)
+            let fill = state == .done ? Color(GenUITone.accent.fill) : nil
             ground.updateStyle { $0.backgroundColor = fill }
             mark.node.onPressOut = { ground.updateStyle { $0.backgroundColor = fill } }
-        case .button(let saved):
-            if let saved, !saved.isSaved {
-                saved.isSaved = true
+        case .button(let glyph):
+            if let glyph, glyph.state != state {
+                glyph.state = state
                 redraw?()
             }
         }
-        mark.node.accessibility.hint = Strings.GenUI.saved
+        mark.node.accessibility.hint = switch state {
+        case .done: mark.plugin ? Strings.GenUI.setUp : Strings.GenUI.saved
+        case .failed: Strings.GenUI.failed
+        case .none: nil
+        }
     }
 
     /// An element was activated: report it, and if it's in a group, mark it
@@ -235,13 +316,16 @@ final class GenUIBlockView: UIView {
     private var snapping: [GenUICarouselSnap] = []
     private var loading: Task<Void, Never>?
     private var pictures: [Task<Void, Never>] = []
+    /// Where the built document's pictures are read from.
+    private var pictureFiles: (any GenUIFiles)?
     /// The planner and width shown, or on their way, whose document it is,
     /// and what its elements may run.
     private var shown: (planner: GenUIPlanner, width: CGFloat, identity: String?, runs: GenUIRuns)?
     /// Whose document it shows, as `show` was told.
     var identity: String? { shown?.identity }
-    /// The version a conversation shows in it (`apply(_: GenUIEmbed)`).
-    var conversationVersion: (artifactId: String, version: Int)?
+    /// What its elements may run, as `show` was told.
+    var runs: GenUIRuns? { shown?.runs }
+    /// The tool call a conversation shows in it (`apply(_: GenUIMessageEmbed)`).
     var conversationMessage: String?
 
     override init(frame: CGRect) {
@@ -254,8 +338,11 @@ final class GenUIBlockView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        // A conversation's card, put in the conversation after it was given its version.
-        if window != nil { sharesAnswers() }
+        // A conversation's tool call, put in the conversation after it was given its document.
+        if window != nil {
+            sharesAnswers()
+            loadPictures()
+        }
     }
 
     deinit {
@@ -308,6 +395,18 @@ final class GenUIBlockView: UIView {
         interaction.adopt(built.choices, secrets: built.secrets)
         // Built for the appearance of its time; catch up with this one.
         if built.dark != dark { redraw() }
+        pictureFiles = files
+        pictures = []
+        // A conversation's card reads its pictures through the conversation, once it is in it.
+        if window != nil { loadPictures() }
+        setNeedsLayout()
+        onHeight?(built.plan.size.height)
+    }
+
+    /// Reads the built document's pictures, once per build.
+    private func loadPictures() {
+        guard let built, pictures.isEmpty, !built.images.isEmpty else { return }
+        let files = pictureFiles
         let scale = traitCollection.displayScale
         pictures = built.images.map { node, file, side in
             let pixels = Int((side * scale).rounded(.up))
@@ -316,8 +415,6 @@ final class GenUIBlockView: UIView {
                 node.drawing = GenUIPictureDrawing(image: image)
             }
         }
-        setNeedsLayout()
-        onHeight?(built.plan.size.height)
     }
 
     /// Redraws what follows light and dark; Ultraview draws it off the main thread.

@@ -22,6 +22,12 @@ final class AccountKindNamingUITests: XCTestCase {
         }
     }
 
+    /// Settings, from the drawer's foot: home's bar has none on an iPhone.
+    private func openSettings(_ app: XCUIApplication) {
+        app.buttons["drawer-menu"].firstMatch.tap()
+        app.descendants(matching: .any)["row:space:Settings"].tap()
+    }
+
     private func launch(_ extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-screen", "home", "-sessionCount", "6", "-accountMix"] + extra
@@ -39,7 +45,7 @@ final class AccountKindNamingUITests: XCTestCase {
     func testTheSwitcherAndAddingNameBothKinds() {
         let app = launch()
         app.buttons["account-switcher"].tap()
-        XCTAssertTrue(app.buttons["Add"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["account-add"].waitForExistence(timeout: 5))
         // The rows look alike; VoiceOver hears each one's kind.
         XCTAssertTrue(app.buttons["Studio Mac, Happy Agent"].exists, "the agent connection's kind isn't spoken")
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label ENDSWITH ', Happy CLI' OR label == 'Happy CLI'")).count, 2, "the two Happy CLI accounts")
@@ -47,8 +53,14 @@ final class AccountKindNamingUITests: XCTestCase {
         sleep(1)
         keep("kinds-switcher")
 
-        // Add: the scanner, whose ⋯ names what only Happy CLI has.
-        app.buttons["Add"].tap()
+        // Add, then desktop setup: the scanner, whose ⋯ names what only Happy CLI has.
+        app.buttons["account-add"].tap()
+        let start = app.buttons["start-button"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        let scan = app.descendants(matching: .any)["install-desktop-scan"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 10))
+        scan.tap()
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let more = app.buttons["scanner-more"]
         XCTAssertTrue(more.waitForExistence(timeout: 8), "the scanner has no ⋯")
@@ -68,7 +80,7 @@ final class AccountKindNamingUITests: XCTestCase {
 
     func testSettingsNamesEachKind() {
         let app = launch()
-        app.buttons["settings"].tap()
+        openSettings(app)
         XCTAssertTrue(app.otherElements["settings"].waitForExistence(timeout: 10))
         let rows = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'settings:account:'"))
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10))
@@ -97,7 +109,7 @@ final class AccountKindNamingUITests: XCTestCase {
     /// One with a name of its own says its kind under it, with its login.
     func testANamedHappyCLIAccountSaysItsKindUnderItsName() {
         let app = launch(["-namedProfile"])
-        app.buttons["settings"].tap()
+        openSettings(app)
         XCTAssertTrue(app.otherElements["settings"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Happy CLI · @steve"].waitForExistence(timeout: 10), "the heading doesn't say Happy CLI · @steve")
         XCTAssertTrue(app.staticTexts["settings-name"].exists)

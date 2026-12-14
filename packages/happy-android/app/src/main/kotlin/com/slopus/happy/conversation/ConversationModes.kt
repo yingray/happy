@@ -7,6 +7,7 @@ import com.slopus.happy.chat.num
 import com.slopus.happy.chat.obj
 import com.slopus.happy.chat.str
 import com.slopus.happy.chat.strings
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 
 /** One model a provider offers, as `GET /v0/config` defines it. */
@@ -20,7 +21,18 @@ data class ModelChoice(
     val efforts: List<String>,
     val defaultEffort: String?,
     val serviceTiers: List<String>,
-)
+    /** The speed menu in the daemon's order (`serviceTierOptions`); empty from a daemon that sends none. */
+    val serviceTierOptions: List<ServiceTierOption> = emptyList(),
+    /** The exact name sent to the endpoint, for a model of a team's own provider (`wire`); null for every other. */
+    val wire: String? = null,
+) {
+    /** [tier] is one of the speeds the menu offers (`null` is Regular when the menu has it). */
+    fun offersTier(tier: String?): Boolean = serviceTierOptions.any { it.id == tier }
+}
+
+/** One speed (API.md `serviceTierOptions[]`): the id sent as `mode.serviceTier` unchanged (null clears it) and the daemon's own label. */
+@Immutable
+data class ServiceTierOption(val id: String?, val label: String)
 
 /**
  * One account on the computer (`config.providers`), switched off, hidden or
@@ -36,10 +48,20 @@ data class ModeProvider(
     val hidden: Boolean,
     val models: List<ModelChoice>,
     val hiddenModels: Set<String> = emptySet(),
+    /** A Happy Cloud connection's pool, which the picker names it by; none for a computer's own account. */
+    val pool: CloudPool? = null,
 ) {
     /** Switched off, or on with nothing to offer: its models can't be picked. */
     val isDisabled: Boolean get() = !enabled || models.isEmpty()
 }
+
+/**
+ * How the model picker names a Happy Cloud connection (desktop's
+ * `cloudPoolLabel`): a connection the team named by its [name], a default one
+ * (Claude Code, Codex…) as the team's or the reader's own, Team or Personal.
+ */
+@Immutable
+data class CloudPool(val name: String?, val team: Boolean)
 
 /**
  * What a message can run with (API.md `GET /v0/config`): [models] is every
@@ -69,8 +91,8 @@ data class ModeCatalog(
      * `happyAgentSelectionModelUpdate`: [current] on another model, on an
      * account that can serve it. Its effort is [effort] when the model runs
      * it (the current one when the model stays), else the model's own
-     * default, never one carried over it may not support; a service tier it
-     * doesn't offer is dropped. Unchanged when the account can't serve it.
+     * default, never one carried over it may not support; a service tier its
+     * speed menu doesn't offer is dropped. Unchanged when the account can't serve it.
      */
     fun pick(current: Mode, providerId: String, modelId: String, effort: String? = current.effort.takeIf { providerId == current.providerId && modelId == current.modelId }): Mode {
         val provider = provider(providerId)?.takeIf { !it.isDisabled }
@@ -78,15 +100,30 @@ data class ModeCatalog(
         return current.copy(
             providerId = providerId,
             modelId = modelId,
-            effort = effort?.takeIf { it in choice.efforts || choice.efforts.isEmpty() } ?: choice.defaultEffort ?: choice.efforts.firstOrNull() ?: current.effort,
-            serviceTier = current.serviceTier?.takeIf { it in choice.serviceTiers },
+            effort = effort?.takeIf { it in choice.efforts } ?: choice.defaultEffort ?: choice.efforts.firstOrNull() ?: ModelPreferences.DEFAULT_EFFORT,
+            serviceTier = current.serviceTier?.takeIf(choice::offersTier),
         )
     }
 
-    companion object {
-        /** The four permission modes, least to most trusted (permissions-and-sandbox.md). */
-        val PERMISSION_MODES = listOf("read_only", "workspace_write", "auto", "full_access")
+    /** The computer can withdraw an effort for one account while a draft is open. */
+    fun reconcileEffort(mode: Mode): Mode {
+        val choice = model(mode.providerId, mode.modelId) ?: return mode
+        if (mode.effort in choice.efforts) return mode
+        return mode.copy(effort = choice.defaultEffort ?: choice.efforts.firstOrNull() ?: ModelPreferences.DEFAULT_EFFORT)
+    }
 
+    /**
+     * `happyAgentSelectionServiceTierReconcile`: [mode] without a speed its
+     * account no longer offers (a configuration change took it away), or on
+     * an account switched off; the model, effort and access stay.
+     */
+    fun reconcileTier(mode: Mode): Mode {
+        val tier = mode.serviceTier ?: return mode
+        val offered = provider(mode.providerId)?.isDisabled != true && model(mode.providerId, mode.modelId)?.offersTier(tier) == true
+        return if (offered) mode else mode.copy(serviceTier = null)
+    }
+
+    companion object {
         fun parse(config: JsonObject): ModeCatalog {
             val root = config["config"].obj ?: config
             val definitions = root["models"].obj
@@ -103,6 +140,18 @@ data class ModeCatalog(
                     efforts = field("efforts").strings.orEmpty(),
                     defaultEffort = field("defaultEffort").str,
                     serviceTiers = field("serviceTiers").strings.orEmpty(),
+                    // The reference's menu replaces the definition's whole: eligibility is per account.
+                    serviceTierOptions = field("serviceTierOptions").arr.orEmpty().mapNotNull { option ->
+                        val o = option.obj ?: return@mapNotNull null
+                        val id = o["id"]
+                        val label = o["label"].str ?: return@mapNotNull null
+                        when {
+                            id is JsonNull -> ServiceTierOption(null, label)
+                            id.str != null -> ServiceTierOption(id.str, label)
+                            else -> null
+                        }
+                    },
+                    wire = field("wire").str,
                 )
             }
             val providers = root["providers"].obj?.mapNotNull { (providerId, value) ->
@@ -142,7 +191,9 @@ data class ModeCatalog(
          * (onboarding contract §1), not `/v0/config`'s vendors: each of
          * [connections] is an account whose id goes out as the mode's
          * `providerId` exactly, with the models it lists as the computer
-         * defines them. One that can't serve now is listed switched off.
+         * defines them. One that can't serve now is listed switched off. The
+         * team's own endpoints are not connections: [catalog]'s entries for
+         * them follow, under their own ids.
          */
         fun withConnections(catalog: ModeCatalog, connections: List<com.slopus.happy.agent.CloudConnection>): ModeCatalog {
             val providers = connections.map { connection ->
@@ -153,13 +204,32 @@ data class ModeCatalog(
                     type = type,
                     enabled = connection.enabled,
                     hidden = false,
+                    pool = CloudPool(connection.name.takeIf { connection.id !in DEFAULT_CONNECTIONS }, team = connection.scope == "team"),
                     models = connection.models.map { modelId ->
                         (catalog.defined[modelId] ?: ModelChoice("", "", null, modelId, modelId, emptyList(), null, emptyList()))
                             .copy(providerId = connection.id, providerName = connection.name, providerType = type)
                     },
                 )
             }
-            return catalog.copy(models = providers.filter { it.enabled }.flatMap { it.models }, providers = providers)
+            val ids = providers.map { it.id }.toSet()
+            val endpoints = catalog.providers.filter {
+                it.type in ENDPOINT_TYPES && it.id !in ids && !it.id.startsWith("operator:")
+            }
+            val all = providers + endpoints
+            return catalog.copy(models = all.filter { it.enabled }.flatMap { it.models }, providers = all)
+        }
+
+        /** The provider types of an endpoint a team defined itself, which is not a connection. */
+        private val ENDPOINT_TYPES = setOf("openai_compatible", "anthropic_compatible")
+
+        /** Happy Cloud's own connections, which go by Team or Personal rather than their names (desktop's `DEFAULT_CONNECTION_IDS`). */
+        private val DEFAULT_CONNECTIONS = setOf("openai", "anthropic", "codex", "grok", "bedrock", "claude-code")
+
+        /** The model family a Happy Cloud connection's type serves, which the picker groups it under: Claude, not the CLI (desktop's `familyOf`). */
+        fun family(type: String): String = when (type) {
+            "claude-code", "claude_code", "anthropic" -> "claude"
+            "codex" -> "openai"
+            else -> type
         }
 
         /** The service a provider type names ("Claude", "Codex"), titled when unknown. */
@@ -169,6 +239,7 @@ data class ModeCatalog(
             "codex" -> "Codex"
             "grok" -> "Grok"
             "kimi" -> "Kimi"
+            "openai" -> "OpenAI"
             else -> type.split('_', '-').filter { it.isNotEmpty() }.joinToString(" ") { part -> part.replaceFirstChar { it.uppercaseChar() } }
         }
     }

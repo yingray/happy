@@ -71,8 +71,10 @@ import com.slopus.happy.ui.browser.BrowserView
 import com.slopus.happy.ui.browser.rememberBrowserState
 import com.slopus.happy.ui.chat.MarkdownView
 import com.slopus.happy.ui.genui.GenUiArtifactView
+import com.slopus.happy.ui.genui.GenUiActionApi
 import com.slopus.happy.ui.genui.GenUiSecretApi
 import com.slopus.happy.ui.genui.GenUiState
+import com.slopus.happy.ui.genui.rememberGenUiResults
 import com.slopus.happy.ui.genui.rememberGenUiSecretForm
 import com.slopus.happy.ui.genui.rememberGenUiArtifactHost
 import com.slopus.happy.ui.components.Alert
@@ -80,6 +82,11 @@ import com.slopus.happy.ui.connection.BarIconButton
 import com.slopus.happy.ui.components.AlertButton
 import com.slopus.happy.ui.components.HappyAlert
 import com.slopus.happy.ui.components.Icon
+import com.slopus.happy.ui.components.HappyDropdownMenu
+import com.slopus.happy.ui.components.HappyMenuDivider
+import com.slopus.happy.ui.components.HappyMenuItem
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.material3.IconButton
 import com.slopus.happy.ui.components.Ionicon
 import com.slopus.happy.media.MediaSizeText
 import com.slopus.happy.ui.conversation.MediaOpening
@@ -97,6 +104,7 @@ object ArtifactTags {
     const val DOCUMENT = "artifact.document"
     const val PICTURE = "artifact.picture"
     const val OPEN = "artifact.open"
+    const val EXPORT = "artifact.export"
     const val OPEN_RING = "artifact.open.ring"
     const val OPEN_STATUS = "artifact.open.status"
     const val DIFF_BAR = "artifact.diff.bar"
@@ -134,14 +142,27 @@ class ArtifactActions(
     val onDelete: (suspend () -> Unit)? = null,
     /** Where a Gen UI version's secret form saves; null where there is no computer to save to. */
     val genUiSecrets: GenUiSecretApi? = null,
-    /** Opens a plugin's page for a Gen UI `plugin` button; null where the computer doesn't report `capabilities.plugins`. */
-    val onOpenPlugin: ((String) -> Unit)? = null,
+    /**
+     * Opens a plugin's page for a Gen UI `plugin` button, with the token its
+     * page submits the element with (null: none); null where the computer
+     * doesn't report `capabilities.plugins`.
+     */
+    val onOpenPlugin: ((pluginId: String, submit: String?) -> Unit)? = null,
+    /** Opens the connection's Billing for a Gen UI `billing` button (Settings, where it isn't offered); null where there is no connection. */
+    val onOpenBilling: (() -> Unit)? = null,
+    /** Where a Gen UI version's action results are read and submitted; null where there is no computer. */
+    val genUiActions: GenUiActionApi? = null,
     /** What the Happy links in a document read as now (its connection's); null leaves them as the loader read them. */
     val references: StateFlow<References>? = null,
     /** A document's Markdown with its Happy links as [references] read them ([HappyReferences.markdown]). */
     val resolve: (text: String, references: References) -> String = { text, _ -> text },
     /** An app's own link in a document (a reference, a Happy URL, a share link), opened in the app; false for any other. */
     val openApp: (String) -> Boolean = { false },
+    /**
+     * The bar's More menu ([ArtifactMenu], adding the picture's items between
+     * [ArtifactMenuItems] `start` and `end`); null draws those alone.
+     */
+    val more: (@Composable (start: ArtifactMenuItems?, end: ArtifactMenuItems?) -> Unit)? = null,
 )
 
 /**
@@ -161,7 +182,7 @@ fun ArtifactScreen(
     media: ArtifactMedia?,
     computer: String,
     actions: ArtifactActions,
-    /** Its versions: History in the bar, and a banner over an older one; null for a linked file or one not read yet. */
+    /** Its versions: History in the More menu, and a banner over an older one; null for a linked file or one not read yet. */
     history: ArtifactHistory? = null,
 ) {
     var viewing by remember { mutableStateOf<Pair<List<ArtifactMediaItem>, Int>?>(null) }
@@ -176,13 +197,27 @@ fun ArtifactScreen(
         title.ifBlank { stringResource(R.string.artifact_untitled) },
         actions.onBack,
         ArtifactTags.SCREEN,
+        solid = ui is ArtifactUi.Page,
         actions = {
             if (ui is ArtifactUi.Page && ui.app == null) BrowserControls(browser)
             // A page shares its link from the browser's own menu.
             val link = actions.shareLink?.takeIf { ui !is ArtifactUi.Page && ui !is ArtifactUi.Message }?.invoke()
+            val context = LocalContext.current
+            val haptics = LocalHapticFeedback.current
+            // The artifact's file, as every file's bar offers it: a document's Markdown, a file the phone can't show.
+            val export = remember(ui, actions.artifactKey) {
+                when (ui) {
+                    is ArtifactUi.Document -> com.slopus.happy.ui.conversation.FileExport.ofBytes(
+                        context, "${actions.artifactKey}-doc", ui.path.substringAfterLast('/').ifEmpty { "$named.md" }, "text/markdown",
+                    ) { ui.text.toByteArray() }
+                    is ArtifactUi.Openable -> com.slopus.happy.ui.conversation.FileExport.ofBytes(
+                        context, "${actions.artifactKey}-${ui.file.path.hashCode()}", ui.file.name, ui.file.mimeType,
+                    ) { actions.fileReader(ui.file) { _, _ -> } }
+                    else -> null
+                }
+            }
+            if (export != null) com.slopus.happy.ui.conversation.MediaExportButton(export, tag = ArtifactTags.EXPORT)
             if (link != null) {
-                val context = LocalContext.current
-                val haptics = LocalHapticFeedback.current
                 BarIconButton(
                     Ionicon.LinkOutline,
                     stringResource(R.string.share_link_copy_artifact),
@@ -190,18 +225,31 @@ fun ArtifactScreen(
                     Modifier.testTag(ArtifactTags.COPY_LINK),
                 )
             }
-            if (history?.hasVersions == true) {
-                BarIconButton(Ionicon.TimeOutline, stringResource(R.string.artifact_history), { versions = true }, Modifier.testTag(ArtifactHistoryTags.ACTION))
-            }
+            // Desktop's More: Copy link and History, the picture's items, then Delete past a divider.
+            val ready = ui !is ArtifactUi.Message && ui != ArtifactUi.Loading
+            val showsHistory = history?.hasVersions == true
+            val deletes = actions.onDelete != null && ready
+            val start: ArtifactMenuItems? = if (link == null && !showsHistory) null else ({ close ->
+                if (link != null) {
+                    HappyMenuItem(
+                        stringResource(R.string.share_link_copy_artifact),
+                        onClick = { close(); if (copyToClipboard(context, link)) haptics.performHapticFeedback(HapticFeedbackType.Confirm) },
+                        modifier = Modifier.testTag(ArtifactMenuTags.LINK),
+                    )
+                }
+                if (showsHistory) HappyMenuItem(stringResource(R.string.artifact_history), onClick = { close(); versions = true }, modifier = Modifier.testTag(ArtifactHistoryTags.ACTION))
+            })
             // A deleted or unreadable one has nothing left to delete.
-            if (actions.onDelete != null && ui !is ArtifactUi.Message && ui != ArtifactUi.Loading) {
-                BarIconButton(
-                    Ionicon.TrashOutline,
+            val end: ArtifactMenuItems? = if (!deletes) null else ({ close ->
+                HappyMenuItem(
                     stringResource(R.string.common_delete),
-                    { if (deleting != DeleteStep.Running) deleting = DeleteStep.Asking },
-                    Modifier.testTag(ArtifactTags.DELETE),
+                    onClick = { close(); if (deleting != DeleteStep.Running) deleting = DeleteStep.Asking },
+                    destructive = true,
+                    modifier = Modifier.testTag(ArtifactTags.DELETE),
                 )
-            }
+            })
+            val more = actions.more
+            if (more != null && ready) more(start, end) else if (start != null || end != null) ArtifactMoreMenu(start, end)
         },
     ) {
         Column(Modifier.fillMaxSize()) {
@@ -241,8 +289,12 @@ fun ArtifactScreen(
                     is ArtifactUi.GenUi -> if (media != null) {
                         // The chat's card of this version shares it: a secret saved here is marked there.
                         val state = remember(ui) { GenUiState.of(actions.genUiSecrets?.computer, media.artifactId, ui.version) }
-                        val secrets = rememberGenUiSecretForm(actions.genUiSecrets, media.artifactId, ui.version, state)
-                        val host = rememberGenUiArtifactHost(ui, media, actions.onOpenWeb, onView = { items, index -> viewing = items to index }, secrets = secrets, onPlugin = actions.onOpenPlugin)
+                        val results = rememberGenUiResults(actions.genUiActions, media.artifactId, ui.version, ui.origin)
+                        val secrets = rememberGenUiSecretForm(actions.genUiSecrets, media.artifactId, ui.version, state, results)
+                        val host = rememberGenUiArtifactHost(
+                            ui, media, actions.onOpenWeb, onView = { items, index -> viewing = items to index }, secrets = secrets, onPlugin = actions.onOpenPlugin, results = results,
+                            onBilling = actions.onOpenBilling,
+                        )
                         GenUiArtifactView(ui, host, state)
                         secrets?.Sheet()
                     }
@@ -470,3 +522,23 @@ private fun ArtifactOpenable(file: ArtifactFile, actions: ArtifactActions) {
 
 /** Where deleting the artifact is: asked, under way, or failed and saying so. */
 private enum class DeleteStep { None, Asking, Running, Failed }
+
+/** A run of the artifact's More menu items, each closing the menu. */
+typealias ArtifactMenuItems = @Composable ColumnScope.(close: () -> Unit) -> Unit
+
+/** The More menu where there is no [ArtifactMenu]: [start], a divider, then [end]. */
+@Composable
+private fun ArtifactMoreMenu(start: ArtifactMenuItems?, end: ArtifactMenuItems?) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp).testTag(ArtifactMenuTags.MORE)) {
+            Icon(Ionicon.EllipsisVertical, 24.dp, HappyTheme.colors.text, contentDescription = stringResource(R.string.conversation_composer_more))
+        }
+        HappyDropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            val close = { expanded = false }
+            start?.invoke(this, close)
+            if (start != null && end != null) HappyMenuDivider()
+            end?.invoke(this, close)
+        }
+    }
+}

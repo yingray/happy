@@ -4,20 +4,29 @@ import com.slopus.happy.analytics.Analytics
 import com.slopus.happy.analytics.AnalyticsEvent
 import com.slopus.happy.analytics.FailureAction
 import com.slopus.happy.analytics.FailureKind
-import com.slopus.happy.ui.artifacts.ArtifactInlinePage
-import com.slopus.happy.ui.artifacts.InlinePages
 import com.slopus.happy.ui.genui.GenUiInline
-import com.slopus.happy.ui.genui.GenUiInlineBlock
 import com.slopus.happy.ui.artifacts.artifactCardDetail
-import com.slopus.happy.ui.artifacts.artifactCardGlyph
+import com.slopus.happy.ui.artifacts.ArtifactSlot
+import com.slopus.happy.ui.artifacts.ArtifactThumbnails
+import com.slopus.happy.ui.artifacts.artifactTile
+import com.slopus.happy.ui.cards.CardListSpec
+import com.slopus.happy.feed.FeedCovers
 import com.slopus.happy.conversation.InlinePicture
 import com.slopus.happy.conversation.pictureSize
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.layout
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,11 +43,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +65,10 @@ import com.slopus.happy.chat.UserDisplay
 import com.slopus.happy.artifacts.formatDuration
 import com.slopus.happy.conversation.Block
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import com.slopus.happy.artifacts.ArtifactCover
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.foundation.layout.aspectRatio
 import com.slopus.happy.conversation.UploadPhase
 import com.slopus.happy.conversation.UploadBoard
 import com.slopus.happy.conversation.KeptMedia
@@ -68,11 +85,25 @@ import androidx.compose.runtime.withFrameNanos
 import com.slopus.happy.conversation.MediaFlow
 import com.slopus.happy.conversation.MediaRef
 import com.slopus.happy.conversation.NoticeKind
+import com.slopus.happy.conversation.ServiceSaid
+import com.slopus.happy.conversation.ConfigurationChange
+import com.slopus.happy.conversation.HappyAgentPermission
 import com.slopus.happy.conversation.ToolUse
 import com.slopus.happy.ui.chat.BubblePalette
 import com.slopus.happy.ui.chat.LocalLinkGround
 import com.slopus.happy.ui.chat.MessageCallbacks
+import com.slopus.happy.ui.chat.MessageStatus
+import com.slopus.happy.ui.chat.PeerBubble
+import com.slopus.happy.ui.chat.PeerMediaBubble
+import com.slopus.happy.ui.chat.PeerSpec
+import com.slopus.happy.ui.chat.peerWidth
+import com.slopus.happy.ui.chat.PeerTime
+import com.slopus.happy.ui.chat.PersonColors
+import com.slopus.happy.ui.chat.deliveryScale
+import com.slopus.happy.ui.chat.peerTime
+import com.slopus.happy.ui.chat.rememberMessageTime
 import com.slopus.happy.ui.chat.UserMessage
+import com.slopus.happy.ui.chat.peerBubblePalette
 import com.slopus.happy.ui.components.Icon
 import com.slopus.happy.ui.components.Ionicon
 import com.slopus.happy.ui.components.onSeen
@@ -83,9 +114,11 @@ import com.slopus.happy.ui.theme.HappyTheme
 import com.slopus.happy.ui.theme.happyTextStyle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 object ConversationRowTags {
+    const val MEDIA_FILE_ACTIONS = "conversationRow.mediaFileActions"
     /** Every row's outermost box, as tall as it is drawn. */
     const val ROW = "conversation.row"
     const val REASONING = "conversation.reasoning"
@@ -93,11 +126,18 @@ object ConversationRowTags {
     const val MEDIA = "conversation.media"
     const val MEDIA_FILE = "conversation.media.file"
     const val ARTIFACT = "conversation.artifact"
-    const val ARTIFACT_ACTION = "conversation.artifact.action"
+    const val ARTIFACT_SLOT = "conversation.artifact.slot"
     const val COLLABORATOR = "conversation.collaborator"
     const val FAILURE = "conversation.failure"
     const val FAILURE_RETRY = "conversation.failure.retry"
+    const val FAILURE_DETAILS = "conversation.failure.details"
+    const val FAILURE_COPY = "conversation.failure.copy"
     const val NOTICE = "conversation.notice"
+    /** A service message between people ([ServiceRow]). */
+    const val SERVICE = "conversation.service"
+    const val CHANGE = "conversation.change"
+    const val UNDISPLAYABLE = "conversation.undisplayable"
+    const val UNDISPLAYABLE_REPORT = "conversation.undisplayable.report"
     /** A long message's Show full / Show less ([UserFold]). */
     const val USER_FOLD = "conversation.user.fold"
 }
@@ -108,11 +148,21 @@ object ConversationRowSpec {
     val marginVertical = 6.dp
     val cardRadius = 12.dp
     val cardPadding = 12.dp
+    /** An artifact card's own picture, centred in its 16:9 top where it has no cover. */
+    val artifactPicture = 64.dp
+    /** An artifact card's kind glyph, centred in its 16:9 top. */
+    val artifactGlyph = 32.dp
     /** Under a bubble's own 4: its photos 8 under it, as iOS. */
     val photosGap = 4.dp
     val label = happyTextStyle(fontSize = 13, lineHeight = 18, weight = FontWeight.SemiBold)
     val body = happyTextStyle(fontSize = 14, lineHeight = 20)
     val notice = happyTextStyle(fontSize = 13, lineHeight = 18)
+    /** A service message: the notice's words in italics, 8 over it as over a run, 16 in. */
+    val service = notice.copy(fontStyle = FontStyle.Italic)
+    val serviceTop = 8.dp
+    val changeIcon = 14.dp
+    val changeGap = 6.dp
+    val changeVertical = 3.dp
     val icon = 16.dp
 }
 
@@ -126,6 +176,7 @@ class ConversationRowActions(
     val loadMedia: suspend (MediaRef) -> ByteArray,
     /** Opens an artifact; null where this build has no viewer, and its card says where it opens. */
     val onOpenArtifact: ((ConversationRow.Artifact) -> Unit)? = null,
+    val onOpenSpace: ((com.slopus.happy.spaces.SpaceResult) -> Unit)? = null,
     /** Opens the viewer on a picture or recording, by its key ([ConversationViewing]), paging through the conversation's. */
     val onOpenPicture: (key: String) -> Unit = {},
     /** A presented recording's first frame, size and length; null where none can be read. */
@@ -150,13 +201,49 @@ class ConversationRowActions(
     val kept: KeptMedia? = null,
     /** A recording's tap: it plays once its first range is here, the tile spinning till then. */
     val videos: VideoOpening? = null,
-    /** HTML artifacts shown inline under their cards; null where none are. */
-    val pages: InlinePages? = null,
-    /** Gen UI artifacts drawn under their cards; null where none are. */
+    /** What a `gen_ui` tool result's block acts through; null where nothing does. */
     val genUi: GenUiInline? = null,
+    /** Where an artifact card's cover or still is read; null where none is, and each card keeps its kind's tile. */
+    val artifactCovers: FeedCovers? = null,
+    /** An older computer's pictures, read whole for a card that has no still; null where none is. */
+    val artifactThumbnails: ArtifactThumbnails? = null,
     /** Opens the run a pipeline's result tells of; null where nothing opens it, and its card is only read. */
     val onOpenPipelineRun: ((PipelineRunNotice) -> Unit)? = null,
+    /** Reports a message that couldn't be shown as a bug; null where nothing reports, and its row has no button. */
+    val onReportUndisplayable: ((ConversationRow.Undisplayable) -> Unit)? = null,
+    val personFace: (@Composable (ConversationRow.Person) -> Unit)? = null,
+    val personMenu: @Composable (ConversationRow.User) -> List<com.slopus.happy.ui.chat.CopyMenuAction> = { emptyList() },
+    /** Opens a person by user ID (an author's name or face, a joining or leaving's name); null where nothing opens one. */
+    val onOpenPerson: ((String) -> Unit)? = null,
+    /** What a held service message offers under Copy (an admin's Delete). */
+    val serviceMenu: @Composable (ConversationRow.Service) -> List<com.slopus.happy.ui.chat.CopyMenuAction> = { emptyList() },
+    val fileDetail: @Composable (MediaRef) -> String? = { null },
+    /** The page has a wallpaper under its messages (a channel, a DM): bubbles between people stand on it with depth and no outline. */
+    val wallpaper: Boolean = false,
+    /** What a held picture or recording offers as a file; null where a hold offers nothing. */
+    val exports: MediaExports? = null,
 )
+
+/** A held tile's menu ([MediaExportMenu]): what does the actions, and how the file behind a viewer key is staged. */
+class MediaExports(
+    val exporter: MediaExporter,
+    val stage: suspend (key: String) -> java.io.File?,
+    /** A file card's whole file, which the viewer doesn't page through. */
+    val stageFile: suspend (MediaRef) -> java.io.File? = { null },
+)
+
+/** Whether a tile's [TileExportMenu] is open. */
+@androidx.compose.runtime.Stable
+internal class TileMenu {
+    var open by mutableStateOf(false)
+}
+
+/** A held tile's menu, anchored in the tile's box; nothing where [exports] is null. */
+@Composable
+private fun TileExportMenu(menu: TileMenu, exports: MediaExports?, key: String, offered: List<com.slopus.happy.conversation.MediaExportAction>) {
+    if (exports == null) return
+    MediaExportMenu(menu.open, { menu.open = false }, offered, exports.exporter, key) { exports.stage(key) }
+}
 
 /** Plays the recording [ref] whose tile is [key]: in the viewer, once it can ([VideoOpening]). */
 internal fun ConversationRowActions.play(key: String, ref: MediaRef) {
@@ -189,9 +276,9 @@ private fun ToolResult(tool: ToolUse?, actions: ConversationRowActions, modifier
  * own components (MessageView); a tool call is its one line in plain words
  * and a turn's end and fold control are desktop's ([TurnRowSpec]); the rest
  * are drawn here. Spec: every row here
- * is 16 in from the sides and 6 above and below. Reasoning: an 13/18
- * semibold "Thinking" line with a 16 chevron in textSecondary, opening to
- * the 14/20 text in textSecondary. Pictures are laid out as iOS lays them
+ * is 16 in from the sides and 6 above and below. Reasoning (only with
+ * Show thinking on): a 13/18 semibold "Thinking" line in textSecondary over
+ * the 14/20 text in textSecondary, always open, quoted 12 in. Pictures are laid out as iOS lays them
  * ([MediaFlow], [MediaFlowLayout]), each whole in a tile of its own shape
  * ([MediaTile]: radius 8, a divider hairline), 8 apart, planned from their
  * sizes before the bytes come. A person's photos go 8 under their bubble
@@ -206,13 +293,16 @@ private fun ToolResult(tool: ToolUse?, actions: ConversationRowActions, modifier
  * the viewer, which pages through every picture and recording of the
  * conversation. Media is read on demand; files are a surfaceHigh card
  * (radius 12, padding 12) naming the file and saying where it opens.
- * Artifacts the same card: the type's glyph, the title ("Untitled
- * artifact" without one), and the kind with the version a change made
- * (iOS's `ChatMediaPlan.card(artifact:)`). Another agent's
+ * An artifact is its card alone ([ArtifactCard]), never anything under
+ * it whatever `display` it asks for, and no call line over it: the call
+ * is a step of the turn's work (Steve). Another agent's
  * message: "From another agent" (13/18 semibold, textSecondary) over its
  * Markdown. A failure: a surfaceHigh card with the reason in
  * textDestructive and Retry (13/18 semibold, link colour) while it can
  * help, "Retried" once acted on. A notice: 13/18 textSecondary, centred.
+ * A service message between people ([ServiceRow]): the same in italics.
+ * A message that couldn't be shown ([UndisplayableRow]): one 13/18 italic
+ * line in textSecondary, then Report bug (13/18 semibold, link colour).
  */
 @Composable
 fun ConversationRowView(row: ConversationRow, bubble: BubblePalette, actions: ConversationRowActions, modifier: Modifier = Modifier) {
@@ -221,53 +311,49 @@ fun ConversationRowView(row: ConversationRow, bubble: BubblePalette, actions: Co
     Box(modifier.fillMaxWidth().testTag(ConversationRowTags.ROW)) {
         when (row) {
             is ConversationRow.User -> UserRow(row, bubble, actions, content)
+            ConversationRow.UnreadDivider -> SeparatorRow(
+                stringResource(R.string.messaging_new_messages), SeparatorSpec.unread(HappyTheme.colors.dark), SeparatorTags.UNREAD, SeparatorTags.UNREAD_PILL, content,
+            )
+            is ConversationRow.Day -> SeparatorRow(
+                dayLabel(row.epochDay), HappyTheme.colors.textSecondary, SeparatorTags.DAY, SeparatorTags.DAY_PILL, content,
+                under = if (row.tight) 0.dp else SeparatorSpec.under,
+                // Stuck under the bar, the sticky pill is drawn in its place.
+                pill = LocalStuckDay.current?.let { stuck -> Modifier.graphicsLayer { alpha = if (stuck.value == row.epochDay) 0f else 1f } } ?: Modifier,
+            )
+            is ConversationRow.Beginning -> Text(
+                row.channelName?.let { stringResource(R.string.messaging_start_channel, it) } ?: stringResource(R.string.messaging_start_dm),
+                style = ConversationRowSpec.notice, color = HappyTheme.colors.textSecondary, textAlign = TextAlign.Center,
+                modifier = content.fillMaxWidth().padding(16.dp).testTag("channel.start"),
+            )
             is ConversationRow.Text -> TextRow(row, actions, content)
-            is ConversationRow.Tool -> ToolLine(row.tool, content, onOpen = actions.opener(row.tool))
+            is ConversationRow.Tool -> {
+                val preview = row.tool.preview
+                val opener = if (preview != null) LocalPreviews.current else null
+                val space = row.tool.space
+                if (space != null && actions.onOpenSpace != null) {
+                    com.slopus.happy.ui.spaces.SpaceCard(space, actions.onOpenSpace, content)
+                } else if (preview != null && opener != null) {
+                    ToolResult(row.tool, actions, content) { PreviewAction(row.key, preview, opener, it) }
+                } else ToolLine(row.tool, content, onOpen = actions.opener(row.tool))
+            }
             is ConversationRow.Section -> ToolSectionRow(row, actions, content)
             is ConversationRow.Reasoning -> ReasoningProse(row, content)
             is ConversationRow.Picture -> Box(content.fillMaxWidth().padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = ConversationRowSpec.marginVertical)) {
                 InlinePictures(row.key, listOf(row.image), actions, MediaFlow.tool, alignEnd = false)
             }
             is ConversationRow.Media -> ToolResult(row.tool, actions, content) { MediaRow(row, actions, it) }
-            is ConversationRow.GenUi -> ToolResult(row.tool, actions, content) {
-                com.slopus.happy.ui.genui.GenUiMessageBlock(row.key, row.document, actions.genUi, it)
-            }
-            is ConversationRow.Artifact -> ToolResult(row.tool, actions, content) {
-                Column(it) {
-                    val page = row.page
-                    val pages = actions.pages
-                    // A page that runs as an app is never run in the chat: its card says App and opens it full screen.
-                    val app = page != null && !page.genUi && pages != null && pages.isApp(row.artifactId, page)
-                    InfoCard(
-                        icon = if (app) Ionicon.AppsOutline else artifactCardGlyph(row.type.orEmpty()),
-                        title = row.title.ifEmpty { stringResource(R.string.artifact_untitled) },
-                        detail = if (actions.onOpenArtifact == null) stringResource(R.string.conversation_artifact_unavailable) else artifactCardDetail(row.type.orEmpty(), row.version ?: 1, app),
-                        onClick = actions.onOpenArtifact?.let { open -> { open(row) } },
-                        modifier = Modifier.testTag(ConversationRowTags.ARTIFACT),
-                        action = if (app) stringResource(R.string.artifact_list_open) else null,
-                    )
-                    val genUi = actions.genUi
-                    if (page != null && page.genUi && genUi != null) {
-                        val picture = stringResource(R.string.artifact_picture)
-                        val named = stringResource(R.string.artifact_media_label)
-                        GenUiInlineBlock(
-                            row.artifactId, page.version, genUi, label = { path -> named.format(picture, path.substringAfterLast('/')) },
-                            Modifier.padding(top = 2.dp, bottom = ConversationRowSpec.marginVertical),
-                        )
-                    }
-                    // Desktop's inline page, under its card, at the column's width.
-                    if (page != null && !page.genUi && pages != null && !app) {
-                        ArtifactInlinePage(
-                            row.artifactId, row.title, page, pages,
-                            Modifier.padding(start = ConversationRowSpec.marginHorizontal, end = ConversationRowSpec.marginHorizontal, top = 2.dp, bottom = ConversationRowSpec.marginVertical),
-                        )
-                    }
-                }
-            }
+            // Reply content, not a tool's result: no call line above it, and nothing opens it elsewhere.
+            is ConversationRow.GenUi -> com.slopus.happy.ui.genui.GenUiMessageBlock(
+                row.key, row.document, actions.genUi, content.padding(vertical = ConversationRowSpec.marginVertical),
+                callId = row.tool.id, pictures = row.pictures, recorded = row.recorded, ownerOnly = row.ownerOnly, loadMedia = actions.loadMedia,
+            )
+            // Only ever its card, whatever display it asks for, and alone: its call is a step of the turn's work.
+            is ConversationRow.Artifact -> ArtifactCard(row, actions, content)
             is ConversationRow.Collaborator -> CollaboratorProse(row, actions.legacy, content)
             is ConversationRow.SelfNote -> SelfNoteRow(row, actions, content)
             is ConversationRow.Failure -> FailureRow(row, actions, content)
-            is ConversationRow.Ask -> if (row.line) AnsweredLine(row, content) else AskRow(row, actions.asks, content)
+            is ConversationRow.Undisplayable -> UndisplayableRow(row, actions, content)
+            is ConversationRow.Ask -> AskRow(row, actions.asks, content)
             is ConversationRow.TurnEnd -> TurnEndRow(row, content)
             is ConversationRow.Trace -> TraceRow(row, actions.onToggleTurn, content)
             is ConversationRow.Notice -> Text(
@@ -286,8 +372,112 @@ fun ConversationRowView(row: ConversationRow, bubble: BubblePalette, actions: Co
                     .padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = ConversationRowSpec.marginVertical)
                     .testTag(ConversationRowTags.NOTICE),
             )
+            is ConversationRow.Change -> ChangeRow(row.change, content)
+            is ConversationRow.Service -> ServiceRow(row, actions, content)
         }
     }
+}
+
+/**
+ * A service message between people (someone joined, someone left): no
+ * bubble, name or face, never part of a run. One centred line, 13/18
+ * italic in textSecondary, 16 in at the sides and 8 under whatever is
+ * above it, as a run is. What the phone knows how to say ([ServiceSaid])
+ * it says with the person's name now, else the message's own words. The
+ * name, semibold, is a link that opens the person
+ * ([ConversationRowActions.onOpenPerson]); the rest of the line is plain. A
+ * hold offers Copy and whatever [ConversationRowActions.serviceMenu] adds;
+ * never Edit or Reply.
+ */
+@Composable
+private fun ServiceRow(row: ConversationRow.Service, actions: ConversationRowActions, modifier: Modifier) {
+    val said = row.said
+    // The sentence around a marker, so the name is found wherever the language puts it.
+    val sentence = when (said) {
+        is ServiceSaid.Joined -> stringResource(R.string.messaging_service_joined, SERVICE_NAME_MARK)
+        is ServiceSaid.Left -> stringResource(R.string.messaging_service_left, SERVICE_NAME_MARK)
+        null -> null
+    }
+    val open = actions.onOpenPerson
+    val text = remember(row.text, said, sentence, open) {
+        if (said == null || sentence == null) return@remember androidx.compose.ui.text.AnnotatedString(row.text)
+        val at = sentence.indexOf(SERVICE_NAME_MARK)
+        androidx.compose.ui.text.buildAnnotatedString {
+            append(sentence.substring(0, at))
+            val name = androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.SemiBold)
+            if (open == null) withStyle(name) { append(said.name) }
+            else withLink(androidx.compose.ui.text.LinkAnnotation.Clickable(ServiceSpans.person(said.userId), androidx.compose.ui.text.TextLinkStyles(name)) { open(said.userId) }) { append(said.name) }
+            append(sentence.substring(at + SERVICE_NAME_MARK.length))
+        }
+    }
+    Box(modifier.fillMaxWidth().testTag("channel.message.${row.messageId}")) {
+        com.slopus.happy.ui.chat.LongPressCopyable(
+            text.text,
+            Modifier
+                .fillMaxWidth()
+                .padding(start = ConversationRowSpec.marginHorizontal, end = ConversationRowSpec.marginHorizontal, top = ConversationRowSpec.serviceTop)
+                .testTag(ConversationRowTags.SERVICE),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            actions = actions.serviceMenu(row),
+        ) {
+            Text(text, style = ConversationRowSpec.service, color = HappyTheme.colors.textSecondary, textAlign = TextAlign.Center)
+        }
+    }
+}
+
+private const val SERVICE_NAME_MARK = "\uE000"
+
+/** A service line's person link, by its annotation's tag. */
+object ServiceSpans {
+    fun person(userId: String) = "service.person.$userId"
+}
+
+/**
+ * One thing a run's configuration changed (desktop's configuration notice):
+ * a 14 gear, 6, then "Model GPT-6.2 Sol → Opus 5.5" in the notice's 13/18,
+ * muted, from the column's start; 16 in and 3 above and below, so a
+ * record's lines stand together as one block.
+ */
+@Composable
+private fun ChangeRow(change: ConfigurationChange, modifier: Modifier) {
+    val colors = HappyTheme.colors
+    Row(
+        modifier
+            .fillMaxWidth()
+            .testTag(ConversationRowTags.CHANGE)
+            .padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = ConversationRowSpec.changeVertical),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Ionicon.SettingsOutline, ConversationRowSpec.changeIcon, colors.textSecondary)
+        Spacer(Modifier.width(ConversationRowSpec.changeGap))
+        Text(changeText(change), style = ConversationRowSpec.notice, color = colors.textSecondary)
+    }
+}
+
+@Composable
+private fun changeText(change: ConfigurationChange): String {
+    val before = change.before
+    val after = change.after
+    return when (change.field) {
+        ConfigurationChange.Field.Model -> stringResource(R.string.conversation_change_model, before.orEmpty(), after.orEmpty())
+        ConfigurationChange.Field.Account -> if (before != null && after != null) stringResource(R.string.conversation_change_account, before, after) else stringResource(R.string.conversation_change_account_changed)
+        ConfigurationChange.Field.Provider -> stringResource(R.string.conversation_change_provider, before.orEmpty(), after.orEmpty())
+        ConfigurationChange.Field.Effort -> stringResource(R.string.conversation_change_effort, before.orEmpty(), after.orEmpty())
+        ConfigurationChange.Field.Permissions -> stringResource(R.string.conversation_change_permissions, permissionName(before), permissionName(after))
+        ConfigurationChange.Field.Speed -> stringResource(R.string.conversation_change_speed, speedName(before), speedName(after))
+    }
+}
+
+@Composable
+private fun permissionName(mode: String?): String =
+    stringResource(if (mode == HappyAgentPermission.FULL_ACCESS) R.string.conversation_permission_full_access else R.string.conversation_permission_auto)
+
+/** A tier's label, else none is Default and `fast` is Fast, else the tier as written. */
+@Composable
+private fun speedName(tier: String?): String = when (tier) {
+    null -> stringResource(R.string.conversation_speed_default)
+    "fast" -> stringResource(R.string.conversation_speed_fast)
+    else -> tier
 }
 
 /**
@@ -319,9 +509,20 @@ internal fun framed(live: LiveText): LiveText.Content {
     return shown.value
 }
 
+private val OwnAlone = ConversationRow.Person("", "", own = true, startsGroup = true)
+
 @Composable
-private fun UserRow(row: ConversationRow.User, bubble: BubblePalette, actions: ConversationRowActions, modifier: Modifier) {
+private fun UserRow(row: ConversationRow.User, own: BubblePalette, actions: ConversationRowActions, modifier: Modifier) {
     val failed = row.delivery is Delivery.Failed
+    // A person's message is a bubble between people everywhere ([PeerSpec]); one nobody placed in a run is the reader's own, alone.
+    val person: ConversationRow.Person? = row.person ?: OwnAlone
+    // Between people the reader's own bubbles are filled and everyone else's neutral.
+    val bubble = when {
+        person == null || person.own -> own
+        actions.wallpaper -> peerBubblePalette(HappyTheme.colors)
+        // On the agent chat's plain page, white in the light, another member's bubble is the gray one: a DM's shape and depth on it.
+        else -> com.slopus.happy.ui.chat.userMessageBubblePalette("gray", HappyTheme.colors.dark)
+    }
     // The mark says where it stands (iOS 3c24acf5c): the clock on its way, one check
     // taken by the agent's API, two once a run took it, a red mark if refused.
     val delivery = when (row.delivery) {
@@ -331,31 +532,69 @@ private fun UserRow(row: ConversationRow.User, bubble: BubblePalette, actions: C
         is Delivery.Failed -> MessageDelivery.Failed
     }
     val message = remember(row) {
-        ChatMessage.UserText(id = row.key, localId = row.messageId, createdAt = row.createdAt, text = row.text)
+        ChatMessage.UserText(id = row.key, localId = row.messageId, createdAt = row.createdAt, text = row.text,
+            author = person?.let { com.slopus.happy.chat.SessionAuthor(it.id, it.name, it.own) })
     }
     // The photos go under the words, against the right edge as the bubble is; each still
     // going to the computer under its ring (iOS 5ac4296c2). Movable: a message of pictures
     // alone comes back captioned ("Attached images."), and its rings fill on in the bubble.
     val photos = remember {
-        movableContentOf { row: ConversationRow.User, actions: ConversationRowActions ->
+        movableContentOf { row: ConversationRow.User, actions: ConversationRowActions, bare: Boolean ->
             val sending = row.delivery == Delivery.Sending
             Column(verticalArrangement = Arrangement.spacedBy(MediaFlow.GAP.dp)) {
                 if (row.pictures.isNotEmpty()) InlinePictures(
-                    row.key, row.pictures, actions, MediaFlow.message, alignEnd = true, measure = MediaFlow::messageMeasure, limit = true,
+                    row.key, row.pictures, actions, MediaFlow.message, alignEnd = !bare && row.person?.own != false, measure = MediaFlow::messageMeasure, limit = true,
                     upload = { index -> if (sending) actions.uploads?.phase(UploadBoard.pictureKey(row.messageId, index)) ?: UploadPhase.Preparing else null },
                     onCancel = { index -> actions.onRemovePicture(row.messageId, index) },
                 )
-                if (row.files.isNotEmpty()) AttachedFiles(row.files, actions)
+                // Between people the documents are rows in the bubble; only the pictures and recordings are here.
+                val files = row.files.filter { it.item.isVisual }
+                if (files.isNotEmpty()) AttachedFiles(files, actions, alignEnd = !bare && row.person?.own != false)
             }
         }
     }
     val media = row.pictures.isNotEmpty() || row.files.isNotEmpty()
+    // Between people ([PeerSpec]): files are rows in the bubble, and pictures alone are the bubble.
+    val docs = if (person == null) emptyList() else row.files.filter { !it.item.isVisual }
+    val visual = if (person == null) emptyList() else row.files.filter { it.item.isVisual }
+    // A refused one keeps a bubble to say so and be sent again.
+    val mediaOnly = person != null && !person.deleted && !failed && row.text.isEmpty() && docs.isEmpty() && (visual.isNotEmpty() || row.pictures.isNotEmpty())
+    val named = person != null && person.faced && person.startsGroup
+    val colors = HappyTheme.colors
+    // A bubble between people is a share of the column wide: this row tells the typesetter the column ([ProseKind.reportsColumn]).
+    val typesetter = Typesetter.of(LocalContext.current)
+    val geometry = rememberProseGeometry(typesetter)
+    val density = LocalDensity.current
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val nameColor = if (person != null) PersonColors.of(person.id, colors.dark) else colors.text
+    val peer = person?.let {
+        PeerBubble(
+            name = it.name.takeIf { named },
+            nameColor = nameColor,
+            faced = it.faced,
+            face = if (it.faced && it.endsGroup) actions.personFace?.let { face -> { face(it) } } else null,
+            startsRun = it.startsGroup,
+            endsRun = it.endsGroup,
+            own = it.own,
+            named = it.named,
+            maxWidth = PeerSpec.bubbleWidth(geometry.column, geometry.density),
+            edited = it.edited,
+            deleted = it.deleted,
+            mediaOnly = mediaOnly,
+            onOpen = if (it.own) null else actions.onOpenPerson?.let { open -> { open(it.id) } },
+        )
+    }
     // Past its first lines it is cut, and a tap on the bubble opens it or cuts it back ([UserFold]).
-    val prose = if (row.text.isNotEmpty()) rememberProse(ProseSource(row.key, ProseKind.User, row.text, row.blocks)) else null
+    val prose = if (row.text.isNotEmpty()) rememberProse(ProseSource(row.key, row.proseKind, row.text, row.blocks)) else null
     val cut = remember(prose) { prose?.cut(UserFold.FOLD_LINES) }
     val toggle = stringResource(if (row.opened) R.string.machine_launcher_show_less else R.string.conversation_show_full)
-    if (row.text.isNotEmpty() || failed) {
-        Column(modifier.fillMaxWidth()) {
+    if (row.text.isNotEmpty() || failed || person?.deleted == true || person != null && media) {
+        val rowTag = Modifier.testTag("channel.message.${row.messageId}").layout { measurable, constraints ->
+            if (constraints.hasBoundedWidth) typesetter.reportColumn(constraints.maxWidth, density, rtl)
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+        }
+        Column(modifier.fillMaxWidth().then(rowTag)) {
             UserMessage(
                 ChatRow.User(message, UserDisplay.Text(row.text, row.blocks), delivery = delivery, time = row.createdAt),
                 bubble,
@@ -364,12 +603,33 @@ private fun UserRow(row: ConversationRow.User, bubble: BubblePalette, actions: C
                 statusLine = false,
                 onRetry = if (failed) ({ actions.legacy.onRetry(row.messageId) }) else null,
                 onDiscard = if (failed) ({ actions.legacy.onDiscard(row.messageId) }) else null,
-                attachments = if (!media) null else {
-                    { Box(Modifier.padding(top = ConversationRowSpec.photosGap)) { photos(row, actions) } }
+                attachments = when {
+                    !media -> null
+                    mediaOnly -> { {
+                        val time = peerTime(rememberMessageTime(row.createdAt), peer)
+                        PeerMediaBubble(
+                            name = peer?.name,
+                            nameColor = nameColor,
+                            onOpenName = peer?.onOpen,
+                            bubble = bubble,
+                            shape = peer?.shape ?: androidx.compose.foundation.shape.RoundedCornerShape(PeerSpec.radius),
+                            modifier = Modifier.peerWidth(peer?.maxWidth ?: Int.MAX_VALUE),
+                            status = {
+                                if (person.own) MessageStatus(time, delivery, Color.White, deliveryScale()) else PeerTime(time, Color.White)
+                            },
+                        ) { CompositionLocalProvider(LocalMediaBare provides true) { photos(row, actions, true) } }
+                    } }
+                    visual.isEmpty() && row.pictures.isEmpty() -> null
+                    else -> { { Box(Modifier.padding(top = PeerSpec.attachmentsGap).peerWidth(peer?.maxWidth ?: Int.MAX_VALUE)) { photos(row, actions, false) } } }
+                },
+                cards = if (docs.isEmpty() || person?.deleted == true) null else {
+                    { Column { docs.forEach { ref -> PresentedFile(ref, actions, bare = true) } } }
                 },
                 onTap = if (cut != null) ({ actions.onToggleMessage(row.key) }) else null,
                 tapLabel = toggle,
                 body = if (prose != null) { _ -> CompositionLocalProvider(LocalLinkGround provides bubble.background) { UserProse(row, prose, cut, actions.legacy) } } else null,
+                menuExtras = if (person != null) actions.personMenu(row) else emptyList(),
+                peer = peer,
             )
         }
     } else if (media) {
@@ -377,7 +637,7 @@ private fun UserRow(row: ConversationRow.User, bubble: BubblePalette, actions: C
             modifier
                 .fillMaxWidth()
                 .padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = ConversationRowSpec.marginVertical),
-        ) { photos(row, actions) }
+        ) { photos(row, actions, false) }
     }
 }
 
@@ -415,6 +675,8 @@ private fun InlinePictures(
         val bytes = decoded[index].bytes
         val cacheKey = ConversationViewing.pictureKey(key, index)
         Box {
+            val menu = remember { TileMenu() }
+            val exports = actions.exports.takeIf { bytes != null }
             MediaTile(
                 bytes = bytes,
                 cacheKey = cacheKey,
@@ -423,7 +685,9 @@ private fun InlinePictures(
                 onClick = bytes?.let { { actions.onOpenPicture(cacheKey) } },
                 more = if (index == decoded.lastIndex) more else 0,
                 modifier = Modifier.fillMaxSize(),
+                onLongClick = exports?.let { { menu.open = true } },
             )
+            TileExportMenu(menu, exports, cacheKey, com.slopus.happy.conversation.MediaExportAction.offered(pictures[index].mimeType))
             // Seen going, it stays to fill and shrink away once the picture is there.
             val phase = upload(index)
             var going by remember { mutableStateOf(false) }
@@ -474,7 +738,7 @@ private fun MediaRow(row: ConversationRow.Media, actions: ConversationRowActions
  * thumbhash first, the bytes kept once read); other files are cards.
  */
 @Composable
-private fun AttachedFiles(files: List<MediaRef>, actions: ConversationRowActions) {
+private fun AttachedFiles(files: List<MediaRef>, actions: ConversationRowActions, alignEnd: Boolean = true) {
     val visual = files.filter { it.item.isVisual }
     val other = files.filter { !it.item.isVisual }
     Column(verticalArrangement = Arrangement.spacedBy(MediaFlow.GAP.dp)) {
@@ -490,7 +754,7 @@ private fun AttachedFiles(files: List<MediaRef>, actions: ConversationRowActions
             MediaFlowLayout(
                 items = shown.map { MediaFlow.Item(it.item.kind == "video", it.item.flowImage()) },
                 limits = MediaFlow.message,
-                alignEnd = true,
+                alignEnd = alignEnd,
                 measure = MediaFlow::messageMeasure,
                 modifier = Modifier.testTag(ConversationRowTags.PICTURE),
             ) { index -> PresentedTile(shown[index], loads[index], posters[index], actions, more = if (index == shown.lastIndex) more else 0) }
@@ -501,13 +765,17 @@ private fun AttachedFiles(files: List<MediaRef>, actions: ConversationRowActions
 
 /** A file a tool presented or a message carries, as a card: its chip follows its download where it is kept. */
 @Composable
-private fun PresentedFile(ref: MediaRef, actions: ConversationRowActions) {
+private fun PresentedFile(ref: MediaRef, actions: ConversationRowActions, bare: Boolean = false) {
     val opening = actions.mediaOpening(ref)
     val open = actions.onOpenMedia
     // Kept, its chip follows the download and the detail says how far it is (Telegram's file bubble).
     val kept = actions.kept
     if (kept != null) LaunchedEffect(ref.key) { kept.shown(ref) }
     val phase = kept?.phase(ref)
+    val suppliedDetail = actions.fileDetail(ref)
+    val exports = actions.exports
+    val menu = remember { TileMenu() }
+    val colors = HappyTheme.colors
     InfoCard(
         icon = Ionicon.DocumentTextOutline,
         title = ref.item.name,
@@ -515,14 +783,29 @@ private fun PresentedFile(ref: MediaRef, actions: ConversationRowActions) {
             opening is MediaOpening.Failed -> opening.reason
             phase != null && !phase.isComplete -> MediaSizeText.text(phase)
             opening is MediaOpening.Reading -> stringResource(R.string.conversation_media_reading)
-            open == null -> stringResource(R.string.conversation_file_unavailable)
+            open == null -> suppliedDetail ?: stringResource(R.string.conversation_file_unavailable)
             // Here, its size, as Telegram's file bubble says.
-            else -> phase?.let(MediaSizeText::text)
+            else -> phase?.let(MediaSizeText::text) ?: suppliedDetail
         },
         onClick = open?.let { { it(ref) } },
         modifier = Modifier.testTag(ConversationRowTags.MEDIA_FILE),
         vertical = 0.dp,
         chip = kept?.let { { FileStatusChip(ref.key, phase, Ionicon.DocumentTextOutline, onTap = { it.toggle(ref) }) } },
+        bare = bare,
+        onLongClick = exports?.let { { menu.open = true } },
+        trailing = exports?.let { found ->
+            {
+                // The card's own actions button, as a file's bar has it; a hold opens the same menu.
+                Box {
+                    androidx.compose.material3.IconButton(onClick = { menu.open = true }, modifier = Modifier.size(36.dp).testTag(ConversationRowTags.MEDIA_FILE_ACTIONS)) {
+                        Icon(Ionicon.ShareOutline, ConversationRowSpec.icon, colors.textSecondary, contentDescription = stringResource(R.string.media_export_actions))
+                    }
+                    MediaExportMenu(menu.open, { menu.open = false }, com.slopus.happy.conversation.MediaExportAction.offered(ref.item.mimeType, name = ref.item.name), found.exporter, ref.key) {
+                        found.stageFile(ref)
+                    }
+                }
+            }
+        },
     )
 }
 
@@ -549,15 +832,18 @@ internal fun PresentedTile(
     if (ref.item.kind == "video") {
         val frame = poster?.frame
         val still = remember(frame) { frame?.asImageBitmap() }
-        val duration = poster?.seconds?.let(::formatDuration)
+        // Its length as stated with the message, at once; else as read from the recording.
+        val duration = (ref.item.seconds ?: poster?.seconds)?.let(::formatDuration)
         Box {
+            val menu = remember { TileMenu() }
             MediaTile(
                 bytes = null,
                 cacheKey = key,
                 contentDescription = label ?: ref.item.name.ifEmpty { stringResource(R.string.artifact_video) },
                 failed = false,
                 onClick = { if (kept != null) actions.play(key, ref) else actions.onOpenPicture(key) },
-                placeholder = still ?: thumbhash,
+                placeholder = thumbhash,
+                still = still,
                 video = true,
                 // Kept, the ring is the play button and the badge says the length.
                 duration = if (kept == null) duration else null,
@@ -565,7 +851,9 @@ internal fun PresentedTile(
                 crop = crop,
                 more = more,
                 modifier = Modifier.fillMaxSize(),
+                onLongClick = actions.exports?.let { { menu.open = true } },
             )
+            TileExportMenu(menu, actions.exports, key, com.slopus.happy.conversation.MediaExportAction.offered(ref.item.mimeType, video = true))
             if (kept != null) DownloadStatus(ref, kept, video = true, duration = duration, starting = actions.videos?.isStarting(key) == true, onPlay = { actions.play(key, ref) })
         }
     } else {
@@ -573,6 +861,7 @@ internal fun PresentedTile(
         // Waiting for a tap, the ring says so; the tile isn't a failure.
         val waiting = load?.exceptionOrNull() is NotKept || (kept != null && kept.phase(ref)?.let { !it.isComplete } == true)
         Box {
+            val menu = remember { TileMenu() }
             MediaTile(
                 bytes = bytes,
                 cacheKey = key,
@@ -583,7 +872,9 @@ internal fun PresentedTile(
                 crop = crop,
                 more = more,
                 modifier = Modifier.fillMaxSize(),
+                onLongClick = actions.exports?.let { { menu.open = true } },
             )
+            TileExportMenu(menu, actions.exports, key, com.slopus.happy.conversation.MediaExportAction.offered(ref.item.mimeType))
             if (kept != null) DownloadStatus(ref, kept, video = false)
         }
     }
@@ -625,6 +916,54 @@ internal fun rememberMediaBytes(ref: MediaRef, load: suspend (MediaRef) -> ByteA
     return bytes
 }
 
+/**
+ * An artifact a call made or changed, as the artifact lists and the Feed
+ * show one: a surfaceHigh card (radius 12) with a 16:9 picture across its
+ * top ([ArtifactSlot]: the cover, a square one whole in the middle, its
+ * own picture or its entry's still once read, else its kind's glyph on its
+ * tile colour), there from the first frame so the row never moves; under
+ * it, 12 in, the title (16/20 semibold, up to 2 lines, "Untitled
+ * artifact" without one) over the kind with the version a change made
+ * (13/18 secondary). No chevron; a tap anywhere opens it.
+ */
+@Composable
+private fun ArtifactCard(row: ConversationRow.Artifact, actions: ConversationRowActions, modifier: Modifier) {
+    val colors = HappyTheme.colors
+    val open = actions.onOpenArtifact
+    val type = row.type.orEmpty()
+    Column(
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = ConversationRowSpec.marginVertical)
+            .clip(RoundedCornerShape(ConversationRowSpec.cardRadius))
+            .background(colors.surfaceHigh)
+            .then(if (open != null) Modifier.clickable(role = Role.Button) { open(row) } else Modifier)
+            .testTag(ConversationRowTags.ARTIFACT),
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(ArtifactCover.Aspect.Wide.ratio).testTag(ConversationRowTags.ARTIFACT_SLOT)) {
+            val preview = row.preview
+            if (preview != null) {
+                ArtifactSlot(preview, actions.artifactThumbnails, actions.artifactCovers, RectangleShape, picture = ConversationRowSpec.artifactPicture, glyph = ConversationRowSpec.artifactGlyph)
+            } else {
+                val (glyph, tint) = artifactTile(type)
+                Box(Modifier.fillMaxSize().background(tint.fill(colors.dark)), contentAlignment = Alignment.Center) {
+                    Icon(glyph, ConversationRowSpec.artifactGlyph, tint.ink(colors.dark))
+                }
+            }
+        }
+        Column(Modifier.fillMaxWidth().padding(ConversationRowSpec.cardPadding)) {
+            Text(
+                row.title.ifEmpty { stringResource(R.string.artifact_untitled) },
+                style = CardListSpec.title.copy(fontWeight = FontWeight.SemiBold), color = colors.text, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                if (open == null) stringResource(R.string.conversation_artifact_unavailable) else artifactCardDetail(type, row.version ?: 1),
+                style = ConversationRowSpec.notice, color = colors.textSecondary,
+            )
+        }
+    }
+}
+
 @Composable
 private fun InfoCard(
     icon: Ionicon,
@@ -635,18 +974,35 @@ private fun InfoCard(
     vertical: androidx.compose.ui.unit.Dp = ConversationRowSpec.marginVertical,
     /** In the icon's place: a file's chip that follows its download. */
     chip: (@Composable () -> Unit)? = null,
-    /** In the chevron's place, in the link colour: what a tap does ("Open"). */
-    action: String? = null,
+    /** A row inside a person's bubble ([PeerSpec]): no card of its own, [PeerSpec.cardWidth] at most, 8 above and below. */
+    bare: Boolean = false,
+    /** A hold: the file's actions ([MediaExportMenu]). */
+    onLongClick: (() -> Unit)? = null,
+    /** At the end in the chevron's place: the file's actions button. */
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val colors = HappyTheme.colors
+    val press = when {
+        onLongClick != null -> Modifier.combinedClickable(role = Role.Button, onLongClick = onLongClick, onClick = onClick ?: {})
+        onClick != null -> Modifier.clickable(role = Role.Button, onClick = onClick)
+        else -> Modifier
+    }
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = vertical)
-            .clip(RoundedCornerShape(ConversationRowSpec.cardRadius))
-            .background(colors.surfaceHigh)
-            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .padding(ConversationRowSpec.cardPadding),
+        modifier = if (bare) {
+            modifier
+                .widthIn(max = PeerSpec.cardWidth)
+                .fillMaxWidth()
+                .then(press)
+                .padding(vertical = PeerSpec.cardVertical)
+        } else {
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = vertical)
+                .clip(RoundedCornerShape(ConversationRowSpec.cardRadius))
+                .background(colors.surfaceHigh)
+                .then(press)
+                .padding(ConversationRowSpec.cardPadding)
+        },
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -655,10 +1011,96 @@ private fun InfoCard(
             Text(title, style = ConversationRowSpec.label, color = colors.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (detail != null) Text(detail, style = ConversationRowSpec.notice, color = colors.textSecondary)
         }
-        if (onClick != null) {
-            if (action != null) Text(action, style = ConversationRowSpec.label, color = colors.textLink, modifier = Modifier.testTag(ConversationRowTags.ARTIFACT_ACTION))
-            else Icon(Ionicon.ChevronForward, ConversationRowSpec.icon, colors.textSecondary)
+        if (trailing != null) trailing() else if (onClick != null) Icon(Ionicon.ChevronForward, ConversationRowSpec.icon, colors.textSecondary)
+    }
+}
+
+/**
+ * A message that couldn't be shown, in its place: "Hey, this message failed
+ * to display." on one 13/18 italic line in textSecondary, and Report bug
+ * 8 after it (13/18 semibold, link colour, 4 above and below), 16 in and 6
+ * above and below as every row.
+ */
+@Composable
+private fun UndisplayableRow(row: ConversationRow.Undisplayable, actions: ConversationRowActions, modifier: Modifier) {
+    val colors = HappyTheme.colors
+    Row(
+        modifier
+            .fillMaxWidth()
+            .testTag(ConversationRowTags.UNDISPLAYABLE)
+            .padding(horizontal = ConversationRowSpec.marginHorizontal, vertical = ConversationRowSpec.marginVertical),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            stringResource(R.string.conversation_message_undisplayable),
+            style = ConversationRowSpec.notice.copy(fontStyle = FontStyle.Italic),
+            color = colors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        val report = actions.onReportUndisplayable
+        if (report != null) {
+            Text(
+                stringResource(R.string.conversation_report_bug),
+                style = ConversationRowSpec.label,
+                color = colors.textLink,
+                maxLines = 1,
+                modifier = Modifier
+                    .testTag(ConversationRowTags.UNDISPLAYABLE_REPORT)
+                    .clickable(role = Role.Button) { report(row) }
+                    .padding(vertical = 4.dp),
+            )
         }
+    }
+}
+
+/**
+ * A failure card's Details (desktop's): what a team's own endpoint was sent
+ * and how it answered, each value as it was, and Copy, which turns to
+ * Copied for 2 s.
+ */
+@Composable
+private fun FailureDetails(request: com.slopus.happy.conversation.FailureRequest) {
+    val colors = HappyTheme.colors
+    val lines = listOfNotNull(
+        request.url?.let { stringResource(R.string.conversation_failure_endpoint_url) to it },
+        request.model?.let { stringResource(R.string.conversation_failure_model_sent) to it },
+        request.status?.let { stringResource(R.string.conversation_failure_http_status) to it.toString() },
+        request.code?.let { stringResource(R.string.conversation_failure_error_code) to it },
+    )
+    if (lines.isEmpty()) return
+    var copied by remember(request) { mutableStateOf(false) }
+    if (copied) LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(2_000)
+        copied = false
+    }
+    val clipboard = androidx.compose.ui.platform.LocalClipboard.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val text = lines.joinToString("\n") { (label, value) -> "$label: $value" }
+    Column(Modifier.fillMaxWidth().testTag(ConversationRowTags.FAILURE_DETAILS), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.conversation_failure_details), style = ConversationRowSpec.label, color = colors.textSecondary)
+        androidx.compose.foundation.text.selection.SelectionContainer {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                for ((label, value) in lines) {
+                    Text(label, style = ConversationRowSpec.label, color = colors.textSecondary)
+                    Text(value, style = ConversationRowSpec.body.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), color = colors.text)
+                }
+            }
+        }
+        Text(
+            stringResource(if (copied) R.string.conversation_failure_copied else R.string.conversation_failure_copy_details),
+            style = ConversationRowSpec.label,
+            color = if (copied) colors.textSecondary else colors.textLink,
+            modifier = Modifier
+                .testTag(ConversationRowTags.FAILURE_COPY)
+                .clickable(role = Role.Button) {
+                    scope.launch { clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(android.content.ClipData.newPlainText(text, text))) }
+                    copied = true
+                }
+                .padding(vertical = 4.dp),
+        )
     }
 }
 
@@ -681,6 +1123,7 @@ private fun FailureRow(row: ConversationRow.Failure, actions: ConversationRowAct
             Icon(Ionicon.AlertCircleOutline, 18.dp, colors.textDestructive)
             Text(failureText(row.reason), style = ConversationRowSpec.body, color = colors.textDestructive, modifier = Modifier.weight(1f))
         }
+        row.request?.let { FailureDetails(it) }
         when {
             row.resolved -> Text(stringResource(R.string.conversation_failure_resolved), style = ConversationRowSpec.label, color = colors.textSecondary)
             row.retryable -> Text(

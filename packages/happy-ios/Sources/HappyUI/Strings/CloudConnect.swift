@@ -7,11 +7,13 @@ import HappyCore
 // only, as the first screen's are.
 extension Strings {
     enum CloudConnect {
+        static let appleFailed = "Couldn’t sign in with Apple. Try again or choose another sign-in method."
         /// Desktop's CLOUD_SLIDES: what Happy Cloud is, then what its plan
         /// promises.
         static let slides: [(title: String, body: String)] = [
             ("Happy Cloud", "A hardened, high-performance control plane for your agents, hosted by Happy."),
-            ("Built for lots of agents", "Happy Cloud helps you unlock running any number of agents, unattended."),
+            ("Built for teams", "Collaborate with your team on tasks and documents, and share a feed."),
+            ("Built for lots of agents", "Run any number of agents, unattended. They keep working even with your laptop closed."),
             ("Programmable permissions", "Decide what every agent can see and do, and keep each one isolated."),
             ("No lock-in", "Never locked into someone else's compute. Use ours or yours, and source tokens and RAM from anywhere."),
             ("Private open source", "We share every line of Happy Cloud with select customers and security companies to review."),
@@ -21,25 +23,43 @@ extension Strings {
         /// has ended.
         static let expired = "Your Happy Cloud sign-in has ended. Sign in again."
 
-        /// The welcome's second way in, under Apple's own button, in the
-        /// words Google's branding guidelines give it.
+        /// The welcome's first way in, in the words Apple's guidelines give
+        /// its button.
+        static let apple = "Sign in with Apple"
+        /// The second, under Apple's, in the words Google's branding
+        /// guidelines give it.
         static let google = "Continue with Google"
         /// The third, under Google's.
         static let github = "Sign in with GitHub"
         /// A test account's sign-in.
         static let signInTitle = "Sign in"
 
-        static let serversTitle = "Join a server"
-        static let serversMessage = "Your account is already on these servers. Join as many as you like."
+        /// The way the last sign-in on this phone was made.
+        static let lastUsed = "Last used"
+
+        /// Your servers, desktop's: one list, the ones in the app first.
+        static let serversTitle = "Your servers"
+        static let serversMessage = "Open any server your account is on."
+        /// The list's way to an invite on the phone: its code scanned, or
+        /// its link pasted.
+        static let pasteLinkMessage = "Paste an invite link, or the link Happy Desktop shows."
+        /// The ⋯ menu's title over Use another account.
+        static func signedInAs(_ email: String) -> String { "Signed in as \(email)" }
+        static let signedIn = "Signed in to Happy Cloud"
+        static let useAnotherAccount = "Use another account"
         static let join = "Join"
         static let joined = "Joined"
-        static func joinServer(_ name: String) -> String { "Join \(name)" }
-        static let bootstrapNew = "Bootstrap a new one"
+        /// The bar's +, to VoiceOver.
+        static let createServer = "Create server"
 
-        static let createTitle = "Bootstrap a server"
-        static let createMessage = "Name your team’s new server. You can change it later."
-        static let createFirstMessage = "Your account has no servers yet. Name your team’s first one."
-        static let createAction = "Bootstrap"
+        /// Creating a server, desktop's step 0.
+        static let createTitle = "Create your server"
+        static let createMessage = "Name your team’s new server. \(CloudOnboarding.changeLater)"
+        static let createFirstMessage = "Name your team’s first server. \(CloudOnboarding.changeLater)"
+        static let createAction = "Create"
+        static let setServerPicture = "Set server avatar"
+        static let changeServerPicture = "Change server avatar"
+        static let serverName = "Server name"
         static let namePlaceholder = "acme"
         static let checking = "Checking…"
         static let invalidName = "3–32 lowercase letters, digits or dashes, not starting or ending with a dash."
@@ -55,45 +75,75 @@ extension Strings {
         }
 
         static let failedTitle = "Couldn’t connect"
+        /// A server's sign-in that went on past `CloudScreens.connectLimit`.
+        static func timedOut(_ server: String) -> String { "\(server) didn’t answer in time. Try again, or go back to Your servers." }
+        static let backToServers = "Back to Your servers"
 
-        /// An invite link opened in the app.
-        static let inviteTitle = "Join a server"
-        static let inviteBody = "You’ve been invited to a server on Happy Cloud."
-        /// An invite that can't be taken, and one for another email.
-        static let inviteUnavailable = "Invite unavailable"
+        /// An invite link opened in the app, in desktop's words
+        /// (CloudInviteScreen.tsx): while it is asked for, then what it is.
+        static let inviteLoadingTitle = "Opening your invitation"
+        static let inviteLoading = "Asking Happy Cloud…"
+        static func inviteTitle(_ server: String) -> String { "Join \(server)" }
+        static func inviteOffer(_ name: String, role: String?) -> String {
+            role.map { "\(HappyCore.HappyCloud.handle(name)) · You’ll join as \($0)." } ?? HappyCore.HappyCloud.handle(name)
+        }
+        /// An invite that can't be taken, by why, in the words every
+        /// Happy client and the web's join page use; and one for another
+        /// email.
+        static func inviteRefused(_ reason: CloudInviteError) -> String {
+            switch reason {
+            case .invalid: "Invalid invitation"
+            case .expired: "Invitation expired"
+            case .revoked: "Invitation revoked"
+            case .exhausted: "Invitation used up"
+            case .accepted: "Invitation already accepted"
+            case .emailMismatch: inviteOtherEmail
+            }
+        }
         static let inviteOtherEmail = "Use your invited email"
-        static func inviteRole(_ role: String) -> String { "You’ll join as \(role)." }
         static func invitedBy(_ name: String) -> String { "\(name) invited you" }
+        /// When it says when it ends.
+        static func inviteExpires(_ date: Date) -> String {
+            "Expires \(date.formatted(date: .abbreviated, time: .shortened))."
+        }
+        /// Leaves the invite as it is, as desktop's does.
+        static let inviteNotNow = "Not now"
         static let inviteJoin = "Join"
+        /// Join's words while the account is signed out: the tap signs in
+        /// and then joins, without a second one.
+        static let inviteSignIn = "Sign in to join"
         static let inviteShowServers = "Show My Servers"
-        static let inviteOtherAccount = "Use Another Account"
+        /// A refused invite's one way out while the account is signed out.
+        static let inviteClose = "Close"
+        /// As the web's join page says it.
+        static let inviteOtherAccount = "Sign in with another email"
         static let inviteInvalid = "This invite link doesn’t work. Ask for a new one."
         static let inviteExpired = "This invite has expired. Ask for a new link."
         static let inviteRevoked = "This invite was withdrawn. Ask for a new link."
         static let inviteExhausted = "This invite has been used up. Ask for a new link."
         static let inviteAccepted = "This invite has already been accepted. If it was you, the server is in your list."
         static func inviteEmailMismatch(_ hint: String?) -> String {
-            "This invite was sent to \(hint ?? "another email address.") Sign in with that email to join."
+            "This invite was sent to \(hint ?? "another email address"). Sign in with that email to join."
         }
-        /// Every refusal, for the room its line keeps whatever it says.
-        static var inviteRefusals: [String] {
-            [inviteInvalid, inviteExpired, inviteRevoked, inviteExhausted, inviteAccepted, inviteEmailMismatch("m…@…")]
-        }
-        static func invite(_ error: CloudInviteError) -> String {
-            switch error {
-            case .invalid: inviteInvalid
-            case .expired: inviteExpired
-            case .revoked: inviteRevoked
-            case .exhausted: inviteExhausted
-            case .accepted: inviteAccepted
+        /// In a refusal's toast: the API's own sentence about it. The
+        /// app's only where there was none to take (a link without a
+        /// token asks nothing), and for another email's, which names the
+        /// address the API hinted at.
+        static func invite(_ refusal: CloudInviteRefusal) -> String {
+            switch refusal.reason {
             case .emailMismatch(let hint): inviteEmailMismatch(hint)
+            case .invalid: refusal.message ?? inviteInvalid
+            case .expired: refusal.message ?? inviteExpired
+            case .revoked: refusal.message ?? inviteRevoked
+            case .exhausted: refusal.message ?? inviteExhausted
+            case .accepted: refusal.message ?? inviteAccepted
             }
         }
 
         /// Create your profile, as agreed with desktop: a member's name and
         /// picture before their first server opens.
         static let profileTitle = "Create your profile"
-        static func profileMessage(_ handle: String) -> String { "This is how your team and agents see you on \(handle)." }
+        static func profileMessage(_ server: String) -> String { CloudOnboarding.profileBody(server) }
         static let addPhoto = "Add photo"
         static let changePhoto = "Change photo"
         static let profileNamePlaceholder = "Your name"

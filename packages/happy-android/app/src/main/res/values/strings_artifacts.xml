@@ -55,7 +55,6 @@
     <string name="artifact_list_previous_7_days">Previous 7 Days</string>
     <string name="artifact_list_previous_30_days">Previous 30 Days</string>
     <string name="artifact_kind_live">Live page</string>
-    <string name="artifact_kind_markdown">Document</string>
     <string name="artifact_kind_html">Web page</string>
     <string name="artifact_kind_image">Image</string>
     <string name="artifact_kind_image_series">Images</string>
@@ -109,7 +108,7 @@
     <string name="feed_all">All</string>
     <string name="feed_highlights">Highlights</string>
     <string name="feed_highlights_empty_title">No highlights yet</string>
-    <string name="feed_highlights_empty">Artifacts and new tasks appear here.</string>
+    <string name="feed_highlights_empty">Highlights are artifacts with a picture or summary, from tasks you’re in. Switch to All to see everything on your team.</string>
     <string name="feed_show_more">Show more</string>
     <string name="feed_mark_all_read">Mark All Read</string>
     <string name="feed_empty">Nothing has happened yet. New tasks, bots, documents, todo lists and artifacts show up here, with every change to them.</string>
@@ -123,7 +122,7 @@
     <string name="feed_clusters_unavailable">These couldn’t be loaded. Check that your computer is on.</string>
     <string name="feed_unread_mark">Unread</string>
     <string name="feed_everything">Everything</string>
-    <string name="feed_team">Team</string>
+    <string name="feed_team">Server</string>
     <string name="feed_follow">Follow %1$s</string>
     <string name="feed_mute">Mute %1$s</string>
     <string name="feed_muted">Muted</string>
@@ -158,4 +157,20 @@
         <item quantity="one">%1$d update</item>
         <item quantity="other">%1$d updates</item>
     </plurals>
+
+    <!-- Documents, todo lists and calendars are artifacts (happy-agent API.md "Collaborative artifacts"; desktop 52d4dab55): their kinds, the Artifacts page's New menu, and an artifact's menu. -->
+    <string name="artifact_new">New</string>
+    <string name="artifact_new_document">New document</string>
+    <string name="artifact_new_todo">New todo list</string>
+    <string name="artifact_new_calendar">New calendar</string>
+    <string name="artifact_name">Name</string>
+    <string name="artifact_create_failed">It couldn’t be made.</string>
+    <string name="artifact_rename_failed">It couldn’t be renamed.</string>
+    <string name="artifact_picture_choose">Choose picture…</string>
+    <string name="artifact_picture_change">Change picture…</string>
+    <string name="artifact_picture_remove">Remove picture</string>
+    <string name="artifact_picture_failed">The picture couldn’t be changed.</string>
+    <string name="feed_team_view">Team</string>
+    <string name="feed_team_empty_title">Nothing from the team yet</string>
+    <string name="feed_team_empty">Tasks other people on this server start appear here.</string>
 </resources>

@@ -2,6 +2,7 @@ package com.slopus.happy.model.settings
 
 import androidx.compose.runtime.Immutable
 import com.slopus.happy.R
+import com.slopus.happy.conversation.HappyAgentPermission
 import com.slopus.happy.model.CodeOption
 import com.slopus.happy.model.ModelEntry
 import com.slopus.happy.model.SessionMetadata
@@ -154,9 +155,11 @@ object ModeOptions {
     fun includeConfiguredModel(flavor: String?, models: List<ModeOption>, configuredModelKey: String?): List<ModeOption> {
         val isClaude = flavor != "rig" && AgentKey.normalize(flavor) == AgentKey.Claude
         val key = AgentDefaults.retireModelMode(flavor, configuredModelKey)
-        if ((flavor != "codex" && flavor != "agy" && !isClaude) || key.isNullOrEmpty() || key == "default" || models.any { it.key == key }) {
+        if ((flavor != "codex" && flavor != "agy" && !isClaude) || key.isNullOrEmpty() || models.any { it.key == key }) {
             return models
         }
+        // Claude takes `--model default` (its account default) and its CLI reports it as such.
+        if (key == "default") return if (isClaude) models + ModeOption(key, "Default", "Claude's default") else models
         val name = (if (isClaude) unlistedClaudeModelNames[key] else null) ?: key
         return models + ModeOption(key, name, if (flavor == "codex") "custom model" else "saved model")
     }
@@ -282,10 +285,14 @@ object ModeOptions {
         selectedKey: String? = null,
     ): List<ModeOption> {
         if (metadata.isRigV1()) {
+            // An older computer still lists the retired modes, and a session
+            // may still be on one: it is Auto, and they are not offered.
             val modes = sortPermissionModes(
-                metadata?.operatingModes.orEmpty().map { ModeOption(it.code, it.value, it.description, semanticKind = it.kind) },
+                metadata?.operatingModes.orEmpty().filterNot { HappyAgentPermission.isRetired(it.code) }
+                    .map { ModeOption(it.code, it.value, it.description, semanticKind = it.kind) },
             )
-            val current = selectedKey ?: metadata?.currentOperatingModeCode ?: metadata?.permissionMode ?: metadata?.session?.permissionMode
+            val current = (selectedKey ?: metadata?.currentOperatingModeCode ?: metadata?.permissionMode ?: metadata?.session?.permissionMode)
+                ?.let(HappyAgentPermission::normalized)
             if (!current.isNullOrEmpty() && modes.none { it.key == current }) {
                 // Literal in happy-app.
                 return listOf(ModeOption(current, current, "Unavailable in the current Happy mode catalog", disabled = true)) + modes

@@ -34,6 +34,24 @@ final class FailureTests: XCTestCase {
         try JSONDecoder().decode(AgentWire.Message.self, from: JSONEncoder().encode(value))
     }
 
+    func testAnEndpointsRefusalCarriesWhatWasSent() throws {
+        let message: JSONValue = .object([
+            "id": .string("s9"), "role": .string("service"), "createdAt": .number(2), "metadata": .object([:]),
+            "content": .array([]),
+            "failure": .object([
+                "kind": .string("provider_error"), "status": .number(404), "code": .string("model_not_found"),
+                "message": .string("The endpoint has no model named \"Kimi-K3.1-Pro\" (HTTP 404, model_not_found). Check the model name in the provider's settings."),
+                "request": .object(["url": .string("https://api.river.ai/v1/responses"), "model": .string("Kimi-K3.1-Pro")]),
+                "provider": .object(["id": .string("river"), "type": .string("openai_compatible"), "label": .string("River AI")]),
+            ]),
+        ])
+        let failure = try XCTUnwrap(Failure.of(decode(message)))
+        XCTAssertEqual(failure.reason, "The endpoint has no model named \"Kimi-K3.1-Pro\" (HTTP 404, model_not_found). Check the model name in the provider's settings.")
+        XCTAssertEqual(failure.request, Failure.Request(url: "https://api.river.ai/v1/responses", model: "Kimi-K3.1-Pro", status: 404, code: "model_not_found"))
+        // Any other failure has no Details.
+        XCTAssertNil(try XCTUnwrap(Failure.of(decode(Self.usageLimit(resetsAt: 0)))).request)
+    }
+
     func testAUsageLimitReadsAsDesktopWritesIt() throws {
         // Six days and nine hours on: 3:00 PM, the clocks having gone back.
         let resets = (now.timeIntervalSince1970 + 6 * 86_400 + 9 * 3_600) * 1000
@@ -64,20 +82,20 @@ final class FailureTests: XCTestCase {
     }
 
     func testAnUnknownKindOrAnUntypedErrorReadsItsOwnWords() throws {
-        let unknown: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1), "content": .array([]),
+        let unknown: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1), "metadata": .object([:]), "content": .array([]),
             "failure": .object(["kind": .string("brand_new"), "message": .string("Something new broke."), "fallbackProviders": .array([])])])
         XCTAssertEqual(try Failure.of(decode(unknown))?.reason, "Something new broke.")
-        let untyped: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1),
+        let untyped: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1), "metadata": .object([:]),
             "content": .array([.object(["type": .string("text"), "text": .string("The provider refused.")])]),
             "error": .object(["code": .string("x"), "mode": .null, "credentialSource": .null, "recovery": .object(["steps": .array([]), "actions": .array([])])])])
         XCTAssertEqual(try Failure.of(decode(untyped))?.reason, "The provider refused.")
-        let tooLong: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1), "content": .array([]),
+        let tooLong: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1), "metadata": .object([:]), "content": .array([]),
             "failure": .object(["kind": .string("context_too_long"), "modelId": .string("sonnet"), "message": .string("Too long."), "fallbackProviders": .array([])])])
         XCTAssertEqual(try Failure.of(decode(tooLong))?.retryable, false)
     }
 
     func testHousekeepingIsNoFailure() throws {
-        let notice: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1),
+        let notice: JSONValue = .object(["id": .string("s"), "role": .string("service"), "createdAt": .number(1), "metadata": .object([:]),
             "content": .array([.object(["type": .string("text"), "text": .string("Context was reset.")])])])
         XCTAssertNil(try Failure.of(decode(notice)))
     }
@@ -150,7 +168,7 @@ private actor FailedTurnServer: AgentTransport {
         } else if path.contains("/messages?") {
             value = .object(["hasMore": .bool(false), "runs": .array([
                 .object(["id": .string("r1"), "status": .string("failed"), "startedAt": .number(1), "messages": .array([
-                    .object(["id": .string("u1"), "role": .string("user"), "createdAt": .number(1), "metadata": .object([:]),
+                    .object(["id": .string("u1"), "role": .string("user"), "createdAt": .number(1), "metadata": .object([:]), "status": .string("accepted"), "delivery": .string("queue"), "runId": .string("r"), "mode": TurnServer.userFields["mode"]!, 
                              "content": .array([.object(["type": .string("text"), "text": .string("In ~/code/sproutsense-dashboard, fix the DST bug")])])]),
                     resolved ?? FailureTests.usageLimit(resetsAt: 0),
                 ])]),

@@ -8,8 +8,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +52,7 @@ import androidx.navigation.toRoute
 import com.slopus.happy.AppGraph
 import com.slopus.happy.R
 import com.slopus.happy.agent.AgentSession
+import com.slopus.happy.agent.CloudAccountUsage
 import com.slopus.happy.agent.CloudCapabilities
 import com.slopus.happy.agent.CloudConnection
 import com.slopus.happy.agent.CloudDestination
@@ -51,7 +61,10 @@ import com.slopus.happy.agent.CloudProviders
 import com.slopus.happy.agent.CloudProvidersSource
 import com.slopus.happy.agent.CloudSignInRun
 import com.slopus.happy.agent.CustomProvider
+import com.slopus.happy.agent.EndpointModel
+import com.slopus.happy.agent.EndpointModelList
 import com.slopus.happy.agent.Permission
+import com.slopus.happy.agent.ServerPermissions
 import com.slopus.happy.ui.components.ProviderIcon
 import com.slopus.happy.model.ProviderIconKind
 import com.slopus.happy.ui.components.HappyTextField
@@ -113,11 +126,18 @@ object CloudProvidersTags {
     const val FAILED = "cloudProviders.failed"
     const val CUSTOM = "cloudProviders.custom"
     const val FAMILY_BACK = "cloudProviders.family.back"
+    const val TEAM = "cloudProviders.group.team"
+    const val PERSONAL = "cloudProviders.group.personal"
+    fun section(connectionId: String, vendor: String) = "cloudProviders.section.$connectionId.$vendor"
+    fun account(id: String) = "cloudProviders.account.$id"
     fun connection(id: String) = "cloudProviders.connection.$id"
     internal fun family(kind: ProviderFamily.Kind) = if (kind == ProviderFamily.Kind.Custom) CUSTOM else "cloudProviders.family.${kind.name}"
     fun way(flow: CloudProviderFlow) = "cloudProviders.way." + if (flow is CloudProviderFlow.ApiKey) "key.${flow.vendor}" else flow.toString()
     fun customField(field: com.slopus.happy.agent.CustomProvider.Problem) = "cloudProviders.custom.${field.name}"
     fun customError(field: com.slopus.happy.agent.CustomProvider.Problem) = "cloudProviders.custom.${field.name}.error"
+    const val LOAD_MODELS = "cloudProviders.custom.loadModels"
+    const val MODELS_REFUSED = "cloudProviders.custom.modelsRefused"
+    fun model(id: String) = "cloudProviders.custom.model:$id"
 }
 
 fun NavGraphBuilder.cloudProviderRoutes(graph: AppGraph, nav: NavHostController) {
@@ -155,25 +175,19 @@ fun NavHostController.openCloudProviders(connectionId: String, add: CloudProvide
     }
 }
 
-/** Opens [flow]'s page alone (no list under it), keeping what it adds in [destination] where allowed: onboarding's inference gate. */
-fun NavHostController.openProviderFlow(connectionId: String, flow: CloudProviderFlow, destination: CloudDestination) {
-    val to = destination.id
-    when (flow) {
-        CloudProviderFlow.ChatGpt -> navigate(CloudChatGptRoute(connectionId, to))
-        CloudProviderFlow.Claude -> navigate(CloudClaudeRoute(connectionId, to))
-        is CloudProviderFlow.ApiKey -> navigate(CloudApiKeyRoute(connectionId, flow.vendor, to))
-        CloudProviderFlow.Custom -> navigate(CloudCustomRoute(connectionId))
-        CloudProviderFlow.Choose -> navigate(CloudProvidersRoute(connectionId, choose = true, to = to))
-    }
-}
-
 /** Where the person may keep what they add: My account with providers.own, Team with providers.manage; My account first. */
-internal fun destinations(session: AgentSession): List<CloudDestination> {
-    val permissions = session.permissions.value
-    return listOfNotNull(
-        CloudDestination.Private.takeIf { permissions.allows(Permission.PROVIDERS_OWN) },
-        CloudDestination.Team.takeIf { permissions.allows(Permission.PROVIDERS_MANAGE) },
-    )
+internal fun destinations(session: AgentSession): List<CloudDestination> = destinations(session.permissions.value)
+
+private fun destinations(permissions: ServerPermissions): List<CloudDestination> = listOfNotNull(
+    CloudDestination.Private.takeIf { permissions.allows(Permission.PROVIDERS_OWN) },
+    CloudDestination.Team.takeIf { permissions.allows(Permission.PROVIDERS_MANAGE) },
+)
+
+/** [destinations] as the permissions are read, and again as they change. */
+@Composable
+internal fun rememberDestinations(session: AgentSession): List<CloudDestination> {
+    val permissions by session.permissions.collectAsStateWithLifecycle()
+    return remember(permissions) { destinations(permissions) }
 }
 
 /** What a sign-in and a credential are kept in: the link's choice where it is allowed, else the first allowed. */
@@ -189,13 +203,26 @@ private fun CloudProvidersPage(graph: AppGraph, nav: NavHostController, connecti
     }
     val state by source.connections.collectAsStateWithLifecycle()
     val capabilities by source.capabilities.collectAsStateWithLifecycle()
-    val canAdd = destinations(session).isNotEmpty()
+    val allowed = rememberDestinations(session)
+    val canAdd = allowed.isNotEmpty()
     var choosing by rememberSaveable { mutableStateOf(choose) }
-    CloudProvidersScreen(state, canAdd = canAdd, onAdd = { choosing = true }, onRetry = source::retry, onBack = { nav.popBackStack() })
+    // What each connection's accounts have left: read as the list is, then every minute while it shows (desktop's usage store).
+    var usage by remember { mutableStateOf<Map<String, CloudAccountUsage>>(emptyMap()) }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    val connections = (state as? CloudProvidersSource.State.Loaded)?.connections
+    LaunchedEffect(connections) {
+        connections ?: return@LaunchedEffect
+        while (true) {
+            usage = usage + CloudAccountUsage.readAll(session.client, connections)
+            now = System.currentTimeMillis()
+            delay(USAGE_REFRESH_MILLIS)
+        }
+    }
+    CloudProvidersScreen(state, canAdd = canAdd, onAdd = { choosing = true }, onRetry = source::retry, onBack = { nav.popBackStack() }, usage = usage, allowed = allowed, now = now)
     if (choosing) {
         CloudAddChooser(
             capabilities = capabilities,
-            custom = CloudDestination.Team in destinations(session),
+            custom = CloudDestination.Team in allowed,
             onPick = { flow ->
                 choosing = false
                 when (flow) {
@@ -211,11 +238,17 @@ private fun CloudProvidersPage(graph: AppGraph, nav: NavHostController, connecti
     }
 }
 
+private const val USAGE_REFRESH_MILLIS = 60_000L
+
 /**
- * The connections a conversation can run on, as iOS lists them: Included
- * (Happy (free)), then Team, then My account; each with its vendors and how
- * many credentials it holds, and those it shows, Off or Needs attention
- * where they don't serve. Add below, where the person may add any.
+ * Settings › Inference on Happy Cloud, as desktop's cloud accounts read
+ * (HappyAgentCloudAccounts): two groups, Team (every agent on the team uses
+ * these) and Personal (only the reader's), each with one table per vendor:
+ * the vendor's mark and name with what its pool's tightest window has left,
+ * then every account, "Steve · Max · Sign-in", and what is left of each of
+ * its windows and when it resets, or that it is signed out or paused. Read
+ * only: nothing here moves, orders or edits an account. Add below, where
+ * the person may add any. Happy (free) is no group of its own.
  */
 @Composable
 internal fun CloudProvidersScreen(
@@ -224,6 +257,11 @@ internal fun CloudProvidersScreen(
     onAdd: () -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    /** Each connection's accounts as their vendors last reported them, by connection ID. */
+    usage: Map<String, CloudAccountUsage> = emptyMap(),
+    /** Where the person may keep accounts: a group they may add to shows while it is empty. */
+    allowed: List<CloudDestination> = CloudDestination.entries,
+    now: Long = System.currentTimeMillis(),
 ) {
     Screen(header = { StackHeader(stringResource(R.string.cloud_providers_title), onBack) }) {
         ItemList(modifier = Modifier.testTag(CloudProvidersTags.LIST)) {
@@ -238,11 +276,19 @@ internal fun CloudProvidersScreen(
                     )
                 }
                 is CloudProvidersSource.State.Loaded -> {
-                    val (included, rest) = state.connections.partition { it.included }
-                    val (mine, team) = rest.partition { it.private }
-                    ConnectionGroup(stringResource(R.string.cloud_providers_included), included)
-                    ConnectionGroup(stringResource(R.string.cloud_providers_team), team)
-                    ConnectionGroup(stringResource(R.string.cloud_providers_mine), mine)
+                    val (personal, team) = state.connections.filter { !it.included }.partition { it.private }
+                    if (team.isNotEmpty() || CloudDestination.Team in allowed) {
+                        AccountGroup(
+                            CloudProvidersTags.TEAM, stringResource(R.string.cloud_accounts_team), stringResource(R.string.cloud_accounts_team_meta),
+                            stringResource(R.string.cloud_accounts_team_empty), team, usage, now,
+                        )
+                    }
+                    if (personal.isNotEmpty() || CloudDestination.Private in allowed) {
+                        AccountGroup(
+                            CloudProvidersTags.PERSONAL, stringResource(R.string.cloud_accounts_personal), stringResource(R.string.cloud_accounts_personal_meta),
+                            stringResource(R.string.cloud_accounts_personal_empty), personal, usage, now,
+                        )
+                    }
                 }
             }
             if (canAdd) {
@@ -260,36 +306,187 @@ internal fun CloudProvidersScreen(
     }
 }
 
+/** One vendor's accounts in a group: [connection] holds them, [name] says whose they are. */
+private data class AccountSection(val connection: CloudConnection, val vendor: String, val name: String, val credentials: List<com.slopus.happy.agent.CloudCredential>)
+
+/** A group's header says whose it is and what it holds; under it a table per vendor, or why there is none. */
 @Composable
-private fun ConnectionGroup(title: String, connections: List<CloudConnection>) {
-    ItemGroup(title = title) {
-        if (connections.isEmpty()) {
-            Item(title = stringResource(R.string.cloud_providers_empty), titleColor = HappyTheme.colors.textSecondary, showChevron = false)
-        }
-        for (connection in connections) {
-            Item(
-                title = connectionName(connection),
-                subtitle = connection.vendors.joinToString(" · ", transform = ::vendorName).ifEmpty { null },
-                detail = if (connection.included) null else pluralStringResource(R.plurals.cloud_providers_credentials, connection.credentialCount, connection.credentialCount),
-                enabled = connection.enabled,
-                showChevron = false,
-                modifier = Modifier.testTag(CloudProvidersTags.connection(connection.id)),
-            )
-            for (credential in connection.credentials) {
-                val off = !credential.enabled
-                Item(
-                    title = credential.label?.takeIf { it.isNotBlank() } ?: vendorName(credential.vendor),
-                    detail = when {
-                        credential.needsAttention -> stringResource(R.string.cloud_providers_attention)
-                        off -> stringResource(R.string.cloud_providers_off)
-                        else -> null
-                    },
-                    detailColor = if (credential.needsAttention) HappyTheme.colors.textDestructive else HappyTheme.colors.textSecondary,
-                    showChevron = false,
-                )
-            }
+private fun AccountGroup(tag: String, title: String, whose: String, empty: String, connections: List<CloudConnection>, usage: Map<String, CloudAccountUsage>, now: Long) {
+    val credentials = connections.flatMap { it.credentials }
+    val count = connections.sumOf { it.credentialCount }
+    val signedOut = credentials.count { it.needsAttention }
+    val paused = credentials.count { !it.needsAttention && (!it.enabled || it.state == "disabled") }
+    val meta = listOfNotNull(
+        whose,
+        count.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.cloud_accounts_count, it, it) },
+        signedOut.takeIf { it > 0 }?.let { stringResource(R.string.cloud_accounts_signed_out_count, it) },
+        paused.takeIf { it > 0 }?.let { stringResource(R.string.cloud_accounts_paused_count, it) },
+    ).joinToString(" · ")
+    // A named connection made before groups went away keeps its name before its vendor's.
+    val sections = connections.flatMap { connection ->
+        val named = connection.id != CloudConnection.PRIVATE && connection.id !in connection.vendors && connection.name.isNotBlank() && connection.credentials.map { it.vendor }.distinct().size > 1
+        connection.credentials.groupBy { it.vendor }.map { (vendor, own) ->
+            AccountSection(connection, vendor, if (named) "${connection.name} · ${vendorName(vendor)}" else vendorName(vendor), own)
         }
     }
+    val hidden = connections.filter { !it.credentialsListed && it.credentialCount > 0 }
+    ItemGroup(modifier = Modifier.testTag(tag), title = title, footer = meta) {
+        if (sections.isEmpty() && hidden.isEmpty()) {
+            Item(title = empty, titleColor = HappyTheme.colors.textSecondary, showChevron = false, titleLines = 3)
+        }
+        sections.forEachIndexed { index, section ->
+            if (index > 0) AccountDivider()
+            VendorSection(section, usage[section.connection.id], now)
+        }
+        for (connection in hidden) {
+            if (sections.isNotEmpty() || connection != hidden.first()) AccountDivider()
+            Item(
+                title = connectionName(connection),
+                subtitle = stringResource(R.string.cloud_accounts_hidden),
+                subtitleLines = 3,
+                icon = { ProviderIcon(vendorIcon(connection.vendors.firstOrNull().orEmpty()), size = CloudAccountsSpec.mark) },
+                showChevron = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AccountDivider() {
+    androidx.compose.foundation.layout.Box(
+        Modifier.padding(start = CloudAccountsSpec.padding).fillMaxWidth().height(com.slopus.happy.ui.components.hairline()).background(HappyTheme.colors.divider),
+    )
+}
+
+/** Desktop's account table on a phone: rows 16 in, a window's line under its account's name. */
+internal object CloudAccountsSpec {
+    val padding = 16.dp
+    val mark = 20.dp
+    val ring = 14.dp
+    val rowGap = 12.dp
+    val windowLabel = 64.dp
+    val vendor = happyTextStyle(fontSize = 16, lineHeight = 24, letterSpacing = 0.15f, weight = FontWeight.SemiBold)
+    val name = happyTextStyle(fontSize = 15, lineHeight = 20, weight = FontWeight.Medium)
+    val line = happyTextStyle(fontSize = 13, lineHeight = 18)
+}
+
+/** The vendor's mark and name and its pool's dial, then each account. */
+@Composable
+private fun VendorSection(section: AccountSection, usage: CloudAccountUsage?, now: Long) {
+    val colors = HappyTheme.colors
+    val reads = usage?.accounts.orEmpty().associateBy { it.id }
+    // Every window's name one column as wide as the widest, so the resets line up as desktop's table does.
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val labels = CloudAccountUsage.WINDOWS.map { stringResource(windowLabel(it)) }
+    val labelWidth = with(androidx.compose.ui.platform.LocalDensity.current) {
+        maxOf(CloudAccountsSpec.windowLabel, labels.maxOf { measurer.measure(it, CloudAccountsSpec.line).size.width }.toDp())
+    }
+    // The pool is the connection's: it stands for this vendor only where the connection holds no other.
+    val pool = usage?.pool?.takeIf { section.connection.credentials.all { it.vendor == section.vendor } && it.windows.isNotEmpty() }
+    Column(
+        Modifier.fillMaxWidth().padding(CloudAccountsSpec.padding).testTag(CloudProvidersTags.section(section.connection.id, section.vendor)),
+        verticalArrangement = Arrangement.spacedBy(CloudAccountsSpec.rowGap),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ProviderIcon(vendorIcon(section.vendor), size = CloudAccountsSpec.mark)
+            Text(section.name, style = CloudAccountsSpec.vendor, color = colors.text, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            pool?.let { Gauge(it.left, stringResource(R.string.usage_left, it.left)) }
+        }
+        if (pool != null && pool.accounts >= 2) {
+            Text(pluralStringResource(R.plurals.cloud_accounts_average, pool.accounts, pool.accounts), style = CloudAccountsSpec.line, color = colors.textSecondary)
+        }
+        for (credential in section.credentials) AccountRow(credential, reads[credential.id], now, labelWidth)
+    }
+}
+
+/** "Steve", "Max · Sign-in", then each window: "Weekly  resets Fri 9:00 AM  53% left ◔"; or that it is signed out or paused. */
+@Composable
+private fun AccountRow(credential: com.slopus.happy.agent.CloudCredential, read: CloudAccountUsage.Account?, now: Long, labelWidth: androidx.compose.ui.unit.Dp) {
+    val colors = HappyTheme.colors
+    val name = CloudAccountUsage.accountName(credential.label ?: read?.label.orEmpty(), credential.vendor) ?: stringResource(R.string.cloud_accounts_unlabeled)
+    val auth = stringResource(
+        when (credential.kind) {
+            "api_key" -> R.string.cloud_accounts_api_key
+            "aws_keys" -> R.string.cloud_accounts_aws_keys
+            "oauth_token" -> R.string.cloud_providers_setup_token
+            else -> R.string.cloud_accounts_sign_in
+        },
+    )
+    val sub = listOfNotNull(read?.plan?.let(CloudAccountUsage::planName), auth).joinToString(" · ")
+    val signedOut = credential.needsAttention
+    val paused = !signedOut && (!credential.enabled || credential.state == "disabled")
+    Column(
+        Modifier.fillMaxWidth().testTag(CloudProvidersTags.account(credential.id)).alpha(if (paused) 0.6f else 1f),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(name, style = CloudAccountsSpec.name, color = colors.text, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                Text(sub, style = CloudAccountsSpec.line, color = colors.textSecondary, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            }
+            when {
+                signedOut -> Text(stringResource(R.string.conversation_usage_signed_out), style = CloudAccountsSpec.line, color = colors.textDestructive)
+                paused -> Text(stringResource(R.string.cloud_accounts_paused), style = CloudAccountsSpec.line, color = colors.textSecondary)
+            }
+        }
+        if (!signedOut && !paused) {
+            val windows = CloudAccountUsage.WINDOWS.mapNotNull { id -> read?.window(id) }
+            for (window in windows) WindowLine(window, now, labelWidth)
+        }
+    }
+}
+
+/** One window of an account: its name, when it starts over, and what is left. */
+@Composable
+private fun WindowLine(window: CloudAccountUsage.Window, now: Long, labelWidth: androidx.compose.ui.unit.Dp) {
+    val colors = HappyTheme.colors
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            stringResource(windowLabel(window.id)),
+            style = CloudAccountsSpec.line,
+            color = colors.text,
+            modifier = Modifier.width(labelWidth),
+        )
+        Text(
+            window.resetsAt?.let { stringResource(R.string.agent_input_usage_popup_resets, com.slopus.happy.ui.conversation.dayTime(it, now)) }
+                ?: stringResource(R.string.cloud_accounts_resetting),
+            style = CloudAccountsSpec.line,
+            color = colors.textSecondary,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Gauge(window.left, stringResource(R.string.usage_left, window.left))
+    }
+}
+
+private fun windowLabel(id: String) = when (id) {
+    CloudAccountUsage.WEEKLY -> R.string.cloud_accounts_window_weekly
+    CloudAccountUsage.SESSION -> R.string.cloud_accounts_window_session
+    CloudAccountUsage.FABLE_WEEKLY -> R.string.cloud_accounts_window_fable
+    else -> R.string.cloud_accounts_window_monthly
+}
+
+/** What is left in words and a ring that drains, toned as the picker's. */
+@Composable
+private fun Gauge(left: Int, text: String) {
+    val tone = com.slopus.happy.conversation.AccountUsage.tone(left, false)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text,
+            style = CloudAccountsSpec.line,
+            color = if (tone == com.slopus.happy.conversation.AccountUsage.Tone.Critical) HappyTheme.colors.textDestructive else HappyTheme.colors.textSecondary,
+        )
+        com.slopus.happy.ui.conversation.UsageRing(left, tone, diameter = CloudAccountsSpec.ring, tagged = false)
+    }
+}
+
+/** A credential vendor's mark. */
+internal fun vendorIcon(vendor: String): ProviderIconKind = when (vendor) {
+    CloudProviders.CODEX, CloudProviders.OPENAI -> ProviderIconKind.Codex
+    CloudProviders.CLAUDE_CODE, CloudProviders.ANTHROPIC -> ProviderIconKind.Claude
+    CloudProviders.GROK -> ProviderIconKind.Grok
+    else -> ProviderIconKind.Generic
 }
 
 /** A connection's name as the apps agree to say it: Happy (free), My account, else its own. */
@@ -358,33 +555,39 @@ internal fun CloudAddChooser(capabilities: CloudCapabilities?, onPick: (CloudPro
     var opened by rememberSaveable { mutableStateOf<ProviderFamily.Kind?>(null) }
     val family = families.firstOrNull { it.kind == opened }
     androidx.compose.material3.ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet, containerColor = colors.surface) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
-            if (family == null) {
-                ChooserTitle(stringResource(R.string.cloud_families_title), onBack = null)
-                for (each in families) {
-                    val two = each.ways.size > 1
-                    Item(
-                        title = familyName(each.kind),
-                        subtitle = familyWays(each),
-                        icon = { FamilyMark(each.kind) },
-                        showChevron = two,
-                        onClick = { if (two) opened = each.kind else pick(each.ways.single()) },
-                        modifier = Modifier.testTag(CloudProvidersTags.family(each.kind)),
-                    )
-                }
-            } else {
-                androidx.activity.compose.BackHandler { opened = null }
-                ChooserTitle(familyName(family.kind), onBack = { opened = null })
-                for (way in family.ways) {
-                    val (title, detail) = wayWords(way)
-                    Item(
-                        title = title,
-                        subtitle = detail,
-                        showChevron = false,
-                        onClick = { pick(way) },
-                        modifier = Modifier.testTag(CloudProvidersTags.way(way)),
-                    )
-                }
+        CloudAddChooserPage(families, family, onOpen = { opened = it }, onPick = ::pick)
+    }
+}
+
+/** The chooser sheet's page: the families, or the ways of the one [family] opened. */
+@Composable
+internal fun CloudAddChooserPage(families: List<ProviderFamily>, family: ProviderFamily?, onOpen: (ProviderFamily.Kind?) -> Unit, onPick: (CloudProviderFlow) -> Unit) {
+    Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
+        if (family == null) {
+            ChooserTitle(stringResource(R.string.cloud_families_title), onBack = null)
+            for (each in families) {
+                val two = each.ways.size > 1
+                Item(
+                    title = familyName(each.kind),
+                    subtitle = familyWays(each),
+                    icon = { FamilyMark(each.kind) },
+                    showChevron = two,
+                    onClick = { if (two) onOpen(each.kind) else onPick(each.ways.single()) },
+                    modifier = Modifier.testTag(CloudProvidersTags.family(each.kind)),
+                )
+            }
+        } else {
+            androidx.activity.compose.BackHandler { onOpen(null) }
+            ChooserTitle(familyName(family.kind), onBack = { onOpen(null) })
+            for (way in family.ways) {
+                val (title, detail) = wayWords(way)
+                Item(
+                    title = title,
+                    subtitle = detail,
+                    showChevron = false,
+                    onClick = { onPick(way) },
+                    modifier = Modifier.testTag(CloudProvidersTags.way(way)),
+                )
             }
         }
     }
@@ -406,13 +609,16 @@ private fun ChooserTitle(title: String, onBack: (() -> Unit)?) {
     }
 }
 
-/** ChatGPT's and Claude's own marks on a tile; Grok and Custom a glyph (iOS's ProviderChooser.mark). */
+/**
+ * ChatGPT's, Claude's and Grok's own marks on a tile, desktop's vectors at
+ * one size; Custom a glyph (iOS's ProviderChooser.mark).
+ */
 @Composable
 private fun FamilyMark(kind: ProviderFamily.Kind) {
     when (kind) {
-        ProviderFamily.Kind.ChatGpt -> MarkTile(R.drawable.icon_gpt, SettingsTiles.green)
-        ProviderFamily.Kind.Claude -> MarkTile(R.drawable.icon_claude, SettingsTiles.orange)
-        ProviderFamily.Kind.Grok -> SettingsTile(com.slopus.happy.ui.components.Ionicon.FlashOutline, SettingsTiles.gray)
+        ProviderFamily.Kind.ChatGpt -> MarkTile(R.drawable.ai_mark_openai, SettingsTiles.green)
+        ProviderFamily.Kind.Claude -> MarkTile(R.drawable.ai_mark_claude, SettingsTiles.orange)
+        ProviderFamily.Kind.Grok -> MarkTile(R.drawable.ai_mark_grok, SettingsTiles.gray)
         ProviderFamily.Kind.Custom -> SettingsTile(com.slopus.happy.ui.components.Ionicon.CodeSlashOutline, SettingsTiles.blue)
     }
 }
@@ -793,15 +999,29 @@ private fun CloudCustomPage(graph: AppGraph, nav: NavHostController, connectionI
         },
         onRetry = { phase = SecretPhase.Editing },
         onBack = { nav.popBackStack() },
+        readModels = { baseUrl, apiKey -> CloudProviders.endpointModels(session.client, baseUrl, apiKey) },
     )
 }
 
+/** The endpoint's own list as the form shows it. */
+internal sealed interface ModelsPhase {
+    data object Idle : ModelsPhase
+    data object Loading : ModelsPhase
+    data class Listed(val models: List<EndpointModel>) : ModelsPhase
+    /** Why there is no list: the server's sentence, or null for ours. */
+    data class Refused(val message: String?) : ModelsPhase
+}
+
 /**
- * The team's own endpoint in one form: its name, the ID its models are
- * named by (suggested from the name until edited), an https base URL, its
- * model IDs and its key. What the server would refuse is said under its
- * field before anything is sent; the server's own refusal ends the form
- * with Try again, which brings it back as it was but for the key.
+ * The team's own endpoint in one form: its name, the ID that names it in
+ * Happy only (suggested from the name until edited), an https base URL,
+ * its key, and the names of its models, sent exactly as typed. Once the
+ * address and key are in, the endpoint's own list is read ([readModels], as
+ * either field is left, or with Load models; never each keystroke) to pick
+ * one or more from; a list that can't be read says why and typing stays.
+ * What the server would refuse is said under its field before anything is
+ * sent; the server's own refusal ends the form with Try again, which brings
+ * it back as it was but for the key.
  */
 @Composable
 internal fun CloudCustomScreen(
@@ -809,64 +1029,174 @@ internal fun CloudCustomScreen(
     onSubmit: (CustomProvider) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    readModels: (suspend (baseUrl: String, apiKey: String) -> EndpointModelList)? = null,
 ) {
     var name by rememberSaveable { mutableStateOf("") }
     var id by rememberSaveable { mutableStateOf("") }
     var idEdited by rememberSaveable { mutableStateOf(false) }
     var baseUrl by rememberSaveable { mutableStateOf("") }
     var models by rememberSaveable { mutableStateOf("") }
+    var picked by rememberSaveable { mutableStateOf(listOf<String>()) }
     // Held only while the page is up; never saved with its state.
     var apiKey by remember { mutableStateOf("") }
     var shown by remember { mutableStateOf<CustomProvider.Problem?>(null) }
-    val draft = CustomProvider(name, if (idEdited) id else CustomProvider.idFor(name), baseUrl, models, apiKey)
+    var listing by remember { mutableStateOf<ModelsPhase>(ModelsPhase.Idle) }
+    var readWith by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val scope = rememberCoroutineScope()
+    val listed = (listing as? ModelsPhase.Listed)?.models.orEmpty()
+    val draft = CustomProvider(
+        name, if (idEdited) id else CustomProvider.idFor(name), baseUrl, models, apiKey,
+        picked = picked.map { pick -> listed.firstOrNull { it.id == pick } ?: EndpointModel(pick) },
+    )
     val busy = phase == SecretPhase.Checking || phase == SecretPhase.Done
+    val readable = readModels != null && CustomProvider.isAddress(baseUrl) && apiKey.isNotBlank()
     fun submit() {
         shown = draft.problem()
         if (shown == null && !busy) onSubmit(draft)
+    }
+    fun read(again: Boolean) {
+        val reader = readModels ?: return
+        val asked = baseUrl.trim() to apiKey.trim()
+        if (!readable || busy || listing == ModelsPhase.Loading || (!again && asked == readWith)) return
+        readWith = asked
+        listing = ModelsPhase.Loading
+        scope.launch {
+            listing = try {
+                when (val list = reader(asked.first, asked.second)) {
+                    is EndpointModelList.Models -> {
+                        // A pick the endpoint no longer lists goes.
+                        picked = picked.filter { pick -> list.models.any { it.id == pick } }
+                        if (list.models.isEmpty()) ModelsPhase.Refused(null) else ModelsPhase.Listed(list.models)
+                    }
+                    is EndpointModelList.Refused -> ModelsPhase.Refused(list.message)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CloudProviderException) {
+                ModelsPhase.Refused(e.message)
+            } catch (_: Exception) {
+                ModelsPhase.Refused(null)
+            }
+        }
     }
     Screen(header = { StackHeader(stringResource(R.string.cloud_custom_add), onBack) }, avoidKeyboard = true) {
         ItemList {
             when (phase) {
                 SecretPhase.Done -> Outcome(stringResource(R.string.cloud_custom_done), null, null)
                 is SecretPhase.Failed -> Outcome(stringResource(R.string.cloud_custom_failed), phase.message ?: stringResource(R.string.cloud_failed), onRetry)
-                else -> ItemGroup(footer = stringResource(R.string.cloud_custom_footer)) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        CustomField(
-                            CustomProvider.Problem.Name, stringResource(R.string.cloud_custom_name), name, { name = it }, "Acme vLLM",
-                            error = R.string.cloud_custom_name_error, shown = shown, enabled = !busy,
-                            keyboard = KeyboardOptions(capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Words, imeAction = ImeAction.Next),
-                        )
-                        CustomField(
-                            CustomProvider.Problem.Id, stringResource(R.string.cloud_custom_id), draft.id, { id = it.lowercase(); idEdited = true }, "acme",
-                            error = R.string.cloud_custom_id_error, shown = shown, enabled = !busy, help = stringResource(R.string.cloud_custom_id_help),
-                            keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next, autoCorrectEnabled = false),
-                        )
-                        CustomField(
-                            CustomProvider.Problem.BaseUrl, stringResource(R.string.cloud_custom_base_url), baseUrl, { baseUrl = it }, "https://llm.example.com/v1",
-                            error = R.string.cloud_custom_base_url_error, shown = shown, enabled = !busy,
-                            keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next, autoCorrectEnabled = false),
-                        )
-                        CustomField(
-                            CustomProvider.Problem.Models, stringResource(R.string.cloud_custom_models), models, { models = it }, "llama-4-70b, qwen-3",
-                            error = R.string.cloud_custom_models_error, shown = shown, enabled = !busy, help = stringResource(R.string.cloud_custom_models_help),
-                            keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next, autoCorrectEnabled = false),
-                        )
-                        CustomField(
-                            CustomProvider.Problem.ApiKey, stringResource(R.string.cloud_providers_key), apiKey, { apiKey = it }, stringResource(R.string.cloud_providers_key),
-                            error = R.string.cloud_custom_key_error, shown = shown, enabled = !busy, hidden = true,
-                            keyboard = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done, autoCorrectEnabled = false),
-                            onDone = ::submit,
-                        )
-                        RoundButton(
-                            title = stringResource(R.string.cloud_providers_add),
-                            onClick = ::submit,
-                            enabled = name.isNotBlank() && baseUrl.isNotBlank() && models.isNotBlank() && apiKey.isNotBlank(),
-                            loading = phase == SecretPhase.Checking,
-                            loadingTitle = stringResource(R.string.cloud_providers_checking),
-                            modifier = Modifier.fillMaxWidth().testTag(CloudProvidersTags.SUBMIT),
+                else -> {
+                    ItemGroup {
+                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            CustomField(
+                                CustomProvider.Problem.Name, stringResource(R.string.cloud_custom_name), name, { name = it }, "River AI",
+                                error = R.string.cloud_custom_name_error, shown = shown, enabled = !busy,
+                                keyboard = KeyboardOptions(capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Words, imeAction = ImeAction.Next),
+                            )
+                            CustomField(
+                                CustomProvider.Problem.Id, stringResource(R.string.cloud_custom_id), draft.id, { id = it.lowercase(); idEdited = true }, "river-ai",
+                                error = R.string.cloud_custom_id_error, shown = shown, enabled = !busy, help = stringResource(R.string.cloud_custom_id_help),
+                                keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next, autoCorrectEnabled = false),
+                            )
+                            CustomField(
+                                CustomProvider.Problem.BaseUrl, stringResource(R.string.cloud_custom_base_url), baseUrl, { baseUrl = it }, "https://api.example.com/v1",
+                                error = R.string.cloud_custom_base_url_error, shown = shown, enabled = !busy,
+                                keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next, autoCorrectEnabled = false),
+                                onLeave = { read(again = false) },
+                            )
+                            CustomField(
+                                CustomProvider.Problem.ApiKey, stringResource(R.string.cloud_providers_key), apiKey, { apiKey = it }, stringResource(R.string.cloud_providers_key),
+                                error = R.string.cloud_custom_key_error, shown = shown, enabled = !busy, hidden = true,
+                                keyboard = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next, autoCorrectEnabled = false),
+                                onLeave = { read(again = false) },
+                            )
+                            CustomField(
+                                CustomProvider.Problem.Models, stringResource(R.string.cloud_custom_models), models, { models = it }, "moonshotai/Kimi-K3.1-Pro",
+                                error = R.string.cloud_custom_models_error, shown = shown, enabled = !busy, help = stringResource(R.string.cloud_custom_models_help),
+                                keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done, autoCorrectEnabled = false),
+                                onDone = ::submit,
+                            )
+                        }
+                    }
+                    if (readModels != null) {
+                        EndpointModels(
+                            listing = listing, picked = picked, enabled = readable && !busy,
+                            onLoad = { read(again = true) },
+                            onToggle = { pick -> picked = if (pick in picked) picked - pick else picked + pick },
                         )
                     }
+                    ItemGroup(footer = stringResource(R.string.cloud_custom_footer)) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                            RoundButton(
+                                title = stringResource(R.string.cloud_providers_add),
+                                onClick = ::submit,
+                                enabled = name.isNotBlank() && baseUrl.isNotBlank() && (models.isNotBlank() || picked.isNotEmpty()) && apiKey.isNotBlank(),
+                                loading = phase == SecretPhase.Checking,
+                                loadingTitle = stringResource(R.string.cloud_providers_checking),
+                                modifier = Modifier.fillMaxWidth().testTag(CloudProvidersTags.SUBMIT),
+                            )
+                        }
+                    }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * "Models on the endpoint": Load models (its spinner while reading), then
+ * each model the endpoint lists by the exact name it is sent as, checked
+ * once picked, with its window when the endpoint says; or why there is none.
+ */
+@Composable
+private fun EndpointModels(listing: ModelsPhase, picked: List<String>, enabled: Boolean, onLoad: () -> Unit, onToggle: (String) -> Unit) {
+    val colors = HappyTheme.colors
+    val small = happyTextStyle(fontSize = 13, lineHeight = 18)
+    ItemGroup(title = stringResource(R.string.cloud_custom_endpoint_models), footer = stringResource(R.string.cloud_custom_pick_help)) {
+        Column(Modifier.fillMaxWidth()) {
+            val loading = listing == ModelsPhase.Loading
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = enabled && !loading, role = Role.Button, onClick = onLoad)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .testTag(CloudProvidersTags.LOAD_MODELS),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    stringResource(if (loading) R.string.cloud_custom_loading_models else R.string.cloud_custom_load_models),
+                    style = happyTextStyle(fontSize = 16, lineHeight = 22),
+                    color = if (enabled && !loading) colors.textLink else colors.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (loading) androidx.compose.material3.CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.textSecondary)
+            }
+            when (listing) {
+                is ModelsPhase.Refused -> Text(
+                    listing.message ?: stringResource(R.string.cloud_custom_no_models), style = small, color = colors.textDestructive,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).testTag(CloudProvidersTags.MODELS_REFUSED),
+                )
+                is ModelsPhase.Listed -> for (model in listing.models) {
+                    val checked = model.id in picked
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(role = Role.Checkbox) { onToggle(model.id) }
+                            .semantics { selected = checked }
+                            .padding(horizontal = 16.dp, vertical = 11.dp)
+                            .testTag(CloudProvidersTags.model(model.id)),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(model.id, style = happyTextStyle(fontSize = 16, lineHeight = 22), color = colors.text, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                            model.contextWindow?.let {
+                                Text(stringResource(R.string.cloud_custom_context, java.text.NumberFormat.getIntegerInstance().format(it)), style = small, color = colors.textSecondary)
+                            }
+                        }
+                        if (checked) com.slopus.happy.ui.components.Icon(com.slopus.happy.ui.components.Ionicon.Checkmark, 20.dp, colors.textLink)
+                    }
+                }
+                else -> Unit
             }
         }
     }
@@ -887,8 +1217,11 @@ private fun CustomField(
     help: String? = null,
     hidden: Boolean = false,
     onDone: (() -> Unit)? = null,
+    /** Told as focus leaves it: the endpoint's models are read then, not on each keystroke. */
+    onLeave: (() -> Unit)? = null,
 ) {
     val colors = HappyTheme.colors
+    var focused by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(label, style = happyTextStyle(fontSize = 13, lineHeight = 18), color = colors.textSecondary)
         HappyTextField(
@@ -904,7 +1237,12 @@ private fun CustomField(
             visualTransformation = if (hidden) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
             keyboardOptions = keyboard,
             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { onDone?.invoke() }),
-            modifier = Modifier.testTag(CloudProvidersTags.customField(field)),
+            modifier = Modifier
+                .onFocusChanged { state ->
+                    if (focused && !state.hasFocus) onLeave?.invoke()
+                    focused = state.hasFocus
+                }
+                .testTag(CloudProvidersTags.customField(field)),
         )
         if (shown == field) {
             Text(stringResource(error), style = happyTextStyle(fontSize = 13, lineHeight = 18), color = colors.textDestructive, modifier = Modifier.testTag(CloudProvidersTags.customError(field)))

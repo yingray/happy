@@ -3,6 +3,7 @@ package com.slopus.happy.feed
 import androidx.compose.runtime.Immutable
 import com.slopus.happy.agent.AgentApiException
 import com.slopus.happy.agent.AgentCatalog
+import com.slopus.happy.agent.SurfaceType
 import com.slopus.happy.agent.TeamUser
 import com.slopus.happy.agent.AgentClient
 import com.slopus.happy.agent.decode
@@ -27,16 +28,17 @@ enum class FeedSubjectKind {
     Task, Bot, Artifact, Document, TodoList, Calendar, Surface;
 
     companion object {
-        fun of(subject: String, surfaceType: String? = null): FeedSubjectKind? = when (subject) {
+        /** [artifactType] names a todo list, document or calendar artifact's kind apart from other artifacts'. */
+        fun of(subject: String, artifactType: String? = null): FeedSubjectKind? = when (subject) {
             "task" -> Task
             "bot" -> Bot
-            "artifact" -> Artifact
-            "surface" -> when (surfaceType) {
+            "artifact" -> when (artifactType) {
                 "todo" -> TodoList
-                "document" -> Document
+                "rich_document" -> Document
                 "calendar" -> Calendar
-                else -> Surface
+                else -> Artifact
             }
+            "surface" -> Surface
             else -> null
         }
     }
@@ -132,8 +134,8 @@ class FeedLookups(
     private val scope: CoroutineScope,
     /** `GET /v0/artifacts/:id`'s artifact, a tombstone too. */
     private val readArtifact: suspend (String) -> JsonObject,
-    /** `GET /v0/surfaces/todo/:surfaceId/:todoId`'s todo. */
-    private val readTodo: suspend (surfaceId: String, todoId: String) -> JsonObject,
+    /** `GET /v0/artifacts/:artifactId/todos/:todoId`'s todo: the list is the entry's artifact. */
+    private val readTodo: suspend (artifactId: String, todoId: String) -> JsonObject,
 ) {
     /** An artifact as a row shows it: its latest version's cover, summary and background too, where the computer has them. */
     @Immutable
@@ -163,7 +165,7 @@ class FeedLookups(
     @Immutable
     data class Found(
         val artifacts: Map<String, Artifact> = emptyMap(),
-        /** Todos' words by `surfaceId/todoId`. */
+        /** Todos' words by `artifactId/todoId`. */
         val todos: Map<String, String> = emptyMap(),
         /** Asked and not there: never shown. */
         val missing: Set<String> = emptySet(),
@@ -177,8 +179,9 @@ class FeedLookups(
     fun want(items: List<FeedItem>) {
         for (item in items) {
             when (item.subject.type) {
-                "artifact" -> ask("artifact:${item.subject.id}") { artifact(item.subject.id) }
-                "surface" -> {
+                "artifact" -> {
+                    ask("artifact:${item.subject.id}") { artifact(item.subject.id) }
+                    // A todo made in a todo list: its words are the row's line.
                     val todoId = item.latest?.todoId?.takeIf { item.latest.type == "todo.created" } ?: continue
                     ask("todo:${todoKey(item.subject.id, todoId)}") { todo(item.subject.id, todoId) }
                 }
@@ -215,23 +218,23 @@ class FeedLookups(
         foundState.update { it.copy(artifacts = it.artifacts + (id to read)) }
     }
 
-    private suspend fun todo(surfaceId: String, todoId: String) {
-        val text = readTodo(surfaceId, todoId)["text"].str ?: return
+    private suspend fun todo(artifactId: String, todoId: String) {
+        val text = readTodo(artifactId, todoId)["text"].str ?: return
         // A heading (`# Groceries`) reads as its label.
         val shown = if (text.startsWith("#")) text.trimStart('#').trim() else text
-        foundState.update { it.copy(todos = it.todos + (todoKey(surfaceId, todoId) to shown)) }
+        foundState.update { it.copy(todos = it.todos + (todoKey(artifactId, todoId) to shown)) }
     }
 
     companion object {
-        fun todoKey(surfaceId: String, todoId: String) = "$surfaceId/$todoId"
+        fun todoKey(artifactId: String, todoId: String) = "$artifactId/$todoId"
 
         /** Lookups through [client]. */
         fun of(scope: CoroutineScope, client: AgentClient, beforeNetwork: suspend () -> Unit = {}, readArtifact: suspend (String) -> JsonObject) = FeedLookups(
             scope,
             readArtifact = { beforeNetwork(); readArtifact(it) },
-            readTodo = { surfaceId, todoId ->
+            readTodo = { artifactId, todoId ->
                 beforeNetwork()
-                client.decode<JsonObject>("GET", "/v0/surfaces/todo/${AgentClient.escape(surfaceId)}/${AgentClient.escape(todoId)}")["todo"].obj ?: JsonObject(emptyMap())
+                client.decode<JsonObject>("GET", "/v0/artifacts/${AgentClient.escape(artifactId)}/todos/${AgentClient.escape(todoId)}")["todo"].obj ?: JsonObject(emptyMap())
             },
         )
     }
@@ -245,6 +248,9 @@ object FeedRows {
     /**
      * A row for each entry that can be shown, in their order. An entry
      * whose subject isn't held is left out, never shown with a stand-in.
+     * An artifact shows once, as its newest entry: [items] come newest
+     * cursor first, and an older entry for an artifact already shown is
+     * left out, as desktop's Feed does.
      */
     /**
      * [photo] is the person's own profile photo's ThumbHash, which their
@@ -256,7 +262,11 @@ object FeedRows {
         photo: String? = null, users: Map<String, TeamUser> = emptyMap(),
     ): List<FeedRow> {
         val owners = owners(catalog, photo, users)
-        return items.mapNotNull { row(it, unread(it), catalog, found, owners, personSeed, photo, users) }
+        val artifacts = HashSet<String>()
+        return items.mapNotNull { item ->
+            if (item.subject.type == "artifact" && !artifacts.add(item.subject.id)) return@mapNotNull null
+            row(item, unread(item), catalog, found, owners, personSeed, photo, users)
+        }
     }
 
     /**
@@ -340,19 +350,21 @@ object FeedRows {
                 val name = surface.string("name")
                 if (name.isNullOrEmpty()) return null
                 val type = surface.string("type").orEmpty()
+                // A chat, vault or system monitor isn't shown on the phone (desktop ce24ec454).
+                if (!SurfaceType.shown(type)) return null
                 title = name
-                kind = FeedSubjectKind.of("surface", type) ?: return null
+                kind = FeedSubjectKind.Surface
                 face = FeedFace.Tile(kind)
-                val latest = item.latest
-                if (latest?.type == "todo.created" && latest.todoId != null) detail = found.todos[FeedLookups.todoKey(id, latest.todoId)]
                 target = FeedTarget.Surface(id, type, name)
             }
             "artifact" -> {
                 val artifact = found.artifacts[id] ?: return null
                 if (artifact.title.isEmpty()) return null
                 title = artifact.title
-                kind = FeedSubjectKind.Artifact
+                kind = FeedSubjectKind.of("artifact", artifact.type) ?: FeedSubjectKind.Artifact
                 face = FeedFace.Tile(kind, artifact.type)
+                val latest = item.latest
+                if (latest?.type == "todo.created" && latest.todoId != null) detail = found.todos[FeedLookups.todoKey(id, latest.todoId)]
                 // A deleted one's versions are gone: it shows, and opens nothing.
                 target = if (artifact.deleted) null else FeedTarget.Artifact(ArtifactRef(id, artifact.latestVersion, artifact.type, artifact.title, followsLatest = true))
                 // A cover this phone can draw, or a summary, makes the row a post; a deleted one keeps the row.

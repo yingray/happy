@@ -142,13 +142,14 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
         // opened inside it has no link of its own.
         if opened == nil, vault == nil {
             let target = HappyLink.Target.reference(.init(kind: .artifact, id: artifact.id, version: artifact.pinned ? artifact.version : nil))
-            navigationItem.rightBarButtonItem = CopyLinkItem.make(target, instanceId: session.instanceId, identifier: "artifact-copy-link")
+            navigationItem.rightBarButtonItem = CopyLinkItem.make(target, in: session, identifier: "artifact-copy-link")
         }
         loading = Task { [weak self] in await self?.load() }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        Analytics.shared.artifactViewed(type: artifact.type)
         if app != nil, openButton == nil { presentApp() }
         // Back from another screen: what the server runs may have changed.
         if genUI != nil, !isFirstAppearance { readServed() }
@@ -166,6 +167,12 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
     private func load() async {
         let client = session.client
         let artifact = artifact
+        // A link that didn't say its type: a todo list or a document opens
+        // in its editor in this screen's place.
+        if opened == nil, vault == nil, artifact.type.isEmpty {
+            let type = await type()
+            if ArtifactSummary.collaborativeTypes.contains(type) { return becomeEditor(type) }
+        }
         do {
             let version: AgentWire.ArtifactVersion
             if let opened {
@@ -215,6 +222,16 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
         }
     }
 
+    private func becomeEditor(_ type: String) {
+        guard let navigationController, let index = navigationController.viewControllers.firstIndex(of: self) else { return }
+        var opened = artifact
+        opened.type = type
+        if opened.title.isEmpty { opened.title = title ?? "" }
+        var stack = navigationController.viewControllers
+        stack[index] = ArtifactScreens.make(session: session, artifact: opened)
+        navigationController.setViewControllers(stack, animated: false)
+    }
+
     /// The artifact's type, read from its object when what opened it didn't
     /// know (a link); empty when that can't be read.
     private func type() async -> String {
@@ -241,6 +258,7 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
         rows = snapshot.allRows
         known = snapshot.references
         known.instanceId = session.instanceId
+        known.server = HappyCloud.serverName(session.server)
         referencesChanged()
     }
 
@@ -287,6 +305,7 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
             return (text, ArtifactMarkdown.pictures(text))
         }.value
         documentPath = file.path
+        offerExport(file, media: media)
         let files = Dictionary(version.files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         for raw in prepared.1 where pictures[raw] == nil {
             let label = Strings.picture
@@ -314,6 +333,16 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
         await firstOf(sizes, within: Self.sizeWait)
         try Task.checkCancellation()
         await plan()
+    }
+
+    /// The shown file's Share, Save and Copy in the bar, beside its link,
+    /// as every file's bar has them.
+    private func offerExport(_ file: AgentWire.ArtifactVersion.File, media: ArtifactMedia) {
+        let key = ArtifactMedia.key(file.path)
+        let export = MediaExport.barItem(host: self, identifier: "artifact-export", offered: {
+            MediaExportAction.offered(mimeType: file.mimeType, name: file.path)
+        }) { await media.shareable(key) }
+        navigationItem.rightBarButtonItems = [export] + (navigationItem.rightBarButtonItems ?? []).filter { $0.accessibilityIdentifier != "artifact-export" }
     }
 
     /// Waits for `task`, no longer than `limit`.
@@ -364,7 +393,7 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
         let plan = await Task.detached(priority: .userInitiated) {
             // Its Happy links read as a message's, but keep the words they
             // were written with: only an empty `[]` reads as the live name.
-            let resolved = HappyReferences.markdown(text, instanceId: references.instanceId, keepingLabels: true, view: references.view)
+            let resolved = HappyReferences.markdown(text, instanceId: references.instanceId, server: references.server, keepingLabels: true, view: references.view)
             return Self.plan(resolved, id: id, key: key, syntax: syntax, document: MarkdownDocument(pictures: shown), references: references)
         }.value
         // Only the newest plan is drawn.
@@ -498,9 +527,15 @@ final class ArtifactViewController: UIViewController, ChatMediaProviding {
         let fromVault = vault != nil
         block.interaction.onAction = { [weak self, weak block] key, action in
             guard let self, let block else { return }
+            if case .plugin(let pluginId) = action, !fromVault {
+                return GenUIActionRunner.openPlugin(pluginId, key: key, card: .version(artifactId: artifactId, version: version.number), in: block, session: self.session,
+                                                    origin: version.origin, from: self)
+            }
             if GenUIActionRunner.run(action, session: self.session, from: self) { return }
+            if case .open(let link) = action { return self.open(link: link) }
             guard !fromVault else { return }
-            GenUIActionRunner.openForm(action, key: key, artifactId: artifactId, version: version.number, in: block, client: self.session.client, from: self)
+            let tracker = GenUIActionTracker.make(session: self.session, block: block, key: key, origin: version.origin)
+            GenUIActionRunner.openForm(action, key: key, card: .version(artifactId: artifactId, version: version.number), in: block, client: self.session.client, tracker: tracker, from: self)
         }
         scrollView.addSubview(block)
         // No conversation to send a `message` into here; a vault's version

@@ -200,9 +200,13 @@ fun VaultFileScreen(session: AgentSession, surfaceId: String, itemId: String, ve
                     Icon(Ionicon.ArrowUndoOutline, 24.dp, HappyTheme.colors.text, contentDescription = stringResource(R.string.vaults_restore_version))
                 }
             }
-            IconButton(onClick = { actions.share(entry, version) }, modifier = Modifier.testTag(VaultFileTags.SHARE)) {
-                Icon(Ionicon.ShareOutline, 24.dp, HappyTheme.colors.text, contentDescription = stringResource(R.string.vaults_share))
+            // Share, Save and Copy, as every file's bar has them; a folder or an app goes as its zip.
+            val export = remember(entry, version) {
+                com.slopus.happy.ui.conversation.FileExport("vault-${entry.id}-${version ?: entry.latestVersion ?: 0}", VaultDownloads.name(entry), VaultDownloads.mediaType(entry)) {
+                    actions.stage(entry, version)
+                }
             }
+            com.slopus.happy.ui.conversation.MediaExportButton(export, tag = VaultFileTags.SHARE)
             MoreMenu { close -> VaultItemMenuItems(entry, actions, close, inTrash = state.location?.inTrash == true) }
         }
     }
@@ -217,7 +221,7 @@ fun VaultFileScreen(session: AgentSession, surfaceId: String, itemId: String, ve
             title = title,
             actions = bar,
         )
-        else -> PlaceScaffold(title, onBack, VaultFileTags.SCREEN, subtitle = subtitle, actions = bar) {
+        else -> PlaceScaffold(title, onBack, VaultFileTags.SCREEN, subtitle = subtitle, actions = bar, solid = entry?.isArtifact == true) {
             when {
                 entry == null || body == VaultFileModel.Body.Reading -> when (body) {
                     is VaultFileModel.Body.Failed -> Failure(problemText(body.problem), model::retry)
@@ -256,7 +260,7 @@ private fun VaultApp(session: AgentSession, entry: VaultItem, number: Int, compu
         },
         computer = computer,
         agentStatus = status,
-        onOpenElsewhere = { url -> open(com.slopus.happy.ui.artifacts.BrowserRoute(session.connectionId, url)) },
+        onOpenElsewhere = { url -> com.slopus.happy.ui.artifacts.browserRoute(session.connectionId, url)?.let(open) },
     )
 }
 

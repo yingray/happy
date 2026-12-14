@@ -9,11 +9,17 @@ import com.slopus.happy.agent.HappyUrls
 // markdown, the one the chat renders. Pure Kotlin; rows parse off the main
 // thread and hand the blocks to Compose.
 
-enum class SpanStyle { Italic, Bold, Semibold, Code }
+enum class SpanStyle { Italic, Bold, Semibold, Code, Mention, OwnMention }
 
 /** [button]: a link whose title is exactly `button` (API.md, "Buttons"); only a Happy link is ever shown as one. */
 @Immutable
-data class MarkdownSpan(val styles: Set<SpanStyle>, val text: String, val url: String? = null, val button: Boolean = false)
+data class MarkdownSpan(
+    val styles: Set<SpanStyle>,
+    val text: String,
+    val url: String? = null,
+    val button: Boolean = false,
+    val math: MessageMath? = null,
+)
 
 @Immutable
 sealed interface MarkdownBlock {
@@ -32,10 +38,12 @@ sealed interface MarkdownBlock {
     data class Image(val alt: String, val url: String) : MarkdownBlock
     /** The well-formed Happy links titled `button` in the block before, lifted out of it, in order: one button each. */
     data class Buttons(val links: List<MarkdownSpan>) : MarkdownBlock
+    /** A message's `>` lines: [blocks] what they quote, [text] their Markdown with one level of markers taken off (a nested quote keeps its own), which its copy button copies. */
+    data class Quote(val blocks: List<MarkdownBlock>, val text: String) : MarkdownBlock
 }
 
 private val SPAN_PATTERN = Regex("""(\*\*(.*?)(?:\*\*|$))|(\*(.*?)(?:\*|$))|(\[([^\]]*)\](?:\(((?:[^()]|\([^()]*\))+)\))?)|(`(.*?)(?:`|$))""")
-private val URL_PATTERN = Regex("""https?://[^\s<]+""")
+private val URL_PATTERN = Regex("""(?:https?://|happy://spaces/)[^\s<]+""")
 private val TRAILING_PUNCTUATION = Regex("""[),.;:!?]$""")
 private val TABLE_SEPARATOR = Regex("""^[|\s\-:=]*$""")
 private val OPTION = Regex("""<option>(.*?)</option>""")
@@ -51,6 +59,13 @@ private val SETTINGS_HOST = Regex("^happy://(?:[a-z][a-z0-9]{23}/)?settings(?:[/
 fun isHttpMarkdownLink(url: String): Boolean = HTTP_URL.containsMatchIn(url.trim())
 
 fun parseMarkdown(markdown: String): List<MarkdownBlock> = parseMarkdownBlocks(markdown)
+
+/** Chat Markdown, with math as opaque spans. Documents, editors and diffs keep their existing parser. */
+fun parseMessageMarkdown(markdown: String, hasPage: ((String) -> Boolean)? = null): List<MarkdownBlock> {
+    val mask = MessageMathMask.read(markdown)
+    val blocks = parseBlocks(mask?.markdown ?: markdown, frontmatter = false, message = true, mask = mask)
+    return if (hasPage == null) blocks else settleSettingsLinks(blocks, hasPage)
+}
 
 /**
  * [markdown] parsed as a whole document (a file, an artifact): its opening
@@ -116,7 +131,7 @@ fun settleSettingsLinks(blocks: List<MarkdownBlock>, hasPage: (String) -> Boolea
         return parsed.instanceId == null && (parsed.link as? HappyLink.Settings)?.page?.let(hasPage) == false
     }
     fun settle(spans: List<MarkdownSpan>): List<MarkdownSpan> =
-        if (spans.none(::inert)) spans else spans.map { if (inert(it)) MarkdownSpan(it.styles, it.text) else it }
+        if (spans.none(::inert)) spans else spans.map { if (inert(it)) it.copy(url = null, button = false) else it }
     var changed = false
     val out = ArrayList<MarkdownBlock>(blocks.size)
     for (block in blocks) {
@@ -127,6 +142,7 @@ fun settleSettingsLinks(blocks: List<MarkdownBlock>, hasPage: (String) -> Boolea
                 if (block.items.none { item -> item.spans.any(::inert) }) block else MarkdownBlock.BulletList(block.items.map { it.copy(spans = settle(it.spans)) })
             is MarkdownBlock.NumberedList ->
                 if (block.items.none { item -> item.spans.any(::inert) }) block else MarkdownBlock.NumberedList(block.items.map { it.copy(spans = settle(it.spans)) })
+            is MarkdownBlock.Quote -> settleSettingsLinks(block.blocks, hasPage).let { if (it === block.blocks) block else MarkdownBlock.Quote(it, block.text) }
             is MarkdownBlock.Table ->
                 if ((block.headers + block.rows.flatten()).none { cell -> cell.any(::inert) }) block
                 else MarkdownBlock.Table(block.headers.map(::settle), block.rows.map { row -> row.map(::settle) })
@@ -164,7 +180,7 @@ private fun MutableList<MarkdownSpan>.pushTextWithAutoLinks(text: String, styles
             trailing = url.last() + trailing
             url = url.dropLast(1)
         }
-        if (url.isNotEmpty()) add(MarkdownSpan(styles, url, url))
+        if (url.isNotEmpty()) add(MarkdownSpan(styles, url, url.takeUnless { it.startsWith("happy:") && HappyUrls.parse(it) == null }))
         if (trailing.isNotEmpty()) add(MarkdownSpan(styles, trailing))
         lastIndex = match.range.last + 1
     }
@@ -269,7 +285,7 @@ private fun splitTableRow(line: String): List<String> {
     return cells
 }
 
-private fun parseTable(lines: List<String>, startIndex: Int): Pair<MarkdownBlock.Table?, Int> {
+private fun parseTable(lines: List<String>, startIndex: Int, spans: (String) -> List<MarkdownSpan>): Pair<MarkdownBlock.Table?, Int> {
     var index = startIndex
     val tableLines = ArrayList<String>()
     // Blank lines between rows are skipped: models often put them there.
@@ -286,15 +302,23 @@ private fun parseTable(lines: List<String>, startIndex: Int): Pair<MarkdownBlock
     if (tableLines.size < 2) return null to startIndex
     val separator = tableLines[1].trim()
     if (!TABLE_SEPARATOR.matches(separator) || '-' !in separator) return null to startIndex
-    val headers = splitTableRow(tableLines[0]).map { parseMarkdownSpans(it, false) }
+    val headers = splitTableRow(tableLines[0]).map(spans)
     if (headers.isEmpty()) return null to startIndex
-    val rows = tableLines.drop(2).map { row -> splitTableRow(row).map { parseMarkdownSpans(it, false) } }.filter { it.isNotEmpty() }
+    val rows = tableLines.drop(2).map { row -> splitTableRow(row).map(spans) }.filter { it.isNotEmpty() }
     return MarkdownBlock.Table(headers, rows) to index
 }
 
 private fun String.indent(): Int = length - trimStart().length
 
-fun parseMarkdownBlocks(markdown: String, frontmatter: Boolean = false): List<MarkdownBlock> {
+/** A quote's line without its `>` and the one space after it. */
+private fun unquote(line: String): String = line.trimStart().removePrefix(">").removePrefix(" ")
+
+fun parseMarkdownBlocks(markdown: String, frontmatter: Boolean = false): List<MarkdownBlock> =
+    parseBlocks(markdown, frontmatter, message = false, mask = null)
+
+private fun parseBlocks(markdown: String, frontmatter: Boolean, message: Boolean, mask: MessageMathMask?): List<MarkdownBlock> {
+    fun spans(text: String, header: Boolean = false): List<MarkdownSpan> =
+        parseMarkdownSpans(text, header).let { mask?.spans(it) ?: it }
     val blocks = ArrayList<MarkdownBlock>()
     val lines = markdown.split('\n')
     var index = 0
@@ -312,24 +336,38 @@ fun parseMarkdownBlocks(markdown: String, frontmatter: Boolean = false): List<Ma
 
         for (level in 1..6) {
             if (line.startsWith("#".repeat(level) + " ")) {
-                blocks.addLifting(MarkdownBlock.Header(level, parseMarkdownSpans(line.substring(level + 1).trim(), true)))
+                blocks.addLifting(MarkdownBlock.Header(level, spans(line.substring(level + 1).trim(), true)))
                 continue@outer
             }
         }
 
         val trimmed = line.trim()
 
-        if (trimmed.startsWith("```")) {
-            val language = trimmed.substring(3).trim().ifEmpty { null }
+        val fence = if (message) messageFence(line) else null
+        if (fence != null || !message && trimmed.startsWith("```")) {
+            val language = if (fence != null) fence.language else trimmed.substring(3).trim().ifEmpty { null }
             val content = ArrayList<String>()
             while (index < lines.size) {
                 val next = lines[index]
                 index++
-                if (next.trim() == "```") break
+                if (fence?.closes(next) ?: (next.trim() == "```")) break
                 content.add(next)
             }
             val text = content.joinToString("\n")
             blocks.add(if (language == "mermaid") MarkdownBlock.Mermaid(text) else MarkdownBlock.CodeBlock(language, text))
+            continue
+        }
+
+        // A message's run of `>` lines is one quote, what it quotes read as a message is; a nested quote is one of its blocks.
+        if (message && trimmed.startsWith(">")) {
+            val quoted = arrayListOf(unquote(line))
+            while (index < lines.size && lines[index].trimStart().startsWith(">")) {
+                quoted.add(unquote(lines[index]))
+                index++
+            }
+            val inner = quoted.joinToString("\n")
+            val quote = parseBlocks(inner, frontmatter = false, message = true, mask = mask)
+            if (quote.isNotEmpty()) blocks.add(MarkdownBlock.Quote(quote, (mask?.literal(inner) ?: inner).trim()))
             continue
         }
 
@@ -351,7 +389,8 @@ fun parseMarkdownBlocks(markdown: String, frontmatter: Boolean = false): List<Ma
         }
 
         IMAGE.find(trimmed)?.let { match ->
-            blocks.add(MarkdownBlock.Image(match.groupValues[1], match.groupValues[2].trim()))
+            val alt = match.groupValues[1]
+            blocks.add(MarkdownBlock.Image(mask?.literal(alt) ?: alt, match.groupValues[2].trim()))
             continue@outer
         }
 
@@ -366,7 +405,7 @@ fun parseMarkdownBlocks(markdown: String, frontmatter: Boolean = false): List<Ma
                 index++
             }
             val base = all.minOf { it.indent }
-            blocks.addLifting(MarkdownBlock.NumberedList(all.map { MarkdownBlock.NumberedItem(it.number, Math.floorDiv(it.indent - base, 2), parseMarkdownSpans(it.content, false)) }))
+            blocks.addLifting(MarkdownBlock.NumberedList(all.map { MarkdownBlock.NumberedItem(it.number, Math.floorDiv(it.indent - base, 2), spans(it.content)) }))
             continue@outer
         }
 
@@ -383,12 +422,12 @@ fun parseMarkdownBlocks(markdown: String, frontmatter: Boolean = false): List<Ma
                 index++
             }
             val base = all.minOf { it.first }
-            blocks.addLifting(MarkdownBlock.BulletList(all.map { (indent, content) -> MarkdownBlock.ListItem(Math.floorDiv(indent - base, 2), parseMarkdownSpans(content, false)) }))
+            blocks.addLifting(MarkdownBlock.BulletList(all.map { (indent, content) -> MarkdownBlock.ListItem(Math.floorDiv(indent - base, 2), spans(content)) }))
             continue@outer
         }
 
         if ('|' in trimmed) {
-            val (table, next) = parseTable(lines, index - 1)
+            val (table, next) = parseTable(lines, index - 1) { spans(it) }
             if (table != null) {
                 blocks.add(table)
                 index = next
@@ -396,7 +435,7 @@ fun parseMarkdownBlocks(markdown: String, frontmatter: Boolean = false): List<Ma
             }
         }
 
-        if (trimmed.isNotEmpty()) blocks.addLifting(MarkdownBlock.Text(parseMarkdownSpans(trimmed, false)))
+        if (trimmed.isNotEmpty()) blocks.addLifting(MarkdownBlock.Text(spans(trimmed)))
     }
     return blocks
 }

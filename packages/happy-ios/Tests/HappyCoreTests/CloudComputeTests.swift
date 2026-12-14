@@ -5,12 +5,19 @@ import XCTest
 
 private actor ComputeTransport: AgentTransport {
     var responses: [HTTP1Response]
+    /// Answers by path instead of `responses`, once each: the list's two
+    /// reads go out together, in either order, as a server answers each by
+    /// its path. A path it has no answer for fails the test.
+    var routes: [String: HTTP1Response]?
     var requests: [(String, String)] = []
     var bodies: [String] = []
     var held: CheckedContinuation<HTTP1Response, Never>?
     var hold = false
 
-    init(_ responses: [HTTP1Response] = []) { self.responses = responses }
+    init(_ responses: [HTTP1Response] = [], routes: [String: HTTP1Response]? = nil) {
+        self.responses = responses
+        self.routes = routes
+    }
     func suspendNext() { hold = true }
     func release(_ response: HTTP1Response) { held?.resume(returning: response); held = nil }
     func request(method: String, path: String, credential: String, body: Data?, headers: [String: String]) async throws -> HTTP1Response {
@@ -19,6 +26,13 @@ private actor ComputeTransport: AgentTransport {
         if hold {
             hold = false
             return await withCheckedContinuation { held = $0 }
+        }
+        if routes != nil {
+            guard let routed = routes?.removeValue(forKey: path) else {
+                XCTFail("no answer for \(method) \(path)")
+                return HTTP1Response(status: 500)
+            }
+            return routed
         }
         return responses.isEmpty ? HTTP1Response(status: 500) : responses.removeFirst()
     }
@@ -84,8 +98,22 @@ final class CloudComputeTests: XCTestCase {
         XCTAssertThrowsError(try node(Self.member.replacingOccurrences(of: #""access":"shared""#, with: #""mode":"shared""#)))
         XCTAssertThrowsError(try node(Self.member.replacingOccurrences(of: #""access":"shared""#, with: #""access":"exclusive""#)))
         XCTAssertThrowsError(try node(Self.member.replacingOccurrences(of: #""concurrency":8,"#, with: "")))
-        XCTAssertThrowsError(try node(Self.member.replacingOccurrences(of: #""concurrency":8"#, with: #""concurrency":0"#)))
+        XCTAssertThrowsError(try node(Self.member.replacingOccurrences(of: #""concurrency":8"#, with: #""concurrency":-1"#)))
         XCTAssertThrowsError(try node(Self.member.replacingOccurrences(of: #","boundary":{"available":true,"reason":null}"#, with: "")))
+    }
+
+    /// Happy Cloud says 0, no limit, of every computer now: listed, never
+    /// full, whatever is on it.
+    func testAComputerWithoutALimitIsNeverFull() throws {
+        let node = try node(Self.managed.replacingOccurrences(of: #""concurrency":2"#, with: #""concurrency":0"#))
+        XCTAssertEqual(node.concurrency, 0)
+        XCTAssertFalse(node.limited)
+        XCTAssertFalse(node.full, "two agents on a computer without a limit")
+        XCTAssertTrue(try self.node(Self.managed).limited)
+        let current = #"{"id":"n","pool":"default","name":"build","status":"online","os":"linux","arch":"x86_64","hostname":"build-01","version":"2026.12.1","osVersion":"6.8","shell":"/bin/bash","backend":"bwrap","access":"shared","boundary":{"available":true,"reason":null},"system":"off","pipelineLeases":[],"idleDetachMinutes":null,"features":{},"host":{"cpu_cores":8},"enrolledAt":1,"lastSeenAt":2,"revokedAt":null,"since":1,"boot":null,"upgrade":null,"description":null,"owner":null,"agents":[{"id":"a1","title":"Fix","lastCommandAt":3}],"effectiveIdleDetachMinutes":30,"concurrency":0,"maxConcurrency":null}"#
+        let listed = try self.node(current)
+        XCTAssertEqual(listed.displayName, "build")
+        XCTAssertFalse(listed.full)
     }
 
     func testWhoMayManageAComputer() throws {
@@ -232,10 +260,10 @@ final class CloudComputeTests: XCTestCase {
     func testTheListReadsComputersAndRequestsOnlineFirstAndNamesOwners() async throws {
         let other = Self.mine.replacingOccurrences(of: #""owner":"user-me""#, with: #""owner":"user-alex""#).replacingOccurrences(of: #""node-3""#, with: #""node-4""#)
         let build = Self.member.replacingOccurrences(of: #""id":"node-1","name":null"#, with: #""id":"node-2","name":"build-01""#)
-        let transport = ComputeTransport([
-            response("{\"computers\":[\(Self.mine),\(other),\(build),\(Self.member)]}"),
-            response("{\"approvals\":[\(Self.approval)]}"),
-            response(#"{"users":[{"id":"user-alex","name":"Alex"}]}"#),
+        let transport = ComputeTransport(routes: [
+            "/v0/computers": response("{\"computers\":[\(Self.mine),\(other),\(build),\(Self.member)]}"),
+            "/v0/computers/approvals": response("{\"approvals\":[\(Self.approval)]}"),
+            "/v0/users?ids=user-alex,user-me": response(#"{"users":[{"id":"user-alex","name":"Alex"}]}"#),
         ])
         let monitor = ComputeMonitor(client: AgentClient(transport: transport, token: "test"), page: .computers)
         monitor.appear(allowed: true)
@@ -251,7 +279,7 @@ final class CloudComputeTests: XCTestCase {
     }
 
     func testPermissionLossClearsSnapshotAndStopsRequests() async {
-        let transport = ComputeTransport([computers, approvals])
+        let transport = ComputeTransport(routes: ["/v0/computers": computers, "/v0/computers/approvals": approvals])
         let monitor = ComputeMonitor(client: AgentClient(transport: transport, token: "test"), page: .computers)
         monitor.appear(allowed: true)
         await monitor.reading?.value

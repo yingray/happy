@@ -2,6 +2,12 @@
   "code": "ca",
   "rule": "one-other",
   "entries": {
+    "cloudSettings.secrets": "Secrets",
+    "cloudSettings.noSecrets": "No hi ha secrets per mostrar",
+    "cloudSettings.loadFailed": "No s’ha pogut carregar la llista",
+    "cloudSettings.ownerTeam": "Servidor",
+    "cloudSettings.ownerMine": "Meus",
+    "cloudSettings.ownerAgent": "Agent",
     "voiceStatusBar.tapToEnd": "toca per finalitzar",
     "voiceStatusBar.connecting": "Connectant…",
     "voiceStatusBar.error": "Error de connexió",
@@ -1118,6 +1124,12 @@
     "imageUpload.fileTooLargeTitle": "Fitxer massa gran",
     "imageUpload.fileTooLargeMessage": {
       "t": "\"${name}\" supera el límit de ${maxMb}MB i no s'ha afegit."
+    },
+    "imageUpload.filesAtMost": {
+      "t": "Els fitxers poden ocupar com a màxim ${maxMb} MB."
+    },
+    "imageUpload.photosAtMost": {
+      "t": "Les fotos poden ocupar com a màxim ${maxMb} MB."
     },
     "imageUpload.uploadFailedTitle": "Error en la càrrega",
     "imageUpload.uploadFailedMessage": {

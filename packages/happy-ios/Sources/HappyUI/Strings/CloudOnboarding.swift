@@ -3,35 +3,179 @@ import HappyCore
 
 // A Happy Cloud server's onboarding: the screens its gates ask for.
 extension Strings {
+    /// Desktop's words for each step (happy-desktop CloudOnboardingScreen.tsx
+    /// and AppCloudOnboarding.tsx), but for the phone's own step, Turn on
+    /// notifications, whose app is already here.
     enum CloudOnboarding {
-        static let notNow = "Not Now"
-        static let skip = "Skip for Now"
+        /// The bar's ✕: closes the walk onto the server's home.
+        static let exit = "Save and exit"
+        static let skip = "Skip for now"
+        static let continueAction = "Continue"
         static let checkAgain = "Check Again"
         static let couldntSkip = "Couldn’t skip this step. Try again."
         static let couldntCheck = "Couldn’t reach the server. Try again."
+        /// The server, where its name isn't known yet.
+        static let yourServer = "your server"
+        /// Each person's own Chief of Staff, where its row isn't read yet.
+        static let chiefOfStaff = "Chief of Staff"
 
-        static let photoTitle = "Add a photo"
-        static let photoBody = "Your team and agents see it next to your name."
-        static let choosePhoto = "Choose Photo"
-        static let photoFailed = "Your photo didn’t upload. Try again."
+        /// Said on the steps that name the server and the person: nothing
+        /// chosen there is final.
+        static let changeLater = "You can always change this later."
+        /// The server's name is drawn bold; `changeLater` follows in the same paragraph.
+        static func profileBody(_ server: String) -> String {
+            "How your team sees you on \(server). \(changeLater)"
+        }
 
-        static let botTitle = "Name your admin bot"
-        static let botBody = "This is your server’s admin bot. It can change the server’s settings, connect tools and create other bots, so it can adapt Happy and build a system around how your team works."
-        static let botNamePlaceholder = "Its name"
-        static let botNameFailed = "Couldn’t save the name. Try again."
-
-        static let inferenceTitle = "Connect a model"
-        static let inferenceBody = "Your agents think with a model you connect: ChatGPT, Claude, Grok, or your own endpoint."
-        static let inferenceFree = "Until then, they use Happy’s free model."
+        static let inferenceTitle = "Connect your AI"
+        static let inferenceBody = "Use a plan you already pay for, or an API key."
         static let connectProvider = "Connect a Provider"
-        static let inferenceNotAllowed = "Your role can’t connect providers. Ask your admin."
+        static let inferenceFailed = "Couldn’t read the providers."
+        /// Connect your AI's way to do it in Happy on the computer instead.
+        static let inferenceOnComputer = "Set up AI on your computer"
+
+        /// The AI step's rows and each provider's sheet, in desktop's words
+        /// (CloudOnboardingProviderRows.tsx, CloudOnboardingProviderDialog.tsx).
+        enum Provider {
+            static func name(_ provider: ProviderRow.Provider) -> String {
+                switch provider {
+                case .chatGPT: "ChatGPT"
+                case .claude: "Claude"
+                case .xai: "xAI"
+                case .bedrock: "Amazon Bedrock"
+                case .custom: "Custom endpoint"
+                }
+            }
+            static func offer(_ provider: ProviderRow.Provider) -> String {
+                switch provider {
+                case .chatGPT: "Your ChatGPT plan, or an OpenAI API key"
+                case .claude: "Your Claude plan, or an Anthropic API key"
+                case .xai: "An xAI API key, for Grok"
+                case .bedrock: "AWS keys, billed to your AWS account"
+                case .custom: "Any server that speaks OpenAI’s API"
+                }
+            }
+            static func accounts(_ count: Int) -> String { count == 1 ? "1 account" : "\(count) accounts" }
+            static let addAnother = "Add another"
+            static let close = "Close"
+            static let done = "Done"
+
+            static func savedTeam(_ server: String) -> String { "Saved in \(server) for everyone to use." }
+            static let savedPrivate = "Private. Only you can use it."
+            static let savedBedrock = "Saved for the team. Bedrock is team only."
+            static let keepPrivate = "Keep private"
+            static let shareWithTeam = "Share with team"
+
+            static let connectWith = "Connect with"
+            /// Who bills a key, and where to make one.
+            static func keyVendor(_ provider: ProviderRow.Provider) -> String {
+                switch provider {
+                case .chatGPT: "OpenAI"
+                case .claude: "Anthropic"
+                case .xai: "xAI"
+                case .bedrock: "AWS"
+                case .custom: "your server"
+                }
+            }
+            static func wayLabel(_ provider: ProviderRow.Provider, _ way: ProviderRow.Way) -> String {
+                switch (way, provider) {
+                case (.plan, .chatGPT): "ChatGPT plan"
+                case (.plan, _): "\(name(provider)) plan"
+                case (.token, _): "Setup token"
+                case (.key, .bedrock): "AWS keys"
+                case (.key, .chatGPT): "OpenAI API key"
+                case (.key, .claude): "Anthropic API key"
+                case (.key, .xai): "xAI API key"
+                case (.key, _), (.endpoint, _): name(provider)
+                }
+            }
+            static func wayNote(_ provider: ProviderRow.Provider, _ way: ProviderRow.Way) -> String {
+                switch way {
+                case .plan: "Uses the \(wayLabel(provider, way)) you already pay for. No key needed."
+                case .token: "Uses your Claude plan, through a token made by Claude Code."
+                case .key, .endpoint: "Billed to your \(keyVendor(provider)) account for what agents use."
+                }
+            }
+            static func keyPlaceholder(_ provider: ProviderRow.Provider) -> String {
+                switch provider {
+                case .chatGPT: "sk-…"
+                case .claude: "sk-ant-…"
+                case .xai: "xai-…"
+                case .bedrock: "ABSK…"
+                case .custom: ""
+                }
+            }
+            static func keysURL(_ provider: ProviderRow.Provider) -> URL? {
+                switch provider {
+                case .chatGPT: URL(string: "https://platform.openai.com/api-keys")
+                case .claude: URL(string: "https://console.anthropic.com/settings/keys")
+                case .xai: URL(string: "https://console.x.ai")
+                case .bedrock: URL(string: "https://console.aws.amazon.com/bedrock")
+                case .custom: nil
+                }
+            }
+
+            // ChatGPT's plan.
+            static let copyCode = "Copy this code"
+            static let copy = "Copy"
+            static let copied = "Copied"
+            static let enterAtOpenAI = "Enter it at OpenAI"
+            static let copyAndOpen = "Copy code and open OpenAI"
+            static let comeBack = "Come back here"
+            static let waitingOpenAI = "Waiting for OpenAI. This finishes by itself."
+            static let tryAgain = "Try again"
+
+            // Claude's setup token.
+            static let runCommand = "Run this where Claude Code is signed in"
+            static let command = "claude setup-token"
+            static let pasteToken = "Paste the token it prints"
+            static let tokenPlaceholder = "sk-ant-oat01-…"
+            static let tokenHint = "It starts with sk-ant-oat01."
+            static let connect = "Connect"
+
+            // An API key.
+            static func keyHint(_ provider: ProviderRow.Provider) -> String { "Happy checks the key with \(keyVendor(provider)) before saving it." }
+            static let noKey = "No key yet?"
+            static func noKeyNote(_ provider: ProviderRow.Provider) -> String { "Create one on \(keyVendor(provider))’s API keys page, then paste it above." }
+            static func open(_ provider: ProviderRow.Provider) -> String { "Open \(keyVendor(provider))" }
+            static let addKey = "Add key"
+
+            // Bedrock.
+            static let signWith = "Sign with"
+            static let bedrockKey = "Bedrock API key"
+            static let awsKeys = "AWS access keys"
+            static let region = "Region"
+            static let regionPlaceholder = "us-east-1"
+            static let regionHint = "Every team Bedrock key routes to the region beside it."
+            static let accessKeyId = "Access key ID"
+            static let accessKeyPlaceholder = "AKIA…"
+            static let secretAccessKey = "Secret access key"
+            static let awsHint = "These keys call Bedrock in the region above."
+            static let addKeys = "Add keys"
+
+            // A custom endpoint.
+            static let addEndpoint = "Add endpoint"
+
+            static func connected(_ provider: ProviderRow.Provider) -> String { "\(name(provider)) connected" }
+            static func connectedDetail(_ provider: ProviderRow.Provider, _ way: ProviderRow.Way, team: Bool, server: String) -> String {
+                "\(wayLabel(provider, way)). " + (team ? "Everyone on \(server) can use it now." : "Only you can use it.")
+            }
+        }
 
         static let pluginsTitle = "Connect your tools"
-        static func pluginsBody(needed: [String]) -> String {
-            let lead = "Plugins let your agents work in the services your team uses."
-            return needed.isEmpty
-                ? "\(lead) Set one up now, or later from Plugins."
-                : "\(lead) \(ListFormatter.localizedString(byJoining: needed)) \(needed.count == 1 ? "has" : "have") to be connected first."
+        /// GitHub leads where the server offers it.
+        static func pluginsBody(github: Bool) -> String {
+            github ? "Start with GitHub, so agents can work in your team’s code." : "Plugins let agents work in the tools your team already uses."
+        }
+        /// Over the other tools: who sets them up best.
+        static let pluginsMore = "Your Chief of Staff is best at setting these up: just ask it once you’re in. Or tap one to do it now."
+        /// A group of the other tools, over its pill.
+        static func toolGroup(_ group: OnboardingGate.Plugins.Group) -> String {
+            switch group {
+            case .ship: "Ship"
+            case .apps: "Apps and growth"
+            case .more: "And many more"
+            }
         }
         static let setUp = "Set Up"
         static let connected = "Connected"
@@ -40,25 +184,24 @@ extension Strings {
         static let tryAgain = "Try Again"
 
         static let teammatesTitle = "Invite your team"
-        static func teammatesBody(_ handle: String) -> String {
-            "Happy works best together. Invite people by email, and they’ll get a link to join \(handle)."
-        }
+        static func teammatesBody(_ server: String) -> String { "Everyone you invite joins \(server) as a member." }
         static let emailPlaceholder = "name@company.com"
         static let emailLabel = "Email address"
-        static let sendInvite = "Send Invite"
-        static let inviteSent = "Invite sent"
-        static let sent = "Sent"
-        static let emailFailed = "Email not sent"
+        static let sendInvite = "Invite"
+        static let sent = "Invited"
+        static let emailFailed = "Not sent"
         static let shareLink = "Share"
         static let inviteLink = "Invite link"
-        static let inviteLinkNote = "Anyone with it can join"
+        static let inviteLinkNote = "Anyone with the link can join."
         static let shareInviteLink = "Share Invite Link"
         static let noEmail = "This server can’t send email yet. Share an invite link instead."
         static let invitesOnWeb = "This server takes invites in Happy on your computer or on the web."
         static let inviteFailed = "Couldn’t send the invite. Try again."
+        static let openWeb = "Open on the Web"
 
+        /// The phone's own step: the app is here already.
         static let notificationsTitle = "Turn on notifications"
-        static let notificationsBody = "Know when an agent finishes, needs an answer, or a teammate mentions you, wherever you are."
+        static let notificationsBody = "Know when an agent finishes, needs an answer, or someone mentions you, wherever you are."
         static let turnOnNotifications = "Turn On Notifications"
         static let notificationsOff = "Notifications are off for Happy. Turn them on in Settings, then come back."
         static let openSettings = "Open Settings"
@@ -66,54 +209,39 @@ extension Strings {
         static let notificationsFailed = "Couldn’t turn on notifications. Try again."
 
         static let updateTitle = "Update Happy to continue"
-        static let updateBody = "This server asks for a step this version of Happy doesn’t know yet."
+        static let updateBody = "This server asks for a step this version of Happy can’t show. Install the latest Happy, then sign in again. You’ll pick up right here."
         static let updateAction = "Open the App Store"
 
         static let waitingTitle = "Waiting for your admin"
-        /// `owners`' names where the server sends them: one or two by name,
-        /// more as the owners.
-        static func waitingBody(_ steps: [String], owners: [String] = []) -> String {
+        /// "Olga", "Olga or Sam", "Olga, Sam or Ana": who the person waits on.
+        static func waitingBody(_ step: String, owners: [String] = []) -> String {
             let who = switch owners.count {
+            case 0: "An owner of this server"
             case 1: owners[0]
-            case 2: "\(owners[0]) or \(owners[1])"
-            case 0: "Someone who manages this server"
-            default: "One of this server’s owners"
+            default: owners.dropLast().joined(separator: ", ") + " or " + owners[owners.count - 1]
             }
-            return "\(who) has to finish setting it up first: \(ListFormatter.localizedString(byJoining: steps.map(\.lowercasedFirst)))."
+            let next = "Let \(owners.count == 1 ? "them" : "an owner") know you’re here. This page moves on by itself once it’s done."
+            return "\(who) needs to finish “\(step)” before you can start. \(next)"
         }
         static let notReadyTitle = "Almost ready"
-        static let notReadyBody = "This server isn’t ready for you yet. Check again in a little while."
-
-        static let elsewhereTitle = "Finish on your computer"
-        static func elsewhereBody(_ step: String) -> String {
-            "\(step) is done in Happy on your computer. Come back here when it’s done."
+        static func notReadyBody(_ step: String) -> String {
+            "This server can’t check “\(step)” yet. There’s nothing to do here. This page moves on by itself as soon as it can."
         }
-        static let openWeb = "Open on the Web"
 
-        static let doneTitle = "You’re all set"
-        static func doneBody(_ handle: String) -> String { "\(handle) is ready for you." }
-        static func meet(_ name: String) -> String { "Meet \(name)" }
-        static let getStarted = "Get Started"
-        static let couldntFinish = "Couldn’t finish setting up. Try again."
-
-        /// A gate, as a step in a sentence.
+        /// A gate, as desktop's step bar names it.
         static func step(_ gate: OnboardingGate) -> String {
             switch gate.kind {
-            case .profile: "Your name"
-            case .avatar: "Your photo"
-            case .adminBot: "Naming the admin bot"
-            case .inference: "Connecting a model provider"
-            case .plugins: "Connecting plugins"
-            case .teammates: "Inviting teammates"
-            case .mobileApp: "Installing the mobile app"
-            case .paymentMethod: "Adding a payment method"
-            case .payment: "Paying for this server"
-            case .unknown: "A new step"
+            case .profile: "Profile"
+            case .inference: "AI"
+            case .plugins: "Tools"
+            case .computer: "Computer"
+            case .teammates: "Team"
+            case .mobileApp: "Phone"
+            case .paymentMethod: "Payment"
+            case .payment: "Credit"
+            case .setup: "Setup"
+            case .unknown: "More"
             }
         }
     }
-}
-
-private extension String {
-    var lowercasedFirst: String { prefix(1).lowercased() + dropFirst() }
 }

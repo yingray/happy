@@ -24,7 +24,10 @@ data class WireWait(val startedAt: Long? = null, val dueAt: Long? = null)
 @Serializable
 data class WireAgent(
     val id: String,
-    val workspaceId: String,
+    /** Absent on Happy Cloud, which has no workspaces: [AgentCatalog.conversationOf] stands in. */
+    val workspaceId: String? = null,
+    /** The top of its subtask tree, the bot's or task's own agent; Happy Cloud sends it. */
+    val rootAgentId: String? = null,
     val parentAgentId: String? = null,
     val subtask: Boolean = false,
     /** The direct active subtasks, in sibling order, each with its own. */
@@ -48,9 +51,13 @@ data class WireAgent(
     val createdAt: Long = 0,
     val updatedAt: Long = 0,
     val archivedAt: Long? = null,
+    /** Set while its cleanup runs before it is archived (API.md, "Archiving"); null once archived, or with no cleanup. */
+    val archivingAt: Long? = null,
 ) {
     val visible: Boolean get() = userVisible ?: (parentAgentId == null)
-    val sendable: Boolean get() = canSendMessages ?: (parentAgentId == null && archivedAt == null)
+    /** Archived, or being archived: either way out of every list ([isArchived]). */
+    val archived: Boolean get() = archivedAt != null || archivingAt != null
+    val sendable: Boolean get() = canSendMessages ?: (parentAgentId == null && !archived)
     val working: Boolean get() = status != "idle"
 }
 
@@ -63,14 +70,23 @@ data class WireBot(
     val id: String,
     val name: String,
     val username: String? = null,
+    val isAdmin: Boolean? = null,
     val systemKey: String? = null,
     val workspaceId: String? = null,
     val status: String = "active",
     val avatar: WireAvatar? = null,
+    /** On Happy Cloud, the caller's own conversation with it, a personal bot's included. */
     val agent: WireAgent? = null,
     val orderKey: String? = null,
     val version: String,
     val archivedAt: Long? = null,
+    val archivingAt: Long? = null,
+    /** The caller may change its name, picture and [instructions]; absent is false. */
+    val editable: Boolean? = null,
+    /** What it is told to be, outside any file; only where [editable]. */
+    val instructions: String? = null,
+    /** The definition its conversations run on, counted up with each change. */
+    val revision: Int? = null,
 )
 
 @Serializable
@@ -79,13 +95,19 @@ data class WireTask(
     val name: String,
     val workspaceId: String? = null,
     val ownerUserId: String? = null,
+    /** `active`, `archiving` (its agent's cleanup runs) or `archived`. */
     val status: String = "active",
     val canArchive: Boolean? = null,
     val agent: WireAgent? = null,
     val version: String,
     val createdAt: Long = 0,
     val archivedAt: Long? = null,
-)
+    /** Set while `archiving`; null once archived. */
+    val archivingAt: Long? = null,
+) {
+    /** Archived, or being archived ([isArchived]). */
+    val archived: Boolean get() = status == "archived" || status == "archiving" || archivedAt != null || archivingAt != null
+}
 
 /** The caller's place in a task's list. */
 @Serializable
@@ -124,8 +146,9 @@ data class WireWorkspace(
 @Serializable
 data class WireProfilePhoto(val thumbhash: String? = null)
 
+/** `GET /v0/profile`'s person: [email] is a team member's, as the server has it. */
 @Serializable
-data class WireProfile(val userId: String? = null, val name: String? = null, val photo: WireProfilePhoto? = null, val version: String? = null)
+data class WireProfile(val userId: String? = null, val name: String? = null, val photo: WireProfilePhoto? = null, val version: String? = null, val email: String? = null)
 
 /**
  * `GET /v0/bootstrap/desktop`, the part home reads: everything is kept as
@@ -153,6 +176,10 @@ data class WireDesktopBootstrap(
     val cursor: String? = null,
     /** The person's open Feed entries; null from a daemon, or for a person, without a Feed. */
     val feedUnread: Int? = null,
+    /** The person's pinned tasks (happy-cluster docs/pinned-tasks.md); null from a server without them. */
+    val taskPins: JsonObject? = null,
+    /** A computer's own setup (`completed`), as `GET /v0/onboarding` says it; null from one that doesn't say. */
+    val onboarding: JsonObject? = null,
 )
 
 /** `x` of [o] when it is a JSON string. */
@@ -160,3 +187,15 @@ internal fun JsonObject.string(key: String): String? =
     (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
 
 internal fun JsonElement?.isNullish(): Boolean = this == null || this is JsonNull
+
+/**
+ * Whether a task, bot, agent, project, workspace or Surface as sent is
+ * archived for the person: archived, or being archived while its agent's
+ * cleanup runs (API.md, "Archiving": a task's `status: "archiving"`, an
+ * agent's `archivingAt`). Either way it leaves every list at once and stays
+ * out while the cleanup runs; absent `archivingAt` means no cleanup phase.
+ */
+fun JsonObject.isArchived(): Boolean {
+    val status = string("status")
+    return status == "archived" || status == "archiving" || !this["archivedAt"].isNullish() || !this["archivingAt"].isNullish()
+}

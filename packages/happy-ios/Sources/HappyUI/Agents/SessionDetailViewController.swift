@@ -277,7 +277,7 @@ final class SessionDetailViewController: UIViewController, UIGestureRecognizerDe
         let role = row.flatMap { HappyShareLink.Role($0) } ?? detail.map { $0.subtask ? .subtask : .subagent }
         guard role != linkRole || navigationItem.rightBarButtonItem == nil else { return }
         linkRole = role
-        navigationItem.rightBarButtonItem = CopyLinkItem.make(.reference(.init(kind: .agent, id: agentId)), as: role, instanceId: session.instanceId, identifier: "detail-copy-link")
+        navigationItem.rightBarButtonItem = CopyLinkItem.make(.reference(.init(kind: .agent, id: agentId)), as: role, in: session, identifier: "detail-copy-link")
     }
 
     /// A task or a bot is renamed; Happy only on a Happy Cloud server, whose
@@ -434,6 +434,9 @@ final class SessionDetailViewController: UIViewController, UIGestureRecognizerDe
         var shownSections = permissionChoice?().map { [ProfileSection(id: "controls", rows: [Self.permissionRow($0) { [weak self] in self?.permissionChoice?() } relaid: { [weak self] in self?.view.setNeedsLayout() }])] } ?? []
         if let workspaceId = row?.workspaceId { shownSections.append(ProfileSection(id: "workspace", rows: [changesRow(workspaceId)])) }
         if row?.isHappy == true, session.isCloud { shownSections.append(ProfileSection(id: "providers", rows: [providersRow()])) }
+        if let row, row.targetKind == "bot", row.editable, let botId = row.targetId {
+            shownSections.append(ProfileSection(id: "bot", rows: [editBotRow(botId, mark: row.mark)]))
+        }
         sections.show(shownSections)
         let layout = SessionDetailLayout(
             width: width, nameHeight: header.nameHeight, nameWidth: header.nameWidth,
@@ -494,6 +497,16 @@ final class SessionDetailViewController: UIViewController, UIGestureRecognizerDe
         return SettingsRow(id: "workspace-changes", title: Strings.WorkspaceChanges.changes, icon: ("git-compare-outline", .orange), value: value, accessory: .chevron, action: { [weak self] in
             guard let self else { return }
             navigationController?.pushViewController(WorkspaceChangesViewController(session: session, workspaceId: workspaceId), animated: true)
+        })
+    }
+
+    /// A bot whose `editable` says the person may change it: its name,
+    /// picture and instructions (`BotSettingsViewController`). One they
+    /// may not change, an admin bot such as the Chief of Staff, has none.
+    private func editBotRow(_ botId: String, mark: Row.Mark) -> SettingsRow {
+        SettingsRow(id: "bot-edit", title: Strings.Bots.editRow, icon: ("create-outline", .blue), accessory: .chevron, action: { [weak self] in
+            guard let self else { return }
+            navigationController?.pushViewController(BotSettingsViewController(session: session, botId: botId, mark: mark), animated: true)
         })
     }
 
@@ -1012,6 +1025,7 @@ final class DetailMarkView: UIView {
         if case .glyph = mark { picture.layer.cornerRadius = bounds.width * 0.28 }
         if case .image = mark { picture.layer.cornerRadius = bounds.width * (round ? 0.5 : 0.22) }
         if case .placeholder = mark { picture.layer.cornerRadius = bounds.width * (round ? 0.5 : 0.22) }
+        if case .happy = mark { picture.layer.cornerRadius = bounds.width * 0.22 }
     }
 
     private func apply() {
@@ -1030,7 +1044,8 @@ final class DetailMarkView: UIView {
             seedling.seed = seed
             picture.isHidden = true
         case .happy:
-            picture.image = ClayIconImages.happy
+            picture.contentMode = .scaleAspectFill
+            picture.image = ClayIconImages.chiefOfStaff
         case .clay(let slug):
             picture.image = ClayIconImages.image(slug)
         case .image(let path, let thumbhash):

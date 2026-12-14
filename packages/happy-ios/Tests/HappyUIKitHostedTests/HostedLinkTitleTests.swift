@@ -107,9 +107,12 @@ final class HostedLinkTitleTests: XCTestCase {
     }
 
     /// Everything in the header that must hold still, in the window.
+    /// The bar, where the switcher stands (an item's origin; a centred
+    /// title's centre to the point and top, as it grows about its middle), its
+    /// picture (a title's in it) and the items.
     private struct Header: Equatable {
         var bar: CGRect
-        var switcherOrigin: CGPoint
+        var switcherPlace: CGPoint
         var picture: CGRect
         var items: [CGRect]
     }
@@ -132,10 +135,12 @@ final class HostedLinkTitleTests: XCTestCase {
             func r(_ value: CGFloat) -> CGFloat { (value * 1_000).rounded() / 1_000 }
             return CGRect(x: r(rect.minX), y: r(rect.minY), width: r(rect.width), height: r(rect.height))
         }
+        let frame = r(switcher.convert(switcher.bounds, to: window))
+        let centred = navigation.topViewController?.navigationItem.titleView === switcher
         return Header(
             bar: r(bar.convert(bar.bounds, to: window)),
-            switcherOrigin: r(switcher.convert(switcher.bounds, to: window)).origin,
-            picture: r(picture.convert(picture.bounds, to: window)),
+            switcherPlace: centred ? CGPoint(x: frame.midX.rounded(), y: frame.minY) : frame.origin,
+            picture: r(centred ? picture.frame : picture.convert(picture.bounds, to: window)),
             items: found.map(r)
         )
     }
@@ -154,10 +159,13 @@ final class HostedLinkTitleTests: XCTestCase {
     }
 
     /// The frame `ms` into a change: both lanes on their way, the status
-    /// rising into its place, and nothing else in the header moved.
+    /// rising into its place, and nothing else in the header moved. The
+    /// glass grows or shrinks on its way unless the switcher keeps its
+    /// width (`from`, its width before): a centred title with two items at
+    /// the right is as wide as it may be with the name and the status both.
     private func midChange(
         _ name: String, _ window: UIWindow, _ navigation: UINavigationController, _ switcher: AccountSwitcherButton,
-        items: [String], resting: Header, toStatus: Bool
+        items: [String], resting: Header, toStatus: Bool, from: CGFloat? = nil
     ) async throws -> [String] {
         var lines: [String] = []
         // From about when the change began (the caller saw it within a poll).
@@ -175,14 +183,19 @@ final class HostedLinkTitleTests: XCTestCase {
             let rising = (status?.transform.m42 ?? 0) as CGFloat
             let lifting = (title?.transform.m42 ?? 0) as CGFloat
             // The bar's glass is round the switcher's container in the bar,
-            // which the bar lays out in the same animation.
-            let glass = try XCTUnwrap(switcher.superview, "the switcher isn't in the bar")
+            // which the bar lays out in the same animation; a title's is
+            // its own, laid out with it.
+            let glass = try XCTUnwrap(switcher.subviews.first { $0 is GlassCapsuleView } ?? switcher.superview, "the switcher isn't in the bar")
             let glassWidth = glass.layer.presentation()?.bounds.width ?? -1
             lines.append("\(name) +\(ms)ms: title opacity \(titleOpacity) dy \(lifting), status opacity \(statusOpacity) dy \(rising), glass width \(glassWidth) on its way to \(glass.bounds.width)")
             XCTAssertEqual(try header(navigation, switcher, items: items), resting, "\(name) +\(ms)ms: the header moved")
             // Only a frame well inside the 0.25 s says how far along it is.
             guard elapsed < 0.2 else { continue }
-            XCTAssertGreaterThan(abs(glassWidth - glass.bounds.width), 1, "\(name) +\(ms)ms: the glass jumped to its new width")
+            if let from, abs(from - switcher.bounds.width) < 1 {
+                XCTAssertEqual(glassWidth, glass.bounds.width, accuracy: 1, "\(name) +\(ms)ms: the glass moved with no new width")
+            } else {
+                XCTAssertGreaterThan(abs(glassWidth - glass.bounds.width), 1, "\(name) +\(ms)ms: the glass jumped to its new width")
+            }
             XCTAssertGreaterThan(titleOpacity, 0, "\(name) +\(ms)ms: the name is already gone")
             XCTAssertLessThan(titleOpacity, 1, "\(name) +\(ms)ms: the name hasn't started to fade")
             XCTAssertGreaterThan(statusOpacity, 0, "\(name) +\(ms)ms")
@@ -234,10 +247,11 @@ final class HostedLinkTitleTests: XCTestCase {
         session.receive(status: .connected)
         session.receive(home: snapshot)
         content.applyConnection(snapshot)
-        let switcher = try XCTUnwrap(home.navigationItem.leftBarButtonItem?.customView as? AccountSwitcherButton)
+        let switcher = try XCTUnwrap(home.navigationItem.accountSwitcher)
         try await until("live: the name") { home.headerState == .online && self.shows(switcher) == nil }
         try await Task.sleep(for: .milliseconds(700))
-        let items = ["settings"]
+        // Settings, or on an iPhone, whose Settings is the drawer's, none.
+        let items = (home.navigationItem.rightBarButtonItems ?? []).compactMap(\.accessibilityIdentifier).filter { $0 == "settings" }
         let resting = try header(navigation, switcher, items: items)
         let nameWidth = switcher.bounds.width
         try await captureBoth(window, "agent-1-live")
@@ -403,11 +417,13 @@ final class HostedLinkTitleTests: XCTestCase {
         XCTAssertEqual(link.status, .connecting)
         link.receive(status: .connected)
         link.receive(catchingUp: false)
-        let switcher = try XCTUnwrap(home.navigationItem.leftBarButtonItem?.customView as? AccountSwitcherButton)
+        let switcher = try XCTUnwrap(home.navigationItem.accountSwitcher)
         try await until("live: the name", 3) { home.headerState == .online && self.shows(switcher) == nil && switcher.titleLaneView.alpha == 1 }
         try await Task.sleep(for: .milliseconds(400))
-        // Beside the sidebar (a tablet) home has no items at the right.
-        let items = home.navigationItem.rightBarButtonItems?.isEmpty == false ? ["filter", "settings"] : []
+        // Beside the sidebar (a tablet) home has no items at the right; an
+        // iPhone's settings is its drawer's, behind ☰.
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
+        let items = home.navigationItem.rightBarButtonItems?.isEmpty == false ? (phone ? ["filter"] : ["filter", "settings"]) : []
         let resting = try header(navigation, switcher, items: items)
         let nameWidth = switcher.bounds.width
         try await captureBoth(window, "legacy-1-live")
@@ -417,7 +433,7 @@ final class HostedLinkTitleTests: XCTestCase {
         NetworkPath.shared.force(false)
         link.receive(status: .error)
         try await until("waiting for network, at once", 0.2) { home.headerState == .waitingForNetwork }
-        log += try await midChange("legacy-2-waiting", window, navigation, switcher, items: items, resting: resting, toStatus: true)
+        log += try await midChange("legacy-2-waiting", window, navigation, switcher, items: items, resting: resting, toStatus: true, from: nameWidth)
         try await until("waiting for network, settled") { self.shows(switcher) == "Waiting for network…" && self.idle(switcher) }
         XCTAssertTrue(switcher.spinner.isTurning)
         XCTAssertEqual(try header(navigation, switcher, items: items), resting)
@@ -444,9 +460,10 @@ final class HostedLinkTitleTests: XCTestCase {
         XCTAssertEqual(try header(navigation, switcher, items: items), resting)
         try await captureBoth(window, "legacy-4-updating")
 
+        let updatingWidth = switcher.bounds.width
         link.receive(catchingUp: false)
         try await until("held, then the name", 2) { home.headerState == .online }
-        log += try await midChange("legacy-5-live", window, navigation, switcher, items: items, resting: resting, toStatus: false)
+        log += try await midChange("legacy-5-live", window, navigation, switcher, items: items, resting: resting, toStatus: false, from: updatingWidth)
         try await until("the name", 1) { self.shows(switcher) == nil && switcher.titleLaneView.alpha == 1 && self.idle(switcher) }
         XCTAssertEqual(switcher.bounds.width, nameWidth)
         XCTAssertEqual(try header(navigation, switcher, items: items), resting)
@@ -526,7 +543,7 @@ final class HostedLinkTitleTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         link.receive(status: .connected)
         link.receive(catchingUp: false)
-        let switcher = try XCTUnwrap(home.navigationItem.leftBarButtonItem?.customView as? AccountSwitcherButton)
+        let switcher = try XCTUnwrap(home.navigationItem.accountSwitcher)
         try await until("live: the name", 3) { home.headerState == .online && self.idle(switcher) }
         try await Task.sleep(for: .milliseconds(500))
         let resting = try header(bar, switcher, items: [])

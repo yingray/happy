@@ -12,6 +12,9 @@ import androidx.compose.runtime.setValue
 import com.slopus.happy.agent.AgentApiException
 import com.slopus.happy.agent.AgentClient
 import com.slopus.happy.genui.Action
+import com.slopus.happy.genui.ActionOutcome
+import com.slopus.happy.genui.GenUiActionResult
+import com.slopus.happy.genui.GenUiCard
 import com.slopus.happy.genui.GenUiActions
 import com.slopus.happy.genui.GenUiHostKind
 import com.slopus.happy.genui.SecretPrefill
@@ -69,6 +72,7 @@ data class SecretSaved(val secret: StoredSecret, val created: Boolean)
  */
 class GenUiSecretApi(private val client: AgentClient) {
     private var capable by mutableStateOf(capability[client])
+    private var inlineCapable by mutableStateOf(inlineCapability[client])
     private var answered404 by mutableStateOf(client in unserved)
 
     /**
@@ -79,6 +83,16 @@ class GenUiSecretApi(private val client: AgentClient) {
      */
     val served: Boolean get() = capable == true && !answered404
 
+    /**
+     * Whether this computer saves the secret card a tool call showed inline
+     * (`request_secret`'s): its health says `capabilities.inlineSecretActions`.
+     * Observable, like [served].
+     */
+    val inlineServed: Boolean get() = inlineCapable == true
+
+    /** Whether this computer saves [card]'s secret actions: an artifact's by [served], an inline card's by [inlineServed]. */
+    fun serves(card: GenUiCard): Boolean = if (card is GenUiCard.ToolCall) inlineServed else served
+
     /** The computer's client, which a version's shared [GenUiState] is kept by. */
     internal val computer: Any get() = client
 
@@ -87,17 +101,21 @@ class GenUiSecretApi(private val client: AgentClient) {
 
     /** Asks the computer's health once per connection; unanswered, it stays off and is asked again next time. */
     suspend fun check() {
-        if (capable != null) return
-        val flag = try {
-            val capabilities = client.health()["capabilities"] as? JsonObject
-            (capabilities?.get("artifactSecretActions") as? JsonPrimitive)?.takeIf { !it.isString }?.content == "true"
+        if (capable != null && inlineCapable != null) return
+        val capabilities = try {
+            client.health()["capabilities"] as? JsonObject
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             return
         }
-        capability[client] = flag
-        capable = flag
+        fun flag(name: String) = (capabilities?.get(name) as? JsonPrimitive)?.takeIf { !it.isString }?.content == "true"
+        val artifact = flag("artifactSecretActions")
+        val inline = flag("inlineSecretActions")
+        capability[client] = artifact
+        inlineCapability[client] = inline
+        capable = artifact
+        inlineCapable = inline
     }
 
     /** [id] as stored, or null when there is no such secret. */
@@ -142,6 +160,18 @@ class GenUiSecretApi(private val client: AgentClient) {
         return listOfNotNull(ClusterOwner.Me.takeIf { "secrets.own" in granted }, ClusterOwner.Team.takeIf { "secrets.manage" in granted })
     }
 
+    /**
+     * Whether a card's version asks only to change a stored secret's owner:
+     * its `secret-request.json` says `"change": "owner"`. No such file
+     * (`404`) is the ordinary terms.
+     */
+    suspend fun ownerChangeOnly(artifactId: String, version: Int): Boolean = try {
+        val path = "/v0/artifacts/${AgentClient.escape(artifactId)}/versions/$version/files/secret-request.json"
+        ((AgentClient.json.parseToJsonElement(client.send("GET", path).text) as? JsonObject)?.get("change") as? JsonPrimitive)?.content == "owner"
+    } catch (e: AgentApiException) {
+        if (e.status == 404) false else throw e
+    }
+
     /** The cluster secret [id], or null when the person can't see it. */
     suspend fun clusterSecret(id: String): ClusterStored? = try {
         ClusterStored.parse(AgentClient.json.parseToJsonElement(client.send("GET", "/v0/cluster/secrets/${AgentClient.escape(id)}").text).asObject()?.get("secret"))
@@ -150,20 +180,26 @@ class GenUiSecretApi(private val client: AgentClient) {
     }
 
     /**
-     * Saves a cluster [form] for [element] of [artifactId]'s [version] under the
-     * retry key [id] (cluster API.md "Gen UI actions"): stored, granted to the
-     * origin agent and announced to it in one change.
+     * Saves a cluster [form] for [element] of [card] under the retry key
+     * [id] (cluster API.md "Gen UI actions", "Inline cards"): stored, granted
+     * to the origin agent and announced to it in one change, through the
+     * artifact version's route or the tool call's.
      */
-    suspend fun saveCluster(artifactId: String, version: Int, element: String, id: String, form: JsonObject): ClusterSaved {
+    suspend fun saveCluster(card: GenUiCard, element: String, id: String, form: JsonObject, messageId: String? = null): ClusterSaved {
         val body = buildJsonObject {
             put("id", id)
             put("element", element)
             put("secret", form)
             put("grant", true)
+            // Where the computer keeps action results: the ID the optimistic message drew under, which the agent is told with.
+            messageId?.let { put("messageId", it) }
         }
-        val answer = AgentClient.json.parseToJsonElement(client.send("POST", "/v0/artifacts/${AgentClient.escape(artifactId)}/versions/$version/actions", body).text).asObject()
-        val secretId = (answer?.get("secretId") as? JsonPrimitive)?.content ?: throw IllegalStateException("no secret in the answer")
-        return ClusterSaved(ClusterStored.parse(answer["secret"]), secretId)
+        val answer = AgentClient.json.parseToJsonElement(client.send("POST", card.actionsPath(AgentClient::escape), body).text).asObject()
+        val action = GenUiActionResult.parse(answer?.get("action"))
+        val secretId = (answer?.get("secretId") as? JsonPrimitive)?.content
+            ?: (action?.outcome as? ActionOutcome.Success)?.secretId
+        if (secretId == null && messageId == null) error("no secret in the answer")
+        return ClusterSaved(ClusterStored.parse(answer?.get("secret")), secretId, action)
     }
 
     private fun JsonElement.asObject(): JsonObject? = this as? JsonObject
@@ -174,49 +210,79 @@ class GenUiSecretApi(private val client: AgentClient) {
 
         /** What each computer's health said of `artifactSecretActions`, for as long as its client lives. */
         private val capability: MutableMap<AgentClient, Boolean> = Collections.synchronizedMap(WeakHashMap())
+
+        /** What each computer's health said of `inlineSecretActions`. */
+        private val inlineCapability: MutableMap<AgentClient, Boolean> = Collections.synchronizedMap(WeakHashMap())
     }
 }
 
 /**
- * The secret form of one shown version: a tapped `secret` element opens it
+ * The secret form of one shown card: a tapped `secret` element opens it
  * on its prefill, or on the secret it saved before, and a save marks the
  * element in [state] (SPEC.md: what the view shows after saving stays local).
+ * An artifact version's card serves both secret actions; an inline card a
+ * tool call showed serves only `cluster_secret`, and says itself whether
+ * it only moves a secret ([ownerOnly]).
  */
 @Stable
 class GenUiSecretForm internal constructor(
     private val api: GenUiSecretApi,
-    private val artifactId: String,
-    private val version: Int,
+    private val card: GenUiCard,
     private val state: GenUiState,
+    /** Where the computer keeps action results: a `cluster_secret` saved shows through them, not [state]. */
+    private val results: GenUiResults? = null,
+    private val ownerOnly: Boolean? = null,
 ) {
     private var asking by mutableStateOf<SecretAsk?>(null)
 
-    val served: Boolean get() = api.served
+    /** Whether the computer saves this card's secret actions: an artifact's by `artifactSecretActions`, an inline card's by `inlineSecretActions`. */
+    val served: Boolean get() = api.serves(card)
 
     val host: GenUiHostKind get() = api.host
 
     private var clusterAsking by mutableStateOf<ClusterAsk?>(null)
 
     fun open(key: String, action: Action.Secret) {
-        asking = SecretAsk(artifactId, version, key, action.secret, state.saved(key))
+        val version = card as? GenUiCard.Version ?: return
+        asking = SecretAsk(version.artifactId, version.version, key, action.secret, state.saved(key))
     }
 
     fun open(key: String, action: Action.ClusterSecret) {
-        clusterAsking = ClusterAsk(artifactId, version, key, action.kind, action.secret)
+        // Saved before, it opens on the secret it saved.
+        val saved = (results?.current(key)?.outcome as? ActionOutcome.Success)?.secretId
+        val prefill = if (saved != null) JsonObject(action.secret + ("id" to JsonPrimitive(saved))) else action.secret
+        clusterAsking = ClusterAsk(card, key, action.kind, prefill, ownerOnly)
     }
 
     @Composable
     fun Sheet() {
         asking?.let { ask -> GenUiSecretSheet(ask, api, onSaved = { state.save(ask.element, it.secret.id) }, onDismiss = { asking = null }) }
-        clusterAsking?.let { ask -> GenUiClusterSecretSheet(ask, api, onSaved = { state.save(ask.element, it.secretId) }, onDismiss = { clusterAsking = null }) }
+        clusterAsking?.let { ask ->
+            GenUiClusterSecretSheet(
+                ask, api,
+                onSaved = { done ->
+                    // The old form has a local mark; capable cluster actions are joined from chat only.
+                    if (results?.on != true) done.secretId?.let { state.save(ask.element, it) }
+                },
+                onDismiss = { clusterAsking = null },
+                results = results,
+            )
+        }
     }
 }
 
 /** [artifactId]'s [version]'s secret form, or null where there is no computer to save to. */
 @Composable
-fun rememberGenUiSecretForm(api: GenUiSecretApi?, artifactId: String, version: Int, state: GenUiState): GenUiSecretForm? {
+fun rememberGenUiSecretForm(api: GenUiSecretApi?, artifactId: String, version: Int, state: GenUiState, results: GenUiResults? = null): GenUiSecretForm? {
     LaunchedEffect(api) { api?.check() }
-    return remember(api, artifactId, version, state) { api?.let { GenUiSecretForm(it, artifactId, version, state) } }
+    return remember(api, artifactId, version, state, results) { api?.let { GenUiSecretForm(it, GenUiCard.Version(artifactId, version), state, results) } }
+}
+
+/** An inline [card]'s secret form (a tool call's, `request_secret`'s), or null where there is no computer to save to. */
+@Composable
+fun rememberGenUiSecretForm(api: GenUiSecretApi?, card: GenUiCard.ToolCall, state: GenUiState, results: GenUiResults?, ownerOnly: Boolean): GenUiSecretForm? {
+    LaunchedEffect(api) { api?.check() }
+    return remember(api, card, state, results, ownerOnly) { api?.let { GenUiSecretForm(it, card, state, results, ownerOnly) } }
 }
 
 /** A saved form as the actions route takes it: the `secret` object, and `ifMatch` when it changes a stored one. */

@@ -27,220 +27,184 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
-/** The onboarding flow's screens, each from the plan's step, doing what the server is asked. */
+/** The onboarding flow's screens, each from the plan's gate on screen, doing what the server is asked, in desktop's words. */
 @RunWith(AndroidJUnit4::class)
 @Config(qualifiers = PHONE)
 class CloudOnboardingFlowTest {
     @get:Rule val rule = createComposeRule()
 
     private val asked = mutableListOf<String>()
-    private fun actions(notNow: Boolean = true, checkFails: Boolean = false) = OnboardingActions(
+
+    private fun actions(
+        plan: OnboardingPlan,
+        checkFails: Boolean = false,
+        inference: InferenceHost? = null,
+        teammates: TeammatesHost? = null,
+        notifications: NotificationsHost? = null,
+        onComputer: (() -> Unit)? = null,
+    ) = OnboardingActions(
         skip = { asked += "skip $it" },
         check = { asked += "check"; if (checkFails) error("offline") },
         saveName = { asked += "name $it" },
         savePhoto = { asked += "photo" },
-        finish = { asked += "finish" },
         web = "https://acme.example/",
-        onNotNow = if (notNow) ({ asked += "notNow" }) else null,
+        exit = { asked += "exit" },
+        done = plan.currentDone && plan.stance == OnboardingPlan.Stance.Act,
+        skippable = plan.skippable,
+        leave = { asked += "leave" },
+        inference = inference,
+        teammates = teammates,
+        notifications = notifications,
+        onComputer = onComputer,
     )
 
-    private fun show(onboarding: CloudOnboarding, actions: OnboardingActions = actions()) {
-        val plan = OnboardingPlan.of(onboarding)
-        rule.setHappyContent {
-            CloudOnboardingFlow(onboarding, plan.step(showing = true)!!, if (plan.count > 1) plan.progress else null, "@acme", "acme", "Olga", null, meets = true, actions = actions)
-        }
+    private fun show(onboarding: CloudOnboarding, passed: Set<String> = emptySet(), pinned: String? = null, build: (OnboardingPlan) -> OnboardingActions = { actions(it) }) {
+        val plan = OnboardingPlan.of(onboarding, passed, pinned)
+        rule.setHappyContent { CloudOnboardingFlow(onboarding, plan, "@acme", "acme", "Olga", build(plan)) }
     }
 
-    @Test
-    fun aPaymentGateSendsThemToTheirComputerAndSkipsOnlyWhileOptional() {
-        show(CloudOnboarding(false, gates = listOf(OnboardingGate("paymentMethod", Scope.Server, Requirement.Optional, Status.Open, kind = Kind.PaymentMethod))))
-        rule.onNodeWithText("Finish on your computer").assertIsDisplayed()
-        rule.onNodeWithText("Adding a payment method is done in Happy on your computer. Come back here when it's done.").assertIsDisplayed()
-        // The app links to no payment: Check again reads the gate.
-        assertEquals(0, rule.onAllNodesWithText("Open on the web").fetchSemanticsNodes().size)
-        rule.onNodeWithText("Check again").performClick()
-        rule.waitForIdle()
-        rule.onNodeWithText("Skip for now").performClick()
-        rule.waitForIdle()
-        assertEquals(listOf("check", "skip paymentMethod"), asked)
-    }
+    private fun aiHost(
+        allowed: List<com.slopus.happy.agent.CloudDestination> = listOf(com.slopus.happy.agent.CloudDestination.Private, com.slopus.happy.agent.CloudDestination.Team),
+        connections: List<com.slopus.happy.agent.CloudConnection> = emptyList(),
+        added: MutableList<String> = mutableListOf(),
+    ) = InferenceHost(
+        providers = kotlinx.coroutines.flow.MutableStateFlow(com.slopus.happy.agent.CloudProvidersSource.State.Loaded(connections)),
+        capabilities = kotlinx.coroutines.flow.MutableStateFlow(com.slopus.happy.agent.CloudCapabilities(apiKeys = true, claudeSetupToken = true, codexSignIn = true, claudeSignIn = true)),
+        customCount = kotlinx.coroutines.flow.MutableStateFlow(0),
+        allowed = allowed,
+        addCredential = { to, vendor, kind, _ -> added += "${to.id} $vendor $kind" },
+        signIn = { _, _, _ -> error("not asked") },
+        defineCustom = {},
+        saveBedrockRegion = {},
+        changed = { added += "changed" },
+    )
 
-    @Test
-    fun aRequiredPaymentGateHasNoSkipAndNoWayBack() {
-        show(CloudOnboarding(false, gates = listOf(OnboardingGate("payment", Scope.Server, Requirement.Required, Status.Open, kind = Kind.Payment))), actions(notNow = false))
-        rule.onNodeWithText("Check again").assertIsDisplayed()
-        assertEquals(0, rule.onAllNodesWithText("Skip for now").fetchSemanticsNodes().size)
-        assertEquals(0, rule.onAllNodesWithTag(com.slopus.happy.ui.components.HeaderTags.LEFT).fetchSemanticsNodes().size)
-    }
-
-    @Test
-    fun waitingNamesWhatTheAdminHasToDoAndChecksAgain() {
-        show(
-            CloudOnboarding(false, gates = listOf(OnboardingGate("paymentMethod", Scope.Server, Requirement.Required, Status.Open, canComplete = false, kind = Kind.PaymentMethod))),
-            actions(notNow = false, checkFails = true),
-        )
-        rule.onNodeWithText("Waiting for your admin").assertIsDisplayed()
-        rule.onNodeWithText("Someone who manages this server has to finish setting it up first: adding a payment method.").assertIsDisplayed()
-        rule.onNodeWithText("Check again").performClick()
-        rule.waitForIdle()
-        assertEquals(listOf("check"), asked)
-        rule.onNodeWithTag(CloudOnboardingTags.PROBLEM).assertIsDisplayed()
-        rule.onNodeWithText("Couldn't reach the server. Try again.").assertIsDisplayed()
-    }
+    private val profileDone = OnboardingGate("profile", Scope.Member, Requirement.Required, Status.Done, kind = Kind.Profile)
 
     @Test
     fun aBlockingGateThisAppDoesntKnowAsksForAnUpdate() {
-        show(CloudOnboarding(false, gates = listOf(OnboardingGate("sso", Scope.Member, Requirement.Required, Status.Open, kind = Kind.Unknown))), actions(notNow = false))
+        show(CloudOnboarding(false, gates = listOf(OnboardingGate("sso", Scope.Member, Requirement.Required, Status.Open, kind = Kind.Unknown))))
         rule.onNodeWithText("Update Happy to continue").assertIsDisplayed()
         rule.onNodeWithText("Open Google Play").assertIsDisplayed()
     }
 
+    /** A required step after another: ✕ closes the walk like any other step's, and there is no way back to the step before. */
     @Test
-    fun theFinishMeetsTheAdminBotByName() {
-        val bot = Kind.AdminBot("b1", "a1", "Jarvis", "v1", null, emptyList(), null, null)
-        show(CloudOnboarding(true, gates = listOf(OnboardingGate("adminBot", Scope.Server, Requirement.Optional, Status.Done, kind = bot))))
-        rule.onNodeWithText("You're all set").assertIsDisplayed()
-        rule.onNodeWithTag(CloudTags.PRIMARY).performClick()
-        rule.waitForIdle()
-        rule.onNodeWithText("Meet Jarvis").assertIsDisplayed()
-        assertEquals(listOf("finish"), asked)
+    fun aRequiredStepHasExitAndNoBack() {
+        val inference = OnboardingGate("inference", Scope.Server, Requirement.Required, Status.Open, blocking = true, kind = Kind.Inference(emptyList(), freeModel = true))
+        show(CloudOnboarding(false, gates = listOf(profileDone, inference)), passed = setOf("profile")) { actions(it, inference = aiHost()) }
+        rule.onNodeWithTag(com.slopus.happy.ui.components.HeaderTags.LEFT).assertDoesNotExist()
+        rule.onNodeWithText("Skip for now").assertDoesNotExist()
+        rule.onNodeWithTag(CloudOnboardingTags.SAVE_EXIT).performClick()
+        assertEquals(listOf("exit"), asked)
     }
 
     @Test
-    fun anOptionalPhotoIsSkippedAndTheProgressShows() {
-        show(
-            CloudOnboarding(
-                false,
-                gates = listOf(
-                    OnboardingGate("profile", Scope.Member, Requirement.Required, Status.Done, kind = Kind.Profile),
-                    OnboardingGate("avatar", Scope.Member, Requirement.Optional, Status.Open, kind = Kind.Avatar),
-                ),
-            ),
-        )
-        rule.onNodeWithText("Add a photo").assertIsDisplayed()
-        // The title says it: no caption under the picture repeating it.
-        assertEquals(0, rule.onAllNodesWithText("Add photo").fetchSemanticsNodes().size)
-        rule.onNodeWithTag(CloudOnboardingTags.PROGRESS).assertIsDisplayed()
-        rule.onNodeWithText("Skip for now").performClick()
-        rule.waitForIdle()
-        assertEquals(listOf("skip avatar"), asked)
+    fun theAiStepOffersItsProvidersBeforeThePersonsPermissionsAreRead() {
+        val inference = OnboardingGate("inference", Scope.Server, Requirement.Required, Status.Open, kind = Kind.Inference(emptyList(), freeModel = true))
+        show(CloudOnboarding(false, gates = listOf(inference))) { actions(it, inference = aiHost(allowed = emptyList())) }
+        rule.onNodeWithText("Use a plan you already pay for, or an API key.").assertIsDisplayed()
+        rule.onNodeWithText("ChatGPT").assertIsDisplayed()
+    }
+
+    /** Before an account is linked: Set up AI on your computer hands setup over, Skip for now still under it; neither completes nor skips anything by itself. */
+    @Test
+    fun theAiStepOffersTheComputerUntilAnAccountIsLinked() {
+        val inference = OnboardingGate("inference", Scope.Server, Requirement.Optional, Status.Open, kind = Kind.Inference(emptyList(), freeModel = true))
+        show(CloudOnboarding(false, gates = listOf(inference))) { actions(it, inference = aiHost(), onComputer = { asked += "computer" }) }
+        rule.onNodeWithTag(OnboardingStepTags.ON_COMPUTER).assertIsDisplayed()
+        rule.onNodeWithText("Set up AI on your computer").assertIsDisplayed()
+        rule.onNodeWithText("Skip for now").assertIsDisplayed()
+        rule.onNodeWithText("Continue").assertIsNotEnabled()
+        rule.onNodeWithText("Set up AI on your computer").performClick()
+        assertEquals(listOf("computer"), asked)
     }
 
     @Test
-    fun theAdminBotKeepsItsNameOrTheOneTyped() {
-        val renamed = mutableListOf<String>()
-        val bot = Kind.AdminBot("b1", "a1", "Chief of Staff", "v1", null, listOf("Changes the server's settings", ""), "Only owners can talk to it.", "It has expanded capabilities.")
-        val actions = OnboardingActions(
-            skip = {}, check = {}, saveName = {}, savePhoto = {}, finish = {}, web = null, onNotNow = null,
-            renameBot = { b, name -> renamed += "${b.botId} $name" },
-        )
-        show(CloudOnboarding(false, gates = listOf(OnboardingGate("adminBot", Scope.Server, Requirement.Optional, Status.Open, kind = bot))), actions)
-        rule.onNodeWithText("Name your admin bot").assertIsDisplayed()
-        rule.onNodeWithText("It has expanded capabilities.").assertIsDisplayed()
-        // Its points, a blank one dropped, and the server's closing note.
-        rule.onNodeWithText("Changes the server's settings").performScrollTo().assertIsDisplayed()
-        assertEquals(1, rule.onAllNodesWithText("•").fetchSemanticsNodes().size)
-        rule.onNodeWithText("Only owners can talk to it.").performScrollTo().assertIsDisplayed()
-        rule.onNodeWithTag(CloudTags.PRIMARY).performClick()
-        rule.waitForIdle()
-        assertEquals(listOf("b1 Chief of Staff"), renamed)
+    fun theAiStepDropsTheComputerOnceAnAccountIsLinked() {
+        val inference = OnboardingGate("inference", Scope.Server, Requirement.Optional, Status.Open, kind = Kind.Inference(emptyList(), freeModel = true))
+        val linked = listOf(com.slopus.happy.agent.CloudConnection("openai", "OpenAI", "private", "tenant", listOf("openai"), emptyList(), 1, emptyList(), true))
+        show(CloudOnboarding(false, gates = listOf(inference))) { actions(it, inference = aiHost(connections = linked), onComputer = { asked += "computer" }) }
+        rule.onNodeWithTag(OnboardingStepTags.ON_COMPUTER).assertDoesNotExist()
     }
 
     @Test
-    fun aRoleThatCantAddProvidersIsToldSo() {
-        val actions = OnboardingActions(
-            skip = {}, check = {}, saveName = {}, savePhoto = {}, finish = {}, web = null, onNotNow = null,
-            inference = InferenceHost(offer = { error("not asked") }, custom = false, allowed = false, open = {}),
-        )
-        show(CloudOnboarding(false, gates = listOf(OnboardingGate("inference", Scope.Server, Requirement.Required, Status.Open, kind = Kind.Inference(emptyList(), freeModel = true)))), actions)
-        // Required: the free model isn't offered as a way around it.
-        rule.onNodeWithText("Your agents think with a model you connect: ChatGPT, Claude, Grok, or your own endpoint.").assertIsDisplayed()
-        rule.onNodeWithText("Connect a provider").performClick()
-        rule.onNodeWithText("Your role can't connect providers. Ask your admin.").assertIsDisplayed()
-    }
-
-    @Test
-    fun theNeededPluginsComeFirstThenTheCatalogsOthers() {
-        val gate = Kind.Plugins(listOf("github"), listOf(Kind.Plugins.Plugin("github", "GitHub", required = true, active = false)))
-        fun plugin(id: String) = com.slopus.happy.plugins.Plugin(id, id, id.replaceFirstChar { it.uppercase() }, "", "1", null, emptyList(), true, emptyList(), com.slopus.happy.plugins.Installability.Installable, false)
+    fun gitHubLeadsThenTheNeededPluginsAndTheRestAreOnlyShown() {
+        val gate = Kind.Plugins(listOf("linear"), listOf(Kind.Plugins.Plugin("linear", "Linear", required = true, active = false)))
+        fun plugin(id: String, feature: Boolean = false) = com.slopus.happy.plugins.Plugin(id, id, id.replaceFirstChar { it.uppercase() }, "", "1", null, emptyList(), true, emptyList(), com.slopus.happy.plugins.Installability.Installable, false, feature)
         val snapshot = com.slopus.happy.plugins.PluginsSnapshot(
-            listOf(plugin("linear"), plugin("github")),
+            listOf(plugin("linear"), plugin("github"), plugin("slack"), plugin("voice", feature = true)),
             listOf(com.slopus.happy.plugins.PluginInstallation("i1", "github", "GitHub", 1, null, com.slopus.happy.plugins.InstallationStatus.Active, null, null, true)),
             canManage = true,
         )
-        val rows = pluginRows(gate, com.slopus.happy.plugins.PluginsState.Loaded(snapshot))
+        val loaded = com.slopus.happy.plugins.PluginsState.Loaded(snapshot)
+        val rows = pluginRows(gate, loaded)
         assertEquals(listOf("github" to true, "linear" to false), rows.map { it.id to it.active })
-        assertEquals(listOf(true, false), rows.map { it.required })
+        assertEquals(listOf(false, true), rows.map { it.required })
+        assertEquals(listOf(null to listOf("slack")), toolSections(gate, loaded).map { it.title to it.plugins.map { p -> p.id } })
         // Before the catalog answers: the gate's own word.
-        assertEquals(listOf(PluginRow("github", "github", "GitHub", required = true, active = false)), pluginRows(gate, com.slopus.happy.plugins.PluginsState.Loading))
+        assertEquals(listOf(PluginRow("linear", "linear", "Linear", required = true, active = false)), pluginRows(gate, com.slopus.happy.plugins.PluginsState.Loading))
     }
 
-    private fun teammates(invite: suspend (String?) -> com.slopus.happy.onboarding.TeamInvite, shared: MutableList<String>, holds: MutableList<Boolean>) = OnboardingActions(
-        skip = { asked += "skip $it" }, check = { asked += "check" }, saveName = {}, savePhoto = {}, finish = {}, web = null, onNotNow = null,
-        teammates = TeammatesHost(invite, share = { shared += it }, hold = { holds += it }),
-    )
+    private fun teammates(invite: suspend (String?) -> com.slopus.happy.onboarding.TeamInvite, shared: MutableList<String>): (OnboardingPlan) -> OnboardingActions =
+        { plan -> actions(plan, teammates = TeammatesHost(invite, share = { shared += it })) }
 
     private val teammatesGate = CloudOnboarding(false, gates = listOf(OnboardingGate("teammates", Scope.Server, Requirement.Optional, Status.Open, kind = Kind.Teammates(false, 1))))
 
     @Test
     fun anInviteGoesByEmailAndTheStepStaysForMoreUntilContinue() {
         val invited = mutableListOf<String?>()
-        val holds = mutableListOf<Boolean>()
-        show(teammatesGate, teammates({ email -> invited += email; com.slopus.happy.onboarding.TeamInvite("i1", "https://acme.example/join/x", if (email == "bo@acme.com") "failed" else "sent") }, mutableListOf(), holds))
+        show(teammatesGate, build = teammates({ email -> invited += email; com.slopus.happy.onboarding.TeamInvite("i1", "https://acme.example/join/x", if (email == "bo@acme.com") "failed" else "sent") }, mutableListOf()))
         rule.onNodeWithText("Invite your team").assertIsDisplayed()
         rule.onNodeWithTag(CloudTags.PRIMARY).assertIsNotEnabled()
         rule.onNodeWithTag(OnboardingStepTags.INVITE_EMAIL).performTextInput("olga@acme")
         rule.onNodeWithTag(CloudTags.PRIMARY).assertIsNotEnabled()
         rule.onNodeWithTag(OnboardingStepTags.INVITE_EMAIL).performTextInput(".com")
-        rule.onNodeWithText("Send invite").performClick()
+        rule.onNodeWithText("Invite").performClick()
         rule.waitForIdle()
         assertEquals(listOf<String?>("olga@acme.com"), invited)
         rule.onNodeWithText("olga@acme.com").assertIsDisplayed()
-        rule.onNodeWithText("Invite sent").assertIsDisplayed()
-        // Sent: no skipping now, and the flow waits for Continue.
+        // As desktop's row: the address, then Invited once.
+        assertEquals(1, rule.onAllNodesWithText("Invited").fetchSemanticsNodes().size)
+        // Sent: no skipping now, and the step waits for Continue.
         assertEquals(0, rule.onAllNodesWithText("Skip for now").fetchSemanticsNodes().size)
-        assertEquals(listOf(true), holds)
         assertEquals(listOf("check"), asked)
         rule.onNodeWithTag(OnboardingStepTags.INVITE_EMAIL).performTextInput("bo@acme.com")
-        rule.onNodeWithText("Send invite").performClick()
+        rule.onNodeWithText("Invite").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText("Email not sent").assertIsDisplayed()
+        rule.onNodeWithText("Not sent").assertIsDisplayed()
         rule.onNodeWithText("Share").assertIsDisplayed()
         rule.onNodeWithText("Continue").performClick()
-        assertEquals(listOf(true, true, false), holds)
+        assertEquals(listOf("check", "check", "leave"), asked)
     }
 
     @Test
     fun aServerThatCantSendEmailSharesALinkInstead() {
         val shared = mutableListOf<String>()
-        val holds = mutableListOf<Boolean>()
-        show(teammatesGate, teammates({ email ->
+        show(teammatesGate, build = teammates({ email ->
             if (email != null) throw com.slopus.happy.onboarding.TeamInviteRefusal.EmailNotConfigured
             com.slopus.happy.onboarding.TeamInvite("i2", "https://acme.example/join/y")
-        }, shared, holds))
+        }, shared))
         rule.onNodeWithTag(OnboardingStepTags.INVITE_EMAIL).performTextInput("olga@acme.com")
-        rule.onNodeWithText("Send invite").performClick()
+        rule.onNodeWithText("Invite").performClick()
         rule.waitForIdle()
         rule.onNodeWithText("This server can't send email yet. Share an invite link instead.").assertIsDisplayed()
-        // Nothing was sent, so the flow isn't held.
-        assertEquals(listOf(true, false), holds)
         rule.onNodeWithText("Share invite link").performClick()
         rule.waitForIdle()
         assertEquals(listOf("https://acme.example/join/y"), shared)
         rule.onNodeWithText("Invite link").assertIsDisplayed()
+        rule.onNodeWithText("Anyone with the link can join.").assertIsDisplayed()
         rule.onNodeWithText("Continue").assertIsDisplayed()
     }
 
-    private fun notifications(outcome: PushOutcome, opened: MutableList<String>) = OnboardingActions(
-        skip = { asked += "skip $it" }, check = { asked += "check" }, saveName = {}, savePhoto = {}, finish = {}, web = null, onNotNow = null,
-        notifications = NotificationsHost(turnOn = { outcome }, openSettings = { opened += "settings" }, store = { opened += "store" }),
-    )
+    private fun notifications(outcome: PushOutcome, opened: MutableList<String>): (OnboardingPlan) -> OnboardingActions =
+        { plan -> actions(plan, notifications = NotificationsHost(turnOn = { outcome }, openSettings = { opened += "settings" }, store = { opened += "store" })) }
 
     private val mobileAppGate = CloudOnboarding(false, gates = listOf(OnboardingGate("mobileApp", Scope.Member, Requirement.Optional, Status.Open, kind = Kind.MobileApp(false, null, null))))
 
     @Test
     fun notificationsTurnedOnRegisterAndTheServerIsReadAgain() {
-        show(mobileAppGate, notifications(PushOutcome.Registered, mutableListOf()))
+        show(mobileAppGate, build = notifications(PushOutcome.Registered, mutableListOf()))
         rule.onNodeWithTag(CloudTags.PRIMARY).performClick()
         rule.waitForIdle()
         assertEquals(listOf("check"), asked)
@@ -249,7 +213,7 @@ class CloudOnboardingFlowTest {
     @Test
     fun notificationsTurnedOffOpenTheSettingsAndABuildWithoutPushGooglePlay() {
         val opened = mutableListOf<String>()
-        show(mobileAppGate, notifications(PushOutcome.Denied, opened))
+        show(mobileAppGate, build = notifications(PushOutcome.Denied, opened))
         rule.onNodeWithTag(CloudTags.PRIMARY).performClick()
         rule.waitForIdle()
         rule.onNodeWithText("Notifications are off for Happy. Turn them on in Settings, then come back.").assertIsDisplayed()
@@ -261,7 +225,7 @@ class CloudOnboardingFlowTest {
     @Test
     fun aBuildWithoutPushOffersGooglePlay() {
         val opened = mutableListOf<String>()
-        show(mobileAppGate, notifications(PushOutcome.Unsupported, opened))
+        show(mobileAppGate, build = notifications(PushOutcome.Unsupported, opened))
         rule.onNodeWithTag(CloudTags.PRIMARY).performClick()
         rule.waitForIdle()
         rule.onNodeWithText("Open Google Play").performClick()
@@ -271,16 +235,13 @@ class CloudOnboardingFlowTest {
     @Test
     @Config(qualifiers = PHONE, fontScale = 2f)
     fun atTheLargestTextTheActionsStayInViewAndTheWordsScroll() {
-        val bot = Kind.AdminBot(
-            "b1", "a1", "Chief of Staff", "v1", null,
-            listOf("Changes the server's settings", "Connects tools and plugins", "Creates other bots", "Builds a system around how your team works"),
-            "Only owners can talk to it.",
-            "This is your server's admin bot. It has expanded capabilities, so it can adapt Happy and build a system around how your team works.",
+        val plugins = OnboardingGate(
+            "plugins", Scope.Server, Requirement.Optional, Status.Open,
+            kind = Kind.Plugins(emptyList(), listOf("GitHub", "Linear", "Notion", "Slack", "Sentry").map { Kind.Plugins.Plugin(it.lowercase(), it, required = false, active = false) }),
         )
-        show(CloudOnboarding(false, gates = listOf(OnboardingGate("adminBot", Scope.Server, Requirement.Optional, Status.Open, kind = bot))))
+        show(CloudOnboarding(false, gates = listOf(plugins)))
         rule.onNodeWithTag(CloudTags.PRIMARY).assertIsDisplayed()
-        rule.onNodeWithTag(CloudTags.SECONDARY).assertIsDisplayed()
-        rule.onNodeWithText("Only owners can talk to it.").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("GitHub").performScrollTo().assertIsDisplayed()
         rule.onNodeWithTag(CloudTags.PRIMARY).assertIsDisplayed()
     }
 }

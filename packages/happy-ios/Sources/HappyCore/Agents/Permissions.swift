@@ -1,29 +1,36 @@
 import Foundation
 
-/// `GET /v0/permissions` on a Happy Cloud server: what the person's role
-/// lets them do. Only `granted` decides anything; the role's name is shown
-/// at most. A role changed at the accounts service lands with the next
-/// server token (within 15 minutes), so it is read again on every
-/// reconnect as well as on `role.*`.
+/// `GET /v0/permissions` on a Happy Cloud server: what the person's teams
+/// let them do (happy-cluster docs/teams.md). Only `granted` decides
+/// anything; whether they are an owner and which teams they are in are
+/// shown at most, and an owner is granted everything anyway. It is read
+/// again on every reconnect, on `team.*` and `member.*`, and on `role.*`
+/// from a server before teams.
 public struct Permissions: Decodable, Equatable, Sendable {
-    public var role: String?
+    public var owner: Bool
+    /// Every team they are in, `members` and nested ones included.
+    public var teams: [String]
     public var granted: Set<String>
     /// Every permission the server has (`permissions`, its catalog),
     /// granted or not: what it serves. Empty where it doesn't say.
     public var known: Set<String>
 
-    public init(role: String? = nil, granted: Set<String>, known: Set<String> = []) {
-        self.role = role
+    public init(owner: Bool = false, teams: [String] = [], granted: Set<String>, known: Set<String> = []) {
+        self.owner = owner
+        self.teams = teams
         self.granted = granted
         self.known = known
     }
 
-    enum CodingKeys: String, CodingKey { case role, granted, permissions }
+    enum CodingKeys: String, CodingKey { case owner, teams, role, granted, permissions }
     private struct Known: Decodable { var id: String }
 
+    /// A server from before teams says only `role`: `owner` is an owner.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        role = try? container.decodeIfPresent(String.self, forKey: .role)
+        let role = (try? container.decodeIfPresent(String.self, forKey: .role)) ?? nil
+        owner = ((try? container.decodeIfPresent(Bool.self, forKey: .owner)) ?? nil) ?? (role == "owner")
+        teams = ((try? container.decodeIfPresent([Lossy<String>].self, forKey: .teams)) ?? nil)?.compactMap(\.value) ?? []
         granted = Set(try container.decode([String].self, forKey: .granted))
         known = Set(((try? container.decodeIfPresent([Lossy<Known>].self, forKey: .permissions)) ?? []).compactMap(\.value?.id))
     }
@@ -38,22 +45,39 @@ public struct Permissions: Decodable, Equatable, Sendable {
         /// Surfaces, vault files, artifacts, bots, tasks, messages to agents.
         case contentWrite = "content.write"
         case projectsManage = "projects.manage"
-        /// Admin bots, the Chief of Staff among them, and input to them.
+        /// Every bot's definition, and naming the Chief of Staff.
         case botsManage = "bots.manage"
         /// The server's own settings, its name among them.
         case configManage = "config.manage"
-        /// The team's inference providers; the person's own take `providers.own`.
+        /// The server's inference providers; the person's own take `providers.own`.
         case providersManage = "providers.manage"
         case providersOwn = "providers.own"
+        /// Everyone's usage on the server; without it, Usage is one's own.
+        case usageViewServer = "usage.view_server"
         /// Reading and joining machines, and adding a private one of one's own.
         case computeUse = "compute.use"
         /// Adding a machine in any mode, freeing a held one, and its host facts.
         case poolsManage = "pools.manage"
         /// The server's instructions and security policy (`PolicyDocument`).
         case policyEdit = "policy.edit"
+        /// Making, renaming and deleting teams, and who is in them.
+        case teamsManage = "teams.manage"
+        /// Invites, taking people off the server; an owner also gives and
+        /// takes the owner flag.
+        case membersManage = "members.manage"
+        case messagingChannelsCreate = "messaging.channels.create"
+        /// The server's secrets: adding one, and moving one to or from it.
+        case secretsManage = "secrets.manage"
+        /// Secrets of one's own.
+        case secretsOwn = "secrets.own"
     }
 
-    public static let refreshEvents = ["role.", "member.updated", "member.removed"]
+    /// Whose cloud secrets the person may add: their own, the server's.
+    public var secretOwners: [GenUIClusterSecretPrefill.Owner] {
+        [allows(.secretsOwn) ? .me : nil, allows(.secretsManage) ? .team : nil].compactMap { $0 }
+    }
+
+    public static let refreshEvents = ["team.", "member.updated", "member.removed", "role."]
 }
 
 /// What a connection lets the person do. A computer, or a server that is
@@ -71,8 +95,10 @@ public enum RoleGate: Equatable, Sendable {
         }
     }
 
-    /// Writing in a conversation: `content.write`, and for the Chief of
-    /// Staff, an admin bot, `bots.manage` too.
+    /// Writing in a conversation: `content.write`. Each person's Chief of
+    /// Staff conversation is their own, which they write to as to any;
+    /// asking it for an admin's work (renaming it, the server's agent's
+    /// name or picture) takes `bots.manage` too.
     public func allowsSending(toChiefOfStaff: Bool) -> Bool {
         allows(.contentWrite) && (!toChiefOfStaff || allows(.botsManage))
     }

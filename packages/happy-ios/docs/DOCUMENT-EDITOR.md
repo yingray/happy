@@ -1,13 +1,13 @@
 # Document editor
 
-A document Surface opens in a native editor (`DocumentViewController`), for
+A `rich_document` artifact opens in a native editor (`DocumentViewController`), for
 Happy Agent accounts. It shows the document as desktop does, edits it as
 rich text with Markdown shortcuts, and keeps it in step with desktop and
 anyone else editing, offline included.
 
 ## What a document is
 
-The daemon keeps each document Surface as a Yjs document. Desktop edits it
+The daemon keeps each `rich_document` artifact as a Yjs document. Desktop edits it
 with BlockNote 0.51.4 through y-prosemirror, so the Yjs XmlFragment
 `document` holds BlockNote's tree: a `blockGroup` of `blockContainer`s,
 each with one block element (`paragraph`, `heading`, `bulletListItem`,
@@ -159,13 +159,13 @@ same thing:
 
 | Route | Use |
 | --- | --- |
-| `GET /v0/surfaces/document/:id/state?stateVector=` | Catch up: `{seq, update, stateVector}` holding only what the phone lacks. |
+| `GET /v0/artifacts/:id/document/state?stateVector=` | Catch up: `{seq, update, stateVector}` holding only what the phone lacks. |
 | `GET …/state?seq=` | A version as it stood, for history. |
 | `POST …/updates {mutationId, update}` | Send a batch. Idempotent by `mutationId`. |
 | `GET …/updates?afterSeq&limit` | The list of changes, for history. |
 | `POST …/subscribe`, `…/unsubscribe {streamId}` | Live `document.update` and `document.presence` frames on the agent event stream. |
 | `POST …/presence {streamId, awarenessClientId, update}` | This phone's cursor. |
-| `PATCH /v0/surfaces/:id {name, mutationId}` | Rename. |
+| `PATCH /v0/artifacts/:id {title}` with `If-Match` | Rename. |
 
 `DocumentStreams` routes the stream's document frames to the document
 they belong to. `SyncEngine` hands them over before journal decoding and
@@ -193,7 +193,12 @@ tells it when the stream opens and closes.
   `{user: {name, color}, cursor: {anchor, head}}`, with relative
   positions. It is sent at most every 250 ms and repeated every 15 s so
   the daemon keeps it.
-- **The header.** It says Saved, Saving… or Waiting to sync.
+- **The header.** It says Saved, Saving… or Waiting to sync. On a team
+  server its viewers (`ViewersBarItem`) take the place of the other
+  editors' initials; their rings wear their cursors' hues, the list marks
+  those editing ("Anna · editing", matched by awareness name, since
+  awareness carries no user ID), and the cursors stay in the text. While
+  the computer serves no viewers, the initials come back.
 
 `DocumentLibrary` (one per account, on `SyncEngine.documents`) holds a
 sync while an editor has it open, and afterwards until everything made
@@ -204,7 +209,7 @@ documents closed offline and those kept across a relaunch.
 ### Offline
 
 Everything is kept under the account's folder, in
-`documents/<surfaceId>/`:
+`documents/<artifactId>/`:
 
 | File | Holds |
 | --- | --- |
@@ -232,19 +237,17 @@ Other editors' cursors show as bars in their colour, with their name for
 3 s after they move (`DocumentCursorsView`). Their faces sit beside the
 menu.
 
-## History, rename, leave
+## History and rename
 
 - **History.** It lists the document's changes, newest first, with each
   author's avatar and name from the team, and the time. A row opens that
   version, read-only, read from `/state?seq` off the main thread.
-- **Rename.** A `rename` intent with kind `surface`
-  (`SyncEngine.deliver` → `PATCH /v0/surfaces/:id`). It is kept and
-  retried like the other intents (docs/offline-first.md).
-- **Remove from Sidebar.** A `leave` intent, after a confirmation.
-- **Deleting a document is not possible.** The daemon has no Surface
-  deletion route: Surfaces have no deletion or archive lifecycle. The
-  menu offers Remove from Sidebar instead. Deleting would need a daemon
-  change, which is outside this package.
+- **Rename and picture.** The ⋯ menu's artifact actions (`ArtifactActions`):
+  a `rename` intent with kind `artifact` (`SyncEngine.deliver` →
+  `PATCH /v0/artifacts/:id`), kept and retried like the other intents
+  (docs/offline-first.md), and its picture where health says
+  `artifactImages`.
+- **Deleting a document is not offered.**
 - **Markdown-only documents.** A computer without `collaborativeDocuments`
   serves documents as Markdown only; they open read-only.
 

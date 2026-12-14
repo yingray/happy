@@ -50,17 +50,31 @@ sealed interface HappyLink {
      * allows (an add flow's `vendor` and `to`), never a credential.
      */
     data class Settings(val page: String, val query: Map<String, String> = emptyMap()) : HappyLink
+
+    /** A Space opens its published version unless the link explicitly asks for the draft. */
+    data class Space(val id: String, val preview: Boolean = false) : HappyLink
+
+    /** A Happy Messaging channel or DM: only a push names one, never a URL (the grammar has none). */
+    data class Channel(val channelId: String) : HappyLink
 }
 
-/** A parsed Happy URL: [link], and the installation it is locked to when it came in external form. */
-data class HappyUrl(val link: HappyLink, val instanceId: String? = null)
+/**
+ * A parsed Happy URL: [link], and the server it is locked to when it came
+ * from outside a conversation: the installation [instanceId] of an external
+ * form, or the Happy Cloud server named [server] of a web app link
+ * ([CloudWebLinks]). At most one of the two.
+ */
+data class HappyUrl(val link: HappyLink, val instanceId: String? = null, val server: String? = null) {
+    /** Whether it names its server, and so opens on that one alone. */
+    val locked: Boolean get() = instanceId != null || server != null
+}
 
 object HappyUrls {
     /** The settings pages a settings link may name, a closed list (API.md, "Settings links"). */
     val SETTINGS_PAGES = listOf(
         "general", "account", "sharing", "servers", "instructions", "secrets", "providers", "providers/import",
         "providers/add", "providers/add/openai", "providers/add/anthropic", "providers/add/api-key",
-        "usage", "voice", "mobile-access", "members", "roles", "policy", "mcp", "computes",
+        "usage", "voice", "mobile-access", "members", "roles", "policy", "mcp", "computes", "permissions",
     )
 
     /** What a settings link's query may carry, and each key's values: navigation only, never a secret. */
@@ -79,6 +93,7 @@ object HappyUrls {
 
     // matchEntire throughout: Java's `$` would also match before a final line break, JavaScript's doesn't.
     private val ENTITY = Regex("happy://(artifacts|agents|workspaces|projects|surfaces|users)/($ID)(?:\\?version=($VERSION))?")
+    private val SPACE = Regex("""happy://spaces/([a-z][a-z0-9]{23})(\?preview=true)?""")
     private val SERVICE = Regex("happy://workspaces/($ID)/services/($ID)")
     private val FILE = Regex("happy://(agents|workspaces)/($ID)/files/($ENCODED_PATH)(?:$LINES)?")
     private val HAPPY_FILE = Regex("happy-file://(agents|workspaces)/($ID)/($ENCODED_PATH)(?:$LINES)?")
@@ -86,7 +101,7 @@ object HappyUrls {
     private val EXTERNAL = Regex("happy://([a-z][a-z0-9]{23})/(.+)")
 
     /** A host that is this grammar's, well-formed or not: the entity hosts, or anything shaped like an instance id. */
-    private val OWNED = Regex("happy://(artifacts|agents|workspaces|projects|services|surfaces|users|settings|[a-z][a-z0-9]{23})(?:[/?#].*)?", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val OWNED = Regex("happy://(artifacts|spaces|agents|workspaces|projects|services|surfaces|users|settings|[a-z][a-z0-9]{23})(?:[/?#].*)?", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
 
     /** Whether [instanceId] is an installation's id as health reports it. */
     fun isInstanceId(instanceId: String): Boolean = INSTANCE_ID.matches(instanceId)
@@ -109,6 +124,7 @@ object HappyUrls {
     }
 
     private fun parseInternal(url: String): HappyLink? {
+        SPACE.matchEntire(url)?.let { return HappyLink.Space(it.groupValues[1], it.groups[2] != null) }
         SETTINGS.matchEntire(url)?.let { settings ->
             val (page, query) = settings.groupValues[1].split('?', limit = 2).let { it[0] to it.getOrNull(1) }
             if (page !in SETTINGS_PAGES) return null
@@ -149,12 +165,17 @@ object HappyUrls {
         require(instanceId == null || isInstanceId(instanceId)) { "The instance id is invalid." }
         val internal = when (link) {
             is HappyLink.Reference -> reference(link)
+            is HappyLink.Space -> {
+                require(com.slopus.happy.spaces.Space.validId(link.id))
+                "happy://spaces/${link.id}" + if (link.preview) "?preview=true" else ""
+            }
             is HappyLink.File -> file(link, fileScheme = false)
             is HappyLink.Settings -> {
                 require(link.page in SETTINGS_PAGES) { "The settings page is unknown." }
                 val query = SETTINGS_QUERY.keys.mapNotNull { key -> link.query[key]?.takeIf { it in SETTINGS_QUERY.getValue(key) }?.let { "$key=$it" } }
                 "happy://settings/${link.page}" + if (query.isEmpty()) "" else query.joinToString("&", prefix = "?")
             }
+            is HappyLink.Channel -> throw IllegalArgumentException("A channel has no Happy URL.")
         }
         return if (instanceId == null) internal else "happy://$instanceId/${internal.removePrefix("happy://")}"
     }

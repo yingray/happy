@@ -5,6 +5,12 @@ enum AgentIdentity {
     /// A serialized config+image read. ETag, not ThumbHash, identifies bytes.
     static func refresh(_ account: AgentConnection, transport: any AgentTransport, token: String) async throws -> AgentConnection {
         func check(_ response: HTTP1Response) throws {
+            // Happy Cloud's waitlist or ban (`403 server_waitlisted`) says the
+            // server isn't open to the account yet: never that it is gone.
+            // Read as revoked, it ended a waitlisted server's session at the
+            // next launch, its refresh token deleted, so it could never be
+            // asked again or let in.
+            if CloudServer.Access(status: response.status, body: response.body) != nil { throw PairingError.unavailable }
             if response.status == 401 || response.status == 403 { throw PairingError.revoked }
             guard response.status == 200 else { throw PairingError.unavailable }
         }
@@ -49,6 +55,11 @@ enum AgentIdentity {
         if let health = computer.health {
             guard (health["version"]?["protocol"]?.numberValue ?? 0) >= 27 else { throw PairingError.updateRequired }
             updated.instanceId = health["instanceId"]?.stringValue.flatMap { HappyLink.isInstanceID($0) ? $0 : nil }
+        }
+        // Null is a computer outside a team; a bootstrap without it says nothing.
+        if let owner = computer.owner {
+            updated.member = owner.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            updated.memberKnown = true
         }
         var readsAvatar = false
         if let node = computer.node {

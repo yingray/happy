@@ -22,9 +22,37 @@ public struct HomeSnapshot: Equatable, Sendable {
     /// its way back, "connecting…", as a Happy account's socket is, never
     /// an `error` home says. Android's `AgentSession.reconnecting`.
     public var reconnecting = false
+    /// The daemon said it is draining to restart (its hello's `draining`,
+    /// or `daemon.draining`): writes are refused until a new process says
+    /// hello. Kept through the reconnect in between.
+    public var draining = false
     /// An action the computer refused, said for a moment while it rolls back.
     public var notice: String?
+    /// What is available to the person's account (cloud only): a feature
+    /// whose plugin they uninstalled is listed nowhere, and its screens close.
+    public var features = AccountFeatures()
+    /// The bots carry a `kind`: a Happy Cloud server's, whose
+    /// bots its admin bot makes, so none is made here.
+    public var botKinds = false
+    /// The person's pinned tasks as home shows them, the changes made here
+    /// laid over; nil from a server without pins.
+    public var taskPins: TaskPins?
+    /// The tasks whose agents are cleaning up before their archive: a chat
+    /// open on one hears when that ends, though home's rows don't change
+    /// (`TaskAccess.archiving`).
+    public var archivingTasks: Set<String> = []
     public init() {}
+
+    /// What home shows unless the person highlights subtasks: a subtask's
+    /// row read, so only a task's or a bot's own unread stands out.
+    public func quietingSubtasks(_ quiet: Bool) -> HomeSnapshot {
+        guard quiet else { return self }
+        var snapshot = self
+        func quieted(_ rows: [Row]) -> [Row] { rows.map { row in var row = row; if row.isSubtask { row.unread = false }; return row } }
+        snapshot.rows = quieted(rows)
+        snapshot.allRows = quieted(allRows)
+        return snapshot
+    }
 }
 
 /// One direct account, one tailcat client, one durable checkpoint and one
@@ -45,6 +73,8 @@ public actor SyncEngine {
     /// The documents open on this account and those with changes still to
     /// send; the stream's live document frames go to them.
     public nonisolated let documents: DocumentLibrary
+    /// Who else looks at the conversations and Surfaces on screen.
+    public nonisolated let viewers: ViewersStore
     /// The todo lists open on this account or with changes on their way.
     public nonisolated let todos: TodoLibrary
     /// The vaults' folders, Trash and settings open on this account, and
@@ -59,6 +89,13 @@ public actor SyncEngine {
     public nonisolated let artifacts: ArtifactCatalogFeed
     /// What only the Feed names, read by ID and kept (`FeedLookups`).
     public nonisolated let lookups: FeedLookups
+    /// Happy Messaging: the channels and DMs the person is in (cloud only),
+    /// followed for as long as the account is; home lists them.
+    public nonisolated let messaging: MessagingLibrary
+    /// The messaging list as last heard, and who it was told the person is.
+    private var messagingState = MessagingLibrary.State()
+    private var messagingFollowing: Task<Void, Never>?
+    private var messagingTold: (me: String?, users: [String: TeamUser])?
     /// The Feed's row as home lists it: nil while there is no feed.
     private var feedRow: SidebarRows.FeedRow?
     private let cloud: Bool
@@ -69,6 +106,17 @@ public actor SyncEngine {
     /// The server runs pipelines (`capabilities.pipelines`, cloud only):
     /// home lists them under Plugins. Kept beside `plugins`.
     private var pipelines = false
+    private var servesSpaces = false
+    private var openedSpaces = OpenedSpaces()
+    private var refreshingSpaces: Task<Void, Never>?
+    /// What is available to the person's whole account, by its feature
+    /// plugins (cloud only): read on every connect and on coming back to
+    /// the foreground, replaced by each `features.updated`, kept for the
+    /// next launch. A route that answers `403 feature_not_installed` makes
+    /// its feature unavailable here too.
+    private var features = AccountFeatures()
+    /// One read of them at a time; news meanwhile reads them once more after.
+    private var featuresRead = (reading: false, again: false)
     private var feedFollowing: Task<Void, Never>?
     /// Everything a Feed row can name (`FeedDirectory`), as last made, and
     /// what it is made from beside the bootstrap.
@@ -165,6 +213,9 @@ public actor SyncEngine {
     private var refresh: Task<Void, Never>?
     private var delivery: Task<Void, Never>?
     private var messageDelivery: Task<Void, Never>?
+    /// The wait before the next try of a send that failed, cut short once
+    /// the computer is verified again (`allowDelivery`).
+    private var messageBackoff: Task<Void, Never>?
     private var messageListeners: [UUID: (agentID: String, continuation: AsyncStream<DeliveryEvent>.Continuation)] = [:]
     private var profileListeners: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var verified = false
@@ -186,12 +237,26 @@ public actor SyncEngine {
     private var deriving: Task<Void, Never>?
     private var gitInterest: Set<String> = []
     private var gitSnapshots: [String: WorkspaceLineChanges] = [:]
+    /// A workspaceless server's line counts, by task and agent (`readTaskLines`).
+    private var taskLines = TaskLineChanges()
+    private var taskLinesRead: Task<Void, Never>?
+    private var taskLinesAgain = false
+    private var taskLinesID: UUID?
+    /// Tasks this phone sent back to Recent (unpinned, or their group
+    /// deleted), with when: on top until the server's memberships say it.
+    private var returned: [String: Double] = [:]
+    /// Each Recent task's agent and the time the task above it is ordered
+    /// by, as last drawn (`SidebarRows.recentAgents`).
+    private var recentAgents: [String: Double?] = [:]
 
     /// What the newest bootstrap says of the computer itself: its
-    /// `health` and `config.node`, nil where it carries none.
+    /// `health` and `config.node`, nil where it carries none, and whose
+    /// this connection is there (`profile.userId`): a team user's ID,
+    /// null outside a team.
     public struct Computer: Equatable, Sendable {
         public var health: JSONValue?
         public var node: JSONValue?
+        public var owner: JSONValue?
     }
 
     /// What the engine hears of its computer that its connection shows
@@ -222,15 +287,18 @@ public actor SyncEngine {
             .appendingPathComponent("outbox-files", isDirectory: true)
         media = directory.map { MediaStore(directory: $0.appendingPathComponent("media", isDirectory: true)) }
         let forward = EngineIntentStorage()
+        let pinDelivery = PinDelivery()
         let todoDelivery = TodoDelivery()
         let feedDelivery = FeedDelivery()
         let intents = IntentOutbox(storage: forward, deliver: { intent in
             if intent.kind.isTodo { try await todoDelivery.deliver(intent) }
             else if intent.kind.isFeed { try await feedDelivery.deliver(intent) }
+            else if intent.kind.isPin { try await pinDelivery.deliver(intent) }
             else { try await SyncEngine.deliver(intent, client: client) }
         })
         self.intents = intents
         documents = DocumentLibrary(client: client, directory: directory)
+        viewers = ViewersStore { streamId, targets in try await client.putViewers(streamId: streamId, targets: targets) }
         let spaces = Store(client: client, offline: offline, intents: intents)
         self.spaces = spaces
         let keep = EngineResources()
@@ -247,8 +315,11 @@ public actor SyncEngine {
             events: { await spaces.events(matching: ["artifact."]) }
         )
         lookups = FeedLookups(routes: client, keep: keep)
+        messaging = MessagingLibrary(routes: client, keep: keep, attachmentDirectory: directory?.appendingPathComponent("messaging-uploads", isDirectory: true))
         forward.engine = self
+        pinDelivery.engine = self
         keep.engine = self
+        client.featureRefusals.listen { [weak self] feature in Task { await self?.refused(feature) } }
     }
 
     public func snapshots() -> AsyncStream<HomeSnapshot> {
@@ -303,8 +374,10 @@ public actor SyncEngine {
     public func background() async {
         guard !backgrounded else { return }
         backgrounded = true
+        if cloud { await messaging.setOnline(false) }
         // Only a verified stream is held: a held winner brings no hello to verify.
-        guard !stopped, runner != nil, snapshot.live, verified, eventStream != nil else { await pause(); return }
+        // Unheld, its close ends what it looked at on the server.
+        guard !stopped, runner != nil, snapshot.live, verified, eventStream != nil else { await viewers.setForeground(false); await pause(); return }
         let id = UUID()
         holdID = id
         let deadline = ContinuousClock.now + streamHoldDuration
@@ -312,11 +385,13 @@ public actor SyncEngine {
         let release = await streamHold { [weak self] in Task { await self?.expireHold(id) } }
         guard holdID == id else { await release?(); return }
         releaseHold = release
-        guard release != nil else { await expireHold(id); return }
+        guard release != nil else { await viewers.setForeground(false); await expireHold(id); return }
         holdTimer = Task {
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             await self.expireHold(id)
         }
+        // Held, the stream stays: the store says `[]` on it within the hold.
+        await viewers.setForeground(false)
         await intents.setOnline(false)
     }
 
@@ -333,6 +408,7 @@ public actor SyncEngine {
             guard await pause() else { return }
         }
         backgrounded = false
+        await viewers.setForeground(true)
         holdID = nil; holdDeadline = nil
         holdTimer?.cancel(); holdTimer = nil
         let release = releaseHold; releaseHold = nil
@@ -344,6 +420,7 @@ public actor SyncEngine {
             await eventStream.race(after: streamCursor)
         } else { start() }
         await release?()
+        readFeatures()
     }
 
     /// Whether this pause still owns the engine when done: no other pause
@@ -361,9 +438,11 @@ public actor SyncEngine {
         holdTimer?.cancel(); holdTimer = nil
         let release = releaseHold; releaseHold = nil
         let events = eventStream; eventStream = nil
-        let tasks = [runner, refresh, delivery, messageDelivery, gitWatcher].compactMap { $0 }
+        let tasks = [runner, refresh, delivery, messageDelivery, gitWatcher, taskLinesRead].compactMap { $0 }
         gitWatcher = nil; gitInterest = []
+        taskLinesRead = nil; taskLinesAgain = false
         runner = nil; refresh = nil; delivery = nil; messageDelivery = nil
+        refreshingSpaces?.cancel(); refreshingSpaces = nil
         deriving?.cancel(); deriving = nil
         tasks.forEach { $0.cancel() }
         await events?.close()
@@ -377,8 +456,10 @@ public actor SyncEngine {
         // offline here held every intent back while home said live.
         guard generation == pausedGeneration else { return false }
         await intents.setOnline(false)
+        if cloud { await messaging.setOnline(false) }
         guard generation == pausedGeneration else { return false }
         await documents.closed()
+        await viewers.closed()
         await spaces.pause()
         guard generation == pausedGeneration else { return false }
         if snapshot.live { streamHeard = .now }
@@ -427,16 +508,21 @@ public actor SyncEngine {
 
     public func stop() async {
         stopped = true
+        refreshingSpaces?.cancel()
+        openedSpaces = OpenedSpaces()
         // Before the pause, which would let them ask the computer.
         client.servedHealth.close()
         spaces.chatsFirst.end()
         await pause()
         await spaces.stop()
         await documents.stop()
+        await viewers.stop()
         await todos.stop()
         await vaults.stop()
         await feed.stop()
         await artifacts.stop()
+        await messaging.finish()
+        messagingFollowing?.cancel()
         await lookups.stop()
         feedFollowing?.cancel()
         directoryFollowing.forEach { $0.cancel() }
@@ -479,8 +565,12 @@ public actor SyncEngine {
                 cursor = cached.cursor
             }
             if let kept = try await database.checkpoint("capabilities") {
+                servesSpaces = kept.value["spaces"]?.boolValue == true
                 plugins = kept.value["plugins"]?.boolValue == true
                 pipelines = kept.value["pipelines"]?.boolValue == true
+            }
+            if cloud, let kept = try await database.checkpoint("features") {
+                features = AccountFeatures(AccountFeatures.read(kept.value))
             }
             if users.isEmpty, let kept = try await database.checkpoint("users"),
                let list = try? JSONDecoder().decode([Lossy<TeamUser>].self, from: JSONEncoder().encode(kept.value)) {
@@ -499,6 +589,7 @@ public actor SyncEngine {
             guard current(generation) else { return }
             await spaces.startExternal()
             await artifacts.start()
+            if cloud { await followMessaging() }
         } catch {
             // What this phone keeps could not be read: nothing to do with the link.
             // No bootstrap will come: whoever waits for health asks.
@@ -568,6 +659,7 @@ public actor SyncEngine {
                         // anything is delivered.
                         if resuming && !continued { await readAgain(generation) }
                         snapshot.live = true; snapshot.error = nil; snapshot.reconnecting = false; attempt = 0
+                        snapshot.draining = hello["draining"] == .bool(true)
                         snapshot.syncing = !verified
                         streamDaemon = daemon
                         // The process a read verified answering again is the
@@ -576,7 +668,19 @@ public actor SyncEngine {
                         // and what home lacks stays stale (`signalled`).
                         let same = daemon != nil && daemon == verifiedDaemon
                         verifiedDaemon = verified || continued || same ? daemon : nil
-                        if fresh { streamCursor = hello["cursor"]?.stringValue ?? streamCursor }
+                        if fresh {
+                            // Taken whatever its order: cursors grow only within one journal (`HelloCursors`).
+                            let held = HelloCursors(resume: streamCursor, covered: cursor)
+                            let next = held.taking(hello["cursor"]?.stringValue)
+                            if held.wentBack(to: hello["cursor"]?.stringValue) {
+                                // Nothing of the old journal says what the new one holds.
+                                appliedNews = []
+                                newsThrough = nil
+                            }
+                            streamCursor = next.resume
+                            cursor = next.covered
+                            await feed.streamFresh(at: next.resume)
+                        }
                         connection = (hello, gap, continued)
                         if continued {
                             verified = true
@@ -591,12 +695,16 @@ public actor SyncEngine {
                         }
                         publish()
                         profileChanged()
+                        readFeatures()
                         await feed.opened()
                         await lookups.opened()
                         // The documents on screen, as the chat on screen.
                         await documents.opened(hello)
+                        await viewers.opened(hello)
                         // Conversations and lists read again only for what they missed.
                         await spaces.externalOpened(missedBefore: continued ? nil : streamStart)
+                        recheckOpenedSpaces()
+                        if cloud { await messaging.resync() }
                         // Home verified before this hello came.
                         await connected(generation)
                         // A later hello is a race candidate's, opened from the cursor.
@@ -607,12 +715,22 @@ public actor SyncEngine {
                         await documents.frame(frame.event, data: frame.data)
                         continue
                     }
+                    if ViewersStore.isViewersFrame(frame.event) {
+                        await viewers.frame(frame.data)
+                        continue
+                    }
                     guard let event = try? JSONValue.decode(Data(frame.data.utf8)) else { continue }
                     if let id = frame.id {
                         guard !eventIDs.contains(id) else { continue }
                     }
                     await spaces.externalEvent(event)
                     guard current(generation) else { return }
+                    if let type = event["type"]?.stringValue, SpaceApp.refreshEvents.contains(where: type.hasPrefix) {
+                        recheckOpenedSpaces()
+                    }
+                    if cloud, event["type"]?.stringValue?.hasPrefix(MessagingRules.eventPrefix) == true {
+                        await messaging.receive(event, cursor: frame.id)
+                    }
                     if event["type"]?.stringValue?.hasPrefix("feed.") == true { await feed.receive(event) }
                     if FeedLookups.reads(event) { await lookups.receive(event) }
                     if event["type"] == .string("git.updated"),
@@ -621,6 +739,20 @@ public actor SyncEngine {
                        let state = try? JSONDecoder().decode(WorkspaceLineChanges.self, from: JSONEncoder().encode(value)) {
                         receiveGit([id: state])
                     }
+                    if let type = event["type"]?.stringValue, TaskLineChanges.events.contains(type) { readTaskLines() }
+                    // Only this process's: a journal kept across a restart
+                    // replays the one before's.
+                    if event["type"] == .string("daemon.draining"), event["payload"]?["draining"] != .bool(false),
+                       streamDaemon == nil || event["payload"]?["daemonId"]?.stringValue.map({ $0 == streamDaemon }) != false {
+                        snapshot.draining = true
+                        publish()
+                    }
+                    if cloud, event["type"] == .string(AccountFeatures.updated), let list = AccountFeatures.read(event["payload"]) {
+                        if featuresRead.reading { featuresRead.again = true }
+                        await adopt(AccountFeatures(list))
+                    }
+                    // The person wrote in a chat, here or elsewhere: its notifications go.
+                    if event["type"] == .string("push.notification.cleared") { client.pushClears.heard(event["payload"]) }
                     if event["type"] == .string("profile.updated") {
                         profileChanged()
                         memberChanged(event["payload"]?["userId"]?.stringValue, generation)
@@ -704,6 +836,7 @@ public actor SyncEngine {
             }
             if resetStream { await resetCarrier() }
             await documents.closed()
+            await viewers.closed()
             guard current(generation) else { return }
             snapshot.live = false
             snapshot.reconnecting = true
@@ -738,9 +871,14 @@ public actor SyncEngine {
     }
 
     private func allowDelivery(_ generation: Int) async {
+        // A send refused or unanswered before (a daemon draining for an
+        // update answers every write 503) goes again now, not when the
+        // backoff those failures built up, up to 30 seconds, comes round.
+        messageBackoff?.cancel()
         beginDelivery(generation)
         beginMessageDelivery(generation)
         await intents.setOnline(deliveryAllowed)
+        if cloud { await messaging.setOnline(deliveryAllowed) }
         // Conversations send what waited for this.
         for listener in messageListeners.values { listener.continuation.yield(.allowed) }
         // On its own task: the picture it may read waits behind what home needs.
@@ -785,6 +923,7 @@ public actor SyncEngine {
         guard await stage() else { return }
         waitingForChat = false
         await watchGit()?.value
+        await readTaskLines()?.value
         guard await stage() else { return }
         await documents.resume()
         guard await stage() else { return }
@@ -845,18 +984,24 @@ public actor SyncEngine {
         // `GET /v0/health`: no read of its own beside it. The store hears
         // it at once: what Gen UI's actions may run.
         client.servedHealth.take(value["health"])
-        computer = Computer(health: value["health"], node: value["config"]?["node"])
+        computer = Computer(health: value["health"], node: value["config"]?["node"], owner: value["profile"]?["userId"])
         try await takeTeammates(value["teammates"])
         let served = try await client.health()
         await spaces.externalCapabilities(served.capabilities)
-        if cloud {
-            let plugins = served.capabilities?.plugins == true
-            let pipelines = served.capabilities?.pipelines == true
-            if plugins != self.plugins || pipelines != self.pipelines {
-                self.plugins = plugins
-                self.pipelines = pipelines
-                try? await database.commit(.init(value: .object(["plugins": .bool(plugins), "pipelines": .bool(pipelines)]), cursor: nil), named: "capabilities")
+        let servesSpaces = served.capabilities?.spaces == true
+        let plugins = cloud && served.capabilities?.plugins == true
+        let pipelines = cloud && served.capabilities?.pipelines == true
+        if plugins != self.plugins || pipelines != self.pipelines || servesSpaces != self.servesSpaces {
+            self.plugins = plugins
+            self.pipelines = pipelines
+            self.servesSpaces = servesSpaces
+            if !servesSpaces {
+                refreshingSpaces?.cancel()
+                refreshingSpaces = nil
+                openedSpaces.lostCapability()
             }
+            let value: JSONValue = .object(["plugins": .bool(plugins), "pipelines": .bool(pipelines), "spaces": .bool(servesSpaces)])
+            try? await database.commit(.init(value: value, cursor: nil), named: "capabilities")
         }
         guard current(generation) else { throw CancellationError() }
         // A device token is paired to one owner. A replacement daemon must
@@ -887,9 +1032,12 @@ public actor SyncEngine {
         guard current(generation), read > adopted else { return }
         adopted = read
         covered = max(covered, asOf)
+        let heldPins = self.desktop?.taskPins
         self.desktop = self.desktop.map { AgentUpdate.keepingNewer(desktop, than: $0) } ?? desktop
         appliedNews.removeAll { $0.id <= desktop.cursor }
         for news in appliedNews { _ = HomeEvent.apply(news.event, to: &self.desktop!) }
+        // A change's own answer may be newer than the read: the highest revision stays.
+        if desktop.taskPins != nil { self.desktop?.taskPins = TaskPins.newest(desktop.taskPins, heldPins) }
         agentIndex = nil
         cursor = desktop.cursor
         await feed.bootstrap(unread: desktop.feedUnread, cursor: desktop.cursor, capabilities: FeedCapabilities(health: value["health"] ?? .object([:])))
@@ -911,6 +1059,53 @@ public actor SyncEngine {
         await wantReferences()
     }
 
+    // MARK: Account features
+
+    /// Reads what is available again, as after the person installs or
+    /// uninstalls a feature plugin, beside the event that says so.
+    public func refreshFeatures() { readFeatures() }
+
+    /// Reads what is available to the account again; a read that fails
+    /// keeps what was read, and a server without feature plugins has every
+    /// feature available.
+    private func readFeatures() {
+        guard cloud, !stopped else { return }
+        guard !featuresRead.reading else { featuresRead.again = true; return }
+        featuresRead = (true, false)
+        let client = client
+        Task {
+            let read: AccountFeatures?
+            do { read = AccountFeatures(try await client.accountFeatures()) } catch { read = nil }
+            await self.landFeatures(read)
+        }
+    }
+
+    private func landFeatures(_ read: AccountFeatures?) async {
+        let again = featuresRead.again
+        featuresRead = (false, false)
+        // News came while it was on its way: what it read may be older.
+        if again { readFeatures(); return }
+        if let read, !stopped { await adopt(read) }
+    }
+
+    private func adopt(_ next: AccountFeatures) async {
+        guard next != features else { return }
+        features = next
+        let kept: JSONValue = next.list.map { list in
+            .object(["features": .array(list.map { .object(["id": .string($0.id), "available": .bool($0.available)]) })])
+        } ?? .object([:])
+        try? await database().commit(.init(value: kept, cursor: nil), named: "features")
+        derive()
+    }
+
+    /// A route answered that `feature` is unavailable to the account: it
+    /// is here at once, and the list is read again.
+    private func refused(_ feature: String) async {
+        guard cloud, !stopped, features.available(feature) else { return }
+        await adopt(features.unavailable(feature))
+        readFeatures()
+    }
+
     // MARK: People
 
     /// Someone's name or picture changed (`profile.updated`): the signed-in
@@ -919,6 +1114,9 @@ public actor SyncEngine {
         guard let id, let desktop else { return }
         if id == desktop.profile?.userId || users[id] != nil { scheduleReconcile(generation) }
     }
+
+    /// The team's members as the newest bootstrap named them, by ID.
+    public func teammates() -> [String: TeamUser] { users }
 
     /// The bootstrap's `teammates`, kept for the next launch: names and
     /// pictures for the tasks' authors. Standalone, it sends none.
@@ -1042,17 +1240,101 @@ public actor SyncEngine {
         }
     }
 
+    /// An open Space belongs to this connection, separate from joining or
+    /// leaving the shared app. Only an authorized edition creates a row.
+    public func openedSpace(_ edition: SpaceApp.Edition, preview: Bool, viewer: UUID? = nil, restoring: Bool = false) {
+        guard servesSpaces, !stopped, edition.version.number == (preview ? edition.space.draftVersion : edition.space.publishedVersion) else { return }
+        let old = openedSpaces.items
+        let item = SpaceApp.Opened(id: edition.space.id, title: edition.version.title, preview: preview)
+        if restoring {
+            guard let viewer else { return }
+            openedSpaces.restore(item, viewer: viewer)
+            guard openedSpaces.items != old else { return }
+        } else { openedSpaces.open(item, viewer: viewer) }
+        // An in-flight answer may predate this new authorization, even if
+        // the label and scope of the shortcut are unchanged.
+        if refreshingSpaces != nil { recheckOpenedSpaces() }
+        if openedSpaces.items != old { derive() }
+    }
+
+    public func endedSpaceViewing(_ viewer: UUID) {
+        openedSpaces.endViewing(viewer)
+    }
+
+    public func closeSpace(_ id: String) {
+        guard !stopped else { return }
+        let old = openedSpaces.items
+        openedSpaces.close(id)
+        guard openedSpaces.items != old else { return }
+        if refreshingSpaces != nil { recheckOpenedSpaces() }
+        derive()
+    }
+
+    /// A viewer lost its edition, or a mutation changed the available
+    /// editions. Don't depend on receiving our own change over the stream.
+    public func recheckOpenedSpace(_ id: String) {
+        guard openedSpaces.items.contains(where: { $0.id == id }) else { return }
+        recheckOpenedSpaces()
+    }
+
+    /// Also retire inaccessible shortcuts while the viewer is closed. A
+    /// transient network failure leaves the shortcut available to retry.
+    private func recheckOpenedSpaces() {
+        refreshingSpaces?.cancel()
+        guard !stopped, servesSpaces, !openedSpaces.items.isEmpty else { refreshingSpaces = nil; return }
+        refreshingSpaces = Task { [weak self, client, items = openedSpaces.items] in
+            try? await Task.sleep(for: .milliseconds(220))
+            var pending = items, attempt = 0
+            while !Task.isCancelled {
+                var checked: [(SpaceApp.Opened, SpaceApp?)] = [], retry: [SpaceApp.Opened] = []
+                for item in pending {
+                    guard !Task.isCancelled else { return }
+                    do { checked.append((item, try await client.spaceApp(item.id))) }
+                    catch {
+                        if SpaceApp.lostAccess(error) { checked.append((item, nil)) }
+                        else if SpaceApp.shouldRetry(error) { retry.append(item) }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                pending = await self?.applyCheckedSpaces(checked, retry: retry) ?? []
+                guard !pending.isEmpty else { return }
+                try? await Task.sleep(for: SpaceApp.retryDelay(attempt))
+                attempt += 1
+            }
+        }
+    }
+
+    private func applyCheckedSpaces(_ checked: [(SpaceApp.Opened, SpaceApp?)], retry: [SpaceApp.Opened]) -> [SpaceApp.Opened] {
+        guard !Task.isCancelled, !stopped, servesSpaces else { return [] }
+        let old = openedSpaces
+        for (item, space) in checked { openedSpaces.reconcile(item, with: space) }
+        if old != openedSpaces { derive() }
+        let pending = retry.filter { openedSpaces.items.contains($0) }
+        if pending.isEmpty { refreshingSpaces = nil }
+        return pending
+    }
+
     private func derive(publishing: Bool = true) {
         snapshot.loaded = desktop != nil
-        if let desktop {
-            snapshot.allRows = overlay.apply(SidebarRows.make(desktop, settings: snapshot.settings, users: users, feed: feedRow, plugins: plugins, pipelines: pipelines))
+        snapshot.features = features
+        if var desktop {
+            tellMessaging(me: desktop.profile?.userId)
+            // What the person changed here, over what the server last said.
+            var returned = self.returned
+            desktop.taskPins = overlay.pins(desktop.taskPins, returned: &returned)
+            snapshot.taskPins = desktop.taskPins
+            snapshot.allRows = overlay.apply(SidebarRows.make(desktop, settings: snapshot.settings, users: users, feed: feedRow, openedSpaces: openedSpaces.items, plugins: plugins, pipelines: pipelines && features.available(AccountFeatures.pipelines), returned: returned,
+                                                              messaging: messagingRows(me: desktop.profile?.userId), brought: overlay.brought))
+            recentAgents = SidebarRows.recentAgents(desktop, returned: returned)
             agentRows = [:]
             for index in snapshot.allRows.indices {
-                snapshot.allRows[index].lineChanges = snapshot.allRows[index].workspaceId.flatMap { gitSnapshots[$0]?.visible }
+                snapshot.allRows[index].lineChanges = snapshot.allRows[index].workspaceId.flatMap { gitSnapshots[$0]?.visible } ?? taskLines.changes(for: snapshot.allRows[index])
                 if SidebarRows.drawsAgent(snapshot.allRows[index]), let agentId = snapshot.allRows[index].agentId { agentRows[agentId] = index }
             }
             snapshot.rows = Rows.visible(snapshot.allRows)
             snapshot.unjoinedTasks = SidebarRows.unjoinedTasks(desktop)
+            snapshot.archivingTasks = Set((desktop.tasks ?? []).filter(\.isArchiving).map(\.id))
+            snapshot.botKinds = desktop.bots?.contains { $0.kind != nil } == true
             shownRows = Dictionary(snapshot.rows.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
             snapshot.userId = desktop.profile?.userId
             snapshot.profilePhoto = desktop.profile?.photo?.thumbhash
@@ -1094,6 +1376,9 @@ public actor SyncEngine {
                 let was = SidebarRows.Drawn(before), now = SidebarRows.Drawn(after)
                 guard was != now else { continue }
                 if was.archived != now.archived { return deriveSoon() }
+                // Recent goes by activity: one that did something after the
+                // task above it moves up.
+                if let above = recentAgents[after.id], let at = above, (after.lastActivityAt ?? 0) > at, before.lastActivityAt != after.lastActivityAt { deriveSoon() }
                 if was.title != now.title { titled = true }
                 moved.append(after)
             }
@@ -1130,7 +1415,8 @@ public actor SyncEngine {
     /// Returns what ends with the first watch's answer, when one is asked.
     @discardableResult
     private func watchGit() -> Task<Void, Never>? {
-        guard snapshot.live, verified, !waitingForChat, !stopped else { return nil }
+        // A workspaceless server has no workspaces to watch.
+        guard snapshot.live, verified, !waitingForChat, !stopped, !client.workspaceless else { return nil }
         let ids = Set(snapshot.rows.compactMap(\.workspaceId))
         // Nothing to watch yet: home's first rows on a fresh install come with its bootstrap.
         guard gitWatcher == nil ? !ids.isEmpty : ids != gitInterest else { return nil }
@@ -1159,6 +1445,28 @@ public actor SyncEngine {
         return Task { for await _ in answered {} }
     }
 
+    /// A workspaceless server has no workspaces to watch: its tasks'
+    /// checkouts are read whole instead, once per connection and again on
+    /// their events, one read on its way and at most one after it.
+    /// Returns the read on its way.
+    @discardableResult
+    private func readTaskLines() -> Task<Void, Never>? {
+        guard verified, !waitingForChat, !stopped, client.workspaceless else { return nil }
+        guard taskLinesRead == nil else { taskLinesAgain = true; return taskLinesRead }
+        let generation = generation, id = UUID()
+        taskLinesID = id
+        let read = Task {
+            repeat {
+                taskLinesAgain = false
+                guard let read = try? await client.decode(TaskLineChanges.self, "GET", "/v0/tasks/repositories"), current(generation) else { break }
+                if read != taskLines { taskLines = read; derive() }
+            } while taskLinesAgain && current(generation)
+            if taskLinesID == id { taskLinesRead = nil }
+        }
+        taskLinesRead = read
+        return read
+    }
+
     private func receiveGit(_ states: [String: WorkspaceLineChanges]) {
         var changed = false
         for (id, state) in states where gitInterest.contains(id) {
@@ -1167,6 +1475,45 @@ public actor SyncEngine {
             changed = true
         }
         if changed { derive() }
+    }
+
+    // MARK: Messaging
+
+    /// Home's Channels and Direct messages follow the messaging list: a
+    /// state that changes no row draws nothing.
+    private func followMessaging() async {
+        guard messagingFollowing == nil else { return }
+        await messaging.start()
+        let states = await messaging.states()
+        messagingFollowing = Task { [weak self] in
+            for await state in states {
+                guard let self else { return }
+                await self.messagingChanged(state)
+            }
+        }
+    }
+
+    private func messagingChanged(_ state: MessagingLibrary.State) {
+        let me = desktop?.profile?.userId
+        let before = messagingRows(me: me)
+        messagingState = state
+        guard desktop != nil, messagingRows(me: me) != before else { return }
+        derive()
+    }
+
+    private func messagingRows(me: String?) -> [Row] {
+        guard messagingState.available else { return [] }
+        let people = messagingState.people.merging(users) { _, known in known }
+        return MessagingRows.make(messagingState.channels, me: me, names: people.mapValues(\.name), photos: people.mapValues { $0.photo?.thumbhash })
+    }
+
+    /// Who the person is and the team as the bootstrap named them, told
+    /// once each time either changes.
+    private func tellMessaging(me: String?) {
+        guard cloud, messagingTold?.me != me || messagingTold?.users != users else { return }
+        messagingTold = (me, users)
+        let (messaging, users) = (messaging, users)
+        Task { await messaging.identify(me, people: users) }
     }
 
     // MARK: Feed
@@ -1295,6 +1642,85 @@ public actor SyncEngine {
         return try? await intents.enqueue(.archive, target: id, value: .object(["kind": .string(kind)]))
     }
 
+    /// Moves a bot or task (`move.kind`) in home's list: it stands where it
+    /// was put at once, and goes back only if the computer refuses.
+    @discardableResult
+    public func reorder(_ move: SidebarReorder.Move) async -> Intent? {
+        guard !stopped else { return nil }
+        // A pinned task or a group moves as the person's pins change.
+        switch move.kind {
+        case "pin":
+            guard let groupId = move.groupId else { return nil }
+            return await changePins(.pin(taskId: move.id, groupId: groupId, afterTaskId: move.afterId, newGroup: nil))
+        case "pinGroup":
+            return await changePins(.move(groupId: move.id, afterGroupId: move.afterId))
+        default: break
+        }
+        return try? await intents.enqueue(.reorder, target: move.id, value: .object(["kind": .string(move.kind), "afterId": move.afterId.map(JSONValue.string) ?? .null]))
+    }
+
+    // MARK: Pinned tasks
+
+    /// Changes the person's pins (`PinChange`): home shows it at once, and
+    /// the server's answer, the whole state, replaces what was held.
+    @discardableResult
+    public func changePins(_ change: PinChange) async -> Intent? {
+        guard !stopped, desktop?.taskPins != nil else { return nil }
+        let (kind, target, value) = change.intent
+        return try? await intents.enqueue(kind, target: target, value: value)
+    }
+
+    /// The person's pins as home shows them now; nil on a server without them.
+    public func taskPins() -> TaskPins? { snapshot.taskPins }
+
+    /// A group's picture: the bytes (PNG, JPEG, WebP or GIF, at most 8 MB)
+    /// become its icon. Sent at once, not kept: the person waits on it.
+    public func setPinGroupImage(_ groupId: String, data: Data, contentType: String) async throws {
+        let response = try await client.send("PUT", "/v0/task-pin-groups/\(AgentClient.escape(groupId))/image", raw: data,
+                                             headers: ["Content-Type": contentType], category: .file)
+        adoptPins(try Self.pinsAnswer(response.body))
+    }
+
+    /// One pin change to its route; its answer, the whole state, is kept.
+    /// Gone already counts as done; any other 4xx but 408 and 429 is a refusal.
+    func deliverPin(_ intent: Intent) async throws {
+        guard let change = PinChange(intent) else { return }
+        let (method, path, body) = change.request(mutationId: intent.id)
+        do {
+            let response = try await client.send(method, path, json: body)
+            // What it sent back to Recent stays on top until the server's
+            // memberships say so themselves.
+            switch change {
+            case .unpin(let taskId): returned[taskId] = Double(intent.createdAt)
+            case .delete(let groupId):
+                for (offset, task) in (desktop?.taskPins?.group(groupId)?.tasks ?? []).enumerated() {
+                    returned[task.taskId] = Double(intent.createdAt) - Double(offset)
+                }
+            default: break
+            }
+            if let pins = try? Self.pinsAnswer(response.body) { adoptPins(pins) }
+        } catch AgentClientError.status(404, _, _) {
+            // The task or group is gone: nothing left to do.
+        } catch let error as AgentClientError {
+            if let status = error.status, (400..<500).contains(status), status != 408, status != 429 {
+                throw IntentRefusal(Store.describe(error))
+            }
+            throw error
+        }
+    }
+
+    nonisolated static func pinsAnswer(_ body: Data) throws -> TaskPins {
+        struct Answer: Decodable { var taskPins: TaskPins }
+        do { return try JSONDecoder().decode(Answer.self, from: body).taskPins } catch { throw AgentClientError.invalidResponse }
+    }
+
+    /// Pins the server answered with, kept when newer than those held.
+    private func adoptPins(_ pins: TaskPins) {
+        guard desktop != nil, let next = TaskPins.newest(desktop?.taskPins, pins), next != desktop?.taskPins else { return }
+        desktop?.taskPins = next
+        derive()
+    }
+
     /// Leaves a task or Surface (`kind`): out of this person's list at once.
     @discardableResult
     public func leave(kind: String, id: String) async -> Intent? {
@@ -1312,6 +1738,44 @@ public actor SyncEngine {
               !surface.members.contains(where: { $0.userId == desktop.profile?.userId }),
               !waiting.contains(where: { $0.kind == .join && $0.target == surfaceId }) else { return }
         _ = try? await intents.enqueue(.join, target: surfaceId, value: .object(["kind": .string("surface")]))
+    }
+
+    /// What opening `agentId`'s conversation means for its task, as home
+    /// holds it now with what this phone is bringing in (`TaskAccess`);
+    /// nil for no task's, or before home is read.
+    public func taskAccess(agentId: String) -> TaskAccess? {
+        guard let desktop, var access = TaskAccess.of(agentId: agentId, in: desktop, bringing: Set(overlay.brought.keys)) else { return nil }
+        if overlay.brought[access.taskId] != nil {
+            let taskID = access.taskId
+            access.pendingID = waiting.last { $0.target == taskID && ($0.kind == .join || $0.kind == .unarchive) }?.id
+                ?? settling.last { $0.intent.target == taskID && ($0.intent.kind == .join || $0.intent.kind == .unarchive) }?.intent.id
+        }
+        return access
+    }
+
+    /// Brings the person into a task they opened: joins one they left, and
+    /// restores one archived (or still being archived) that is theirs to
+    /// restore, then joins it. It is in their list at once, kept and sent
+    /// as any intent. Nil when there is nothing to do or it wasn't kept.
+    @discardableResult
+    public func bringIn(_ access: TaskAccess) async -> Intent? {
+        guard !stopped else { return nil }
+        let value: JSONValue = .object(["kind": .string("task")])
+        switch access.state {
+        case .join: return try? await intents.enqueue(.join, target: access.taskId, value: value)
+        case .restore: return try? await intents.enqueue(.unarchive, target: access.taskId, value: value)
+        case .archiving where access.mayRestore: return try? await intents.enqueue(.unarchive, target: access.taskId, value: value)
+        case .member, .archiving, .locked: return nil
+        }
+    }
+
+    /// Whether `id` reached the server, waiting `limit` at most; false when
+    /// it was refused.
+    public func settled(_ id: String, within limit: Duration) async -> Bool {
+        switch await intents.verdict(id, within: limit) {
+        case .taken: true
+        default: false
+        }
     }
 
     /// Names a task or bot (`kind`): the row wears it at once.
@@ -1356,7 +1820,8 @@ public actor SyncEngine {
     private func intentsChanged(_ list: [Intent]) async {
         let ids = Set(list.map(\.id)), slots = Set(list.map(\.slot))
         var taken = false
-        for intent in waiting where !intent.kind.isTodo && !intent.kind.isFeed && !ids.contains(intent.id) && !slots.contains(intent.slot) {
+        // A pin change's answer, the whole state, is kept as it lands: nothing settles.
+        for intent in waiting where !intent.kind.isTodo && !intent.kind.isFeed && !intent.kind.isPin && !ids.contains(intent.id) && !slots.contains(intent.slot) {
             if refusedIds.remove(intent.id) != nil { continue }
             settling.append((intent, reads))
             taken = true
@@ -1419,7 +1884,7 @@ public actor SyncEngine {
                 switch kind {
                 case "task": try await client.renameTask(intent.target, name: title, mutationId: intent.id)
                 case "bot": try await client.renameBot(intent.target, name: title, mutationId: intent.id)
-                case "surface": try await client.renameSurface(intent.target, name: title, mutationId: intent.id)
+                case "artifact": try await client.renameArtifact(intent.target, title: title, mutationId: intent.id)
                 default: return
                 }
             case .archive:
@@ -1428,16 +1893,25 @@ public actor SyncEngine {
                 case "agent": try await client.archiveAgent(intent.target, mutationId: intent.id)
                 default: try await client.archiveTask(intent.target)
                 }
+            case .reorder:
+                let afterId = intent.value["afterId"]?.stringValue
+                if kind == "bot" { try await client.reorderBot(intent.target, after: afterId, mutationId: intent.id) } else { try await client.reorderTask(intent.target, after: afterId, mutationId: intent.id) }
             case .leave:
                 if kind == "surface" { try await client.leaveSurface(intent.target, mutationId: intent.id) } else { try await client.leaveTask(intent.target, mutationId: intent.id) }
             case .join:
-                try await client.joinSurface(intent.target, mutationId: intent.id)
+                if kind == "task" { try await client.joinTask(intent.target, mutationId: intent.id) } else { try await client.joinSurface(intent.target, mutationId: intent.id) }
+            case .unarchive where kind == "task":
+                // Back, then in their list: a server that already joins on
+                // unarchive takes the join as nothing new. Its mutation is
+                // its own, as joining twice changes nothing.
+                try await client.unarchiveTask(intent.target, mutationId: intent.id)
+                try await client.joinTask(intent.target)
             case .answer:
                 guard let agentId = intent.value["agentId"]?.stringValue, let answers = answers(intent.value) else { return }
                 _ = try await client.answerQuestion(agentId, questionId: intent.target, answers: answers, mutationId: intent.id)
             case .unarchive, .delete:
                 throw IntentRefusal("")
-            case .todoCreate, .todoText, .todoStatus, .todoMove, .feedSeen, .feedReadAll:
+            case .todoCreate, .todoText, .todoStatus, .todoMove, .feedSeen, .feedReadAll, .pin, .unpin, .pinGroupEdit, .pinGroupMove, .pinGroupDelete:
                 // `TodoLibrary.deliver` and `FeedLibrary.deliver` send these.
                 throw IntentRefusal("")
             }
@@ -1570,7 +2044,12 @@ public actor SyncEngine {
                     for listener in messageListeners.values where listener.agentID == message.agentID { listener.continuation.yield(.failed(message.id, message.failure ?? "")) }
                     continue
                 }
-                do { try await Task.sleep(for: .seconds(min(30, 1 << min(attempt, 5)))) } catch { return }
+                let delay = Duration.seconds(min(30, 1 << min(attempt, 5)))
+                let backoff = Task { _ = try? await Task.sleep(for: delay) }
+                messageBackoff = backoff
+                await withTaskCancellationHandler { await backoff.value } onCancel: { backoff.cancel() }
+                if messageBackoff == backoff { messageBackoff = nil }
+                guard !Task.isCancelled else { return }
                 attempt += 1
             }
         }
@@ -1579,6 +2058,16 @@ public actor SyncEngine {
 
 /// The engine's database as the intent outbox's storage: the outbox is
 /// made with the engine, before its database opens off the main thread.
+/// Pin changes to the engine, which keeps each answer.
+final class PinDelivery: @unchecked Sendable {
+    weak var engine: SyncEngine?
+
+    func deliver(_ intent: Intent) async throws {
+        guard let engine else { throw CancellationError() }
+        try await engine.deliverPin(intent)
+    }
+}
+
 final class EngineIntentStorage: IntentStorage, @unchecked Sendable {
     /// Set once, as the engine finishes its init.
     weak var engine: SyncEngine?
@@ -1602,7 +2091,7 @@ extension SyncEngine {
 
 /// The engine's checkpoints as the todo lists' keep, made with the engine
 /// like `EngineIntentStorage`.
-final class EngineResources: TodoKeep, FeedKeep, @unchecked Sendable {
+final class EngineResources: TodoKeep, FeedKeep, MessagingKeep, @unchecked Sendable {
     /// Set once, as the engine finishes its init.
     weak var engine: SyncEngine?
 

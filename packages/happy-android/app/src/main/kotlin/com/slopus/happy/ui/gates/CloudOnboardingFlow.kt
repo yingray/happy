@@ -1,9 +1,20 @@
 package com.slopus.happy.ui.gates
 
-import android.app.Activity
+import com.slopus.happy.ui.connection.LocalAgentPictures
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RawRes
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Text
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import com.slopus.happy.ui.theme.happyTextStyle
+import com.slopus.happy.ui.connection.Spinner
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -21,7 +32,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -29,7 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -41,37 +56,52 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
+import androidx.navigation.NavDestination
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.toRoute
+import com.slopus.happy.analytics.AnalyticsReasons
+import com.slopus.happy.analytics.InviteSurface
 import com.slopus.happy.AppGraph
 import com.slopus.happy.R
 import com.slopus.happy.agent.Permission
+import com.slopus.happy.agent.WireProfileResponse
+import com.slopus.happy.agent.decode
 import com.slopus.happy.connection.HappyCloud
 import com.slopus.happy.onboarding.CloudOnboarding
 import com.slopus.happy.onboarding.OnboardingApi
+import com.slopus.happy.agent.AgentSession
+import com.slopus.happy.onboarding.Event
+import com.slopus.happy.onboarding.OnboardingFlow
+import com.slopus.happy.onboarding.Screen
+import com.slopus.happy.onboarding.Top
 import com.slopus.happy.onboarding.OnboardingGate
-import com.slopus.happy.onboarding.OnboardingIncomplete
 import com.slopus.happy.onboarding.OnboardingPlan
 import com.slopus.happy.ui.HomeRoute
+import com.slopus.happy.ui.conversation.ConversationRoute
 import com.slopus.happy.ui.connection.CloudAction
 import com.slopus.happy.ui.connection.CloudFrame
 import com.slopus.happy.ui.connection.CloudProfileScreen
 import com.slopus.happy.ui.connection.NotePill
-import com.slopus.happy.ui.connection.ProfilePicturePicker
 import com.slopus.happy.ui.connection.rememberPersonSeed
 import com.slopus.happy.ui.connection.rememberPhoto
 import com.slopus.happy.ui.connection.rememberProfilePhotoPicker
-import com.slopus.happy.ui.conversation.openChiefOfStaff
 import com.slopus.happy.agent.CloudDestination
 import com.slopus.happy.agent.CloudProviders
 import com.slopus.happy.plugins.ClusterPlugins
+import com.slopus.happy.plugins.InstallationStatus
+import com.slopus.happy.plugins.PluginAuthMethod
+import com.slopus.happy.plugins.PluginsState
 import com.slopus.happy.plugins.PluginsSource
-import com.slopus.happy.ui.connection.destinations
-import com.slopus.happy.ui.connection.openProviderFlow
+import com.slopus.happy.ui.connection.rememberDestinations
+import com.slopus.happy.agent.CloudProvidersSource
+import com.slopus.happy.agent.CloudSignInRun
 import com.slopus.happy.ui.plugins.PluginRoute
 import com.slopus.happy.ui.page
+import com.slopus.happy.ui.NavMotion
+import com.slopus.happy.ui.start.GrainGradient
 import com.slopus.happy.ui.start.StartSpec
+import com.slopus.happy.ui.browser.openCustomTab
 import com.slopus.happy.ui.theme.HappyTheme
 import com.slopus.happy.onboarding.TeamInvites
 import com.slopus.happy.push.PushServices
@@ -81,6 +111,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -89,168 +120,313 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 
-/** A Happy Cloud server's onboarding over its home, for connection [connectionId]. */
+/** A Happy Cloud server's onboarding over its home, for connection [connectionId]: its [OnboardingFlow]'s walk. */
 @Serializable data class CloudOnboardingRoute(val connectionId: String)
 
 object CloudOnboardingTags {
     const val PROGRESS = "cloudOnboarding.progress"
     const val PROBLEM = "cloudOnboarding.problem"
+    /** The bar's ✕: Save and exit, which closes the walk onto the server's home, whether or not a step blocks. */
+    const val SAVE_EXIT = "cloudOnboarding.saveExit"
     fun screen(key: String) = "cloudOnboarding.screen.$key"
 }
 
 fun NavGraphBuilder.cloudOnboardingRoutes(graph: AppGraph, nav: NavHostController) {
-    page<CloudOnboardingRoute> { entry -> CloudOnboardingPage(graph, nav, entry.toRoute<CloudOnboardingRoute>().connectionId) }
+    page<CloudOnboardingRoute> { entry -> CloudOnboardingPage(graph, nav, entry.toRoute<CloudOnboardingRoute>()) }
+}
+
+@Composable
+fun rememberCloudOnboarding(graph: AppGraph, connectionId: String?): AgentSession? = remember(connectionId) {
+    connectionId?.let(graph.agentSessions::session)?.also { it.onboarding?.send(Event.Opened()) }
 }
 
 /**
- * Shows the open connection's onboarding over its home whenever the server
- * says something is left for the person ([OnboardingPlan]) and home is on
- * screen: again whenever it stops being finished (nothing latches), and
- * after Not Now only while a gate blocks.
+ * Over home from its first frame while the flow is [OnboardingFlow.covered]:
+ * the gradient the steps open on, so home never shows before them. Never a
+ * blank wait: a moment on, it says what is opening.
  */
 @Composable
-fun CloudOnboardingEffect(graph: AppGraph, nav: NavHostController, connectionId: String?) {
-    val source = remember(connectionId) { connectionId?.let { graph.agentSessions.session(it)?.onboarding } } ?: return
-    val onboarding by source.current.collectAsStateWithLifecycle()
-    val later by source.later.collectAsStateWithLifecycle()
-    val entry by nav.currentBackStackEntryAsState()
-    val home = entry?.destination?.hasRoute<HomeRoute>() == true
-    LaunchedEffect(onboarding, later, home) {
-        val now = onboarding ?: return@LaunchedEffect
-        if (!home || OnboardingPlan.of(now).step == null) return@LaunchedEffect
-        if (later && now.gates.none { it.blocking }) return@LaunchedEffect
-        nav.navigate(CloudOnboardingRoute(connectionId!!)) { launchSingleTop = true }
+fun CloudOnboardingCoverView(session: AgentSession?) {
+    val covered = session?.onboarding?.flow?.collectAsStateWithLifecycle()?.value?.covered == true
+    val dark = HappyTheme.colors.dark
+    AnimatedVisibility(covered, enter = EnterTransition.None, exit = fadeOut(tween(COVER_FADE_MILLIS))) {
+        // Nothing under it is touched meanwhile.
+        Box(Modifier.fillMaxSize().pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } }) {
+            GrainGradient(palette = if (dark) StartSpec.darkPalette else StartSpec.lightPalette, modifier = Modifier.fillMaxSize())
+            // Said only once the wait is one: a blink of words would be a flash.
+            var says by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { delay(COVER_SAYS_MILLIS); says = true }
+            AnimatedVisibility(says, enter = fadeIn(tween(COVER_FADE_MILLIS)), modifier = Modifier.align(Alignment.Center)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Spinner()
+                    val server = session?.server
+                    Text(
+                        stringResource(R.string.cloud_connecting, HappyCloud.handle(server) ?: server.orEmpty()),
+                        style = happyTextStyle(fontSize = 17, lineHeight = 22, weight = FontWeight.SemiBold),
+                        color = if (dark) StartSpec.darkText else StartSpec.lightText,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 32.dp),
+                    )
+                }
+            }
+        }
     }
 }
 
+private fun topOf(destination: NavDestination?): Top = when {
+    destination?.hasRoute<HomeRoute>() == true -> Top.Home
+    destination?.hasRoute<CloudOnboardingRoute>() == true -> Top.Walk
+    else -> Top.Other
+}
+
+private const val COVER_FADE_MILLIS = 250
+private const val COVER_SAYS_MILLIS = 300L
+private const val COVER_LIMIT_MILLIS = 3_000L
+
+/** Reconcile against the live stack and flow together, including a restored walk. */
 @Composable
-private fun CloudOnboardingPage(graph: AppGraph, nav: NavHostController, connectionId: String) {
-    val session = remember(connectionId) { graph.agentSessions.session(connectionId) } ?: return
-    val source = session.onboarding ?: return
-    val onboarding = source.current.collectAsStateWithLifecycle().value ?: return
-    val permissions by session.permissions.collectAsStateWithLifecycle()
-    val photoBytes by session.profile.photo.collectAsStateWithLifecycle()
-    val profile by session.profile.state.collectAsStateWithLifecycle()
-    var finishing by remember { mutableStateOf(false) }
-    // A step kept on screen after its gate is done (more invites to send), until it lets the flow go on.
-    var held by remember { mutableStateOf<OnboardingGate?>(null) }
-    val plan = OnboardingPlan.of(onboarding)
-    val step = held?.let { gate -> OnboardingPlan.Step.Gate(onboarding.gates.firstOrNull { it.id == gate.id } ?: gate) } ?: plan.step(showing = true)
-    // Nothing left and no finish to show (a server without gates): the flow goes.
-    LaunchedEffect(step == null) { if (step == null && !finishing) nav.popBackStack() }
-    step ?: return
-    val blocks = !onboarding.legacy && onboarding.gates.any { it.blocking }
-    val activity = LocalContext.current as? Activity
-    val notNow = { source.putAway(); nav.popBackStack(); Unit }
-    // A gate that blocks keeps the person here: Back leaves the app instead, as from home.
-    BackHandler { if (blocks) activity?.moveTaskToBack(true) else notNow() }
-    val client = session.client
-    val context = LocalContext.current
-    val shownGate = (step as? OnboardingPlan.Step.Gate)?.gate
-    // Back from the notification settings, the foreground's registration completes the gate.
-    if (shownGate?.kind is OnboardingGate.Kind.MobileApp) {
-        LaunchedEffect(connectionId) { graph.cloudPush.registered.filter { it == connectionId }.collect { runCatching { source.check() } } }
+fun CloudOnboardingEffect(graph: AppGraph, nav: NavHostController, session: AgentSession?) {
+    val driver = session?.onboarding ?: return
+    val connectionId = session.connectionId
+    val flow by driver.flow.collectAsStateWithLifecycle()
+    val entry by nav.currentBackStackEntryAsState()
+    val top = topOf(entry?.destination)
+    DisposableEffect(driver) { onDispose { driver.send(Event.Shown(Top.Other)) } }
+    LaunchedEffect(driver, flow.covered, top, flow.screen is Screen.Finishing) {
+        if (!flow.covered) return@LaunchedEffect
+        delay(if (top == Top.Home || entry == null) COVER_LIMIT_MILLIS else NavMotion.DURATION_MILLIS.toLong())
+        driver.send(Event.Settled)
     }
-    val meets = onboarding.opensAdminBot(byRole = permissions.allows(Permission.CONTENT_WRITE) && permissions.allows(Permission.BOTS_MANAGE))
-    CloudOnboardingFlow(
-        onboarding = onboarding,
-        step = step,
-        progress = if (plan.count > 1) plan.progress else null,
-        handle = HappyCloud.handle(session.server) ?: session.server.orEmpty(),
-        seed = rememberPersonSeed(graph, connectionId),
-        name = profile.name,
-        photo = rememberPhoto(photoBytes),
-        meets = meets,
-        actions = OnboardingActions(
-            skip = { id -> source.took(OnboardingApi.skip(client, id)) },
-            check = { source.check() },
-            saveName = { name -> session.profile.rename(name); source.check() },
-            savePhoto = { jpeg -> session.profile.setPhoto(jpeg); source.check() },
-            finish = {
-                finishing = true
-                try {
-                    if (!onboarding.legacy) OnboardingApi.complete(client)
-                    nav.popBackStack()
-                    if (meets) nav.openChiefOfStaff(connectionId, "")
-                } catch (e: OnboardingIncomplete) {
-                    finishing = false
-                    source.refresh()
-                } catch (e: Exception) {
-                    finishing = false
-                    throw e
+    LaunchedEffect(driver, flow.screen, entry) {
+        val now = topOf(nav.currentBackStackEntry?.destination)
+        driver.send(Event.Shown(now))
+        val current = driver.flow.value
+        val screen = current.screen
+        when {
+            now == Top.Other -> Unit
+            screen is Screen.Landing -> {
+                nav.navigate(ConversationRoute(connectionId, screen.agent)) {
+                    if (now == Top.Walk) popUpTo<CloudOnboardingRoute> { inclusive = true }
                 }
-            },
-            web = HappyCloud.webApp(session.server),
-            pictures = session.pictures,
-            onNotNow = notNow.takeUnless { blocks },
-            renameBot = { bot, name -> OnboardingApi.renameAdminBot(client, bot.botId, name, bot.version); source.check() },
-            inference = (step as? OnboardingPlan.Step.Gate)?.takeIf { it.gate.kind is OnboardingGate.Kind.Inference }?.let {
-                val allowed = destinations(session)
-                InferenceHost(
-                    offer = { CloudProviders.capabilities(client) },
-                    custom = CloudDestination.Team in allowed,
-                    allowed = allowed.isNotEmpty(),
-                    // The gate is the server's: the team's connection where the role lets it.
-                    open = { flow -> nav.openProviderFlow(connectionId, flow, CloudDestination.Team) },
-                )
-            },
-            plugins = (step as? OnboardingPlan.Step.Gate)?.takeIf { it.gate.kind is OnboardingGate.Kind.Plugins }?.let {
-                val scope = rememberCoroutineScope()
-                val plugins = remember(session) {
-                    PluginsSource(ClusterPlugins(client) { session.permissions.value.allows(Permission.MCP_MANAGE) }, session.events, scope)
-                }
-                PluginsHost(plugins.state, open = { key -> nav.navigate(PluginRoute(connectionId, key)) }, refresh = plugins::refresh)
-            },
-            teammates = shownGate?.takeIf { it.kind is OnboardingGate.Kind.Teammates }?.let { gate ->
-                TeammatesHost(
-                    invite = { email -> TeamInvites.invite(client, email) },
-                    share = { link -> shareLink(context, link) },
-                    hold = { keep -> held = if (keep) gate else null },
-                )
-            },
-            notifications = (shownGate?.kind as? OnboardingGate.Kind.MobileApp)?.let { app ->
-                val permission = rememberNotificationPermission()
-                val services = remember(context) { PushServices.get(context) }
-                NotificationsHost(
-                    turnOn = {
-                        when {
-                            !withContext(Dispatchers.IO) { services.fcm.supported } -> PushOutcome.Unsupported
-                            !permission.requestOrOpenSettings().granted -> PushOutcome.Denied
-                            else -> coroutineScope {
-                                // Listening before asking, so a quick registration isn't missed.
-                                val taken = async(start = CoroutineStart.UNDISPATCHED) { graph.cloudPush.registered.first { it == connectionId } }
-                                graph.cloudPush.refresh()
-                                withTimeoutOrNull(REGISTRATION_WAIT) { taken.await() } ?: run {
-                                    taken.cancel()
-                                    throw IllegalStateException("push registration not taken")
+                driver.send(Event.Landed)
+            }
+            current.walking && now == Top.Home -> nav.navigate(CloudOnboardingRoute(connectionId))
+            !current.walking && now == Top.Walk -> nav.popBackStack()
+        }
+    }
+    val profiled = "profile" in flow.passed || flow.onboarding?.gate("profile")?.status == OnboardingGate.Status.Done
+    LaunchedEffect(profiled) {
+        if (!profiled) return@LaunchedEffect
+        val picture = graph.cloudOnboardingMarks.takePicture(session.server) ?: return@LaunchedEffect
+        runCatching { session.client.sendBytes("PUT", "/v0/node/avatar", picture, mapOf("Content-Type" to "image/jpeg")) }
+    }
+}
+
+/**
+ * The walk, desktop's steps in the server's order ([OnboardingPlan],
+ * happy-desktop AppCloudOnboarding.tsx), its words and its moves: Continue
+ * once a step is done, Skip for now on an optional one still open, and
+ * Save and exit, which closes the walk onto home whether or not a step
+ * blocks. There is no way back to an earlier step. Every move is an
+ * [Event] to the flow, which says what is next.
+ */
+@Composable
+private fun CloudOnboardingPage(graph: AppGraph, nav: NavHostController, route: CloudOnboardingRoute) {
+    val connectionId = route.connectionId
+    val session = remember(connectionId) { graph.agentSessions.session(connectionId) } ?: return
+    val driver = session.onboarding ?: return
+    val flow by driver.flow.collectAsStateWithLifecycle()
+    val onboarding = flow.onboarding ?: return
+    // The last step shown stays on screen as the walk leaves.
+    val live = flow.plan?.takeIf { it.current != null }
+    var last by remember { mutableStateOf(live) }
+    if (live != null) SideEffect { last = live }
+    val shown = live ?: last ?: return
+    val current = shown.current ?: return
+    val profile by session.profile.state.collectAsStateWithLifecycle()
+    val finishing = flow.screen is Screen.Finishing
+    val client = session.client
+    // The system back closes the walk as ✕ does, never steps back to an earlier step. Held while the walk finishes.
+    BackHandler(flow.screen == Screen.Walking || finishing) { driver.send(Event.Exit) }
+    val context = LocalContext.current
+    // Each gate once as it comes to the screen: not again on a re-render, a rotation or a return from the background.
+    var viewedGate by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(current.id) {
+        if (viewedGate == current.id) return@LaunchedEffect
+        // Kept only once told: nothing of it while analytics is off.
+        if (graph.onboardingWalks.viewed(connectionId, current, System.currentTimeMillis())) viewedGate = current.id
+    }
+    // Apart from its arrival: a gate on screen may come to hold the person, or let them pass, as the server answers.
+    LaunchedEffect(current.id, shown.stance) { graph.onboardingWalks.stance(connectionId, current, shown.stance) }
+    // A gate viewed open is done or skipped once the server says so.
+    LaunchedEffect(onboarding) { onboarding.gates.forEach { graph.onboardingWalks.changed(connectionId, it, System.currentTimeMillis()) } }
+    // Back from the notification settings, the foreground's registration completes the gate.
+    if (current.kind is OnboardingGate.Kind.MobileApp) {
+        LaunchedEffect(connectionId) { graph.cloudPush.registered.filter { it == connectionId }.collect { runCatching { driver.check() } } }
+    }
+    // Create your profile prefilled, as iOS: the name the server has, read here when the profile isn't read yet.
+    val saved by produceState<String?>(null, connectionId, current.kind == OnboardingGate.Kind.Profile) {
+        if (current.kind != OnboardingGate.Kind.Profile || profile.name.isNotEmpty()) return@produceState
+        value = try {
+            client.decode<WireProfileResponse>("GET", "/v0/profile").profile.name
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+    val pageScope = rememberCoroutineScope()
+    // The tools step wears each plugin's logo, as Plugins does.
+    CompositionLocalProvider(LocalAgentPictures provides session.pictures) {
+        CloudOnboardingFlow(
+            onboarding = onboarding,
+            plan = shown,
+            server = graph.cloudOnboardingMarks.name(session.server) ?: session.server.orEmpty(),
+            seed = rememberPersonSeed(graph, connectionId),
+            name = profile.name.ifEmpty { saved.orEmpty() },
+            actions = OnboardingActions(
+                skip = { id -> driver.skip(id) { OnboardingApi.skip(client, id) } },
+                check = driver::check,
+                saveName = { name -> session.profile.rename(name); driver.check() },
+                savePhoto = { jpeg -> session.profile.setPhoto(jpeg); driver.check() },
+                web = HappyCloud.webApp(session.server),
+                exit = { driver.send(Event.Exit) }.takeUnless { finishing },
+                done = shown.currentDone && shown.stance == OnboardingPlan.Stance.Act,
+                skippable = shown.skippable,
+                leave = { driver.send(Event.Leave(current.id)) },
+                // Home waits for the computer, and this walk goes from the stack untouched: Continue on this phone brings it back where it was.
+                onComputer = {
+                    pageScope.launch {
+                        session.awaitComputerSetup()
+                        nav.popBackStack<HomeRoute>(inclusive = false)
+                    }
+                    Unit
+                }.takeUnless { finishing },
+                inference = current.takeIf { it.kind is OnboardingGate.Kind.Inference }?.let {
+                    // Only where what is added is kept, and whether Bedrock and a custom endpoint show: the step itself is the server's word.
+                    val allowed = rememberDestinations(session)
+                    val team = CloudDestination.Team in allowed
+                    val scope = androidx.compose.runtime.key(session, team) { rememberCoroutineScope() }
+                    val providers = remember(scope) {
+                        CloudProvidersSource(
+                            { CloudProviders.read(client) },
+                            { CloudProviders.signIns(client) },
+                            session.events,
+                            scope,
+                            readCustom = if (team) suspend { CloudProviders.customCount(client) } else null,
+                        )
+                    }
+                    remember(providers, allowed) {
+                        InferenceHost(
+                            providers = providers.connections,
+                            capabilities = providers.capabilities,
+                            customCount = providers.customCount,
+                            allowed = allowed,
+                            addCredential = { to, vendor, kind, secret ->
+                                CloudProviders.addCredential(client, CloudProviders.container(to, vendor), vendor, kind, secret)
+                                graph.onboardingWalks.connected(connectionId, vendor)
+                            },
+                            signIn = { vendor, to, runScope ->
+                                CloudSignInRun(client, runScope, vendor, to, signedIn = { graph.onboardingWalks.connected(connectionId, vendor) })
+                            },
+                            defineCustom = { draft ->
+                                CloudProviders.defineCustom(client, draft)
+                                graph.onboardingWalks.connected(connectionId, "custom")
+                            },
+                            saveBedrockRegion = { region -> CloudProviders.saveBedrockRegion(client, region) },
+                            // The connections, and the gate, which a first account completes.
+                            changed = {
+                                providers.retry()
+                                scope.launch { runCatching { driver.check() } }
+                            },
+                        )
+                    }
+                },
+                plugins = current.takeIf { it.kind is OnboardingGate.Kind.Plugins }?.let {
+                    val scope = rememberCoroutineScope()
+                    val plugins = remember(session) {
+                        PluginsSource(ClusterPlugins(client) { session.permissions.value.allows(Permission.MCP_MANAGE) }, session.events, scope)
+                    }
+                    val dark = HappyTheme.colors.dark
+                    PluginsHost(
+                        plugins.state,
+                        open = { key ->
+                            // A plugin that signs in on the web (GitHub's App) goes straight to that page; any other to its own.
+                            val snapshot = (plugins.state.value as? PluginsState.Loaded)?.snapshot
+                            val plugin = snapshot?.plugin(key)
+                            val method = plugin?.authMethods?.firstOrNull { it is PluginAuthMethod.OAuth }
+                            if (snapshot == null || plugin == null || method == null || !snapshot.mayInstall(plugin)) {
+                                nav.navigate(PluginRoute(connectionId, key))
+                            } else {
+                                scope.launch {
+                                    runCatching {
+                                        plugins.write {
+                                            val id = snapshot.installationsOf(key).firstOrNull { it.status != InstallationStatus.Active }?.id ?: install(plugin)
+                                            connect(id, method.id)
+                                        }
+                                    }.onSuccess { openCustomTab(context, it, dark) }.onFailure { nav.navigate(PluginRoute(connectionId, key)) }
                                 }
-                                PushOutcome.Registered
                             }
-                        }
-                    },
-                    openSettings = permission::openSettings,
-                    store = { openUrl(context, app.playStoreUrl ?: PLAY_STORE) },
-                )
-            },
-        ),
-    )
+                        },
+                        refresh = plugins::refresh,
+                    )
+                },
+                teammates = current.takeIf { it.kind is OnboardingGate.Kind.Teammates }?.let {
+                    TeammatesHost(
+                        invite = { email ->
+                            val account = graph.analyticsAccount(connectionId)
+                            TeamInvites.invite(client, email).also { AnalyticsReasons.inviteCreated(link = email == null, InviteSurface.Onboarding, account) }
+                        },
+                        share = { link -> shareLink(context, link) },
+                    )
+                },
+                notifications = (current.kind as? OnboardingGate.Kind.MobileApp)?.let { app ->
+                    val permission = rememberNotificationPermission()
+                    val services = remember(context) { PushServices.get(context) }
+                    NotificationsHost(
+                        turnOn = {
+                            when {
+                                !withContext(Dispatchers.IO) { services.fcm.supported } -> PushOutcome.Unsupported
+                                !permission.requestOrOpenSettings().granted -> PushOutcome.Denied
+                                else -> coroutineScope {
+                                    // Listening before asking, so a quick registration isn't missed.
+                                    val taken = async(start = CoroutineStart.UNDISPATCHED) { graph.cloudPush.registered.first { it == connectionId } }
+                                    graph.cloudPush.refresh()
+                                    withTimeoutOrNull(REGISTRATION_WAIT) { taken.await() } ?: run {
+                                        taken.cancel()
+                                        throw IllegalStateException("push registration not taken")
+                                    }
+                                    PushOutcome.Registered
+                                }
+                            }
+                        },
+                        openSettings = permission::openSettings,
+                        store = { openUrl(context, app.playStoreUrl ?: PLAY_STORE) },
+                    )
+                },
+            ),
+        )
+    }
 }
 
 /** What the flow's screens do, each answered by the server's onboarding as it is next. */
 class OnboardingActions(
+    /** Skips an optional step, then leaves it. */
     val skip: suspend (gateId: String) -> Unit,
     val check: suspend () -> Unit,
     val saveName: suspend (String) -> Unit,
     val savePhoto: suspend (ByteArray) -> Unit,
-    /** Completes onboarding and leaves; throws when it couldn't. */
-    val finish: suspend () -> Unit,
     /** The server in the web app, for what this server takes only there (invites, where it has no route for them). */
     val web: String?,
-    /** Not Now; null while a gate blocks. */
-    val onNotNow: (() -> Unit)?,
-    /** Names the admin bot. */
-    val renameBot: suspend (OnboardingGate.Kind.AdminBot, String) -> Unit = { _, _ -> },
-    /** The inference gate's chooser; null while it isn't shown. */
+    /** Save and exit: closes the walk onto the server's home; null while the flow finishes. */
+    val exit: (() -> Unit)?,
+    /** The step on screen is done: Continue leaves it. */
+    val done: Boolean = false,
+    /** Skip for now is offered: an optional step still open that the person can do. */
+    val skippable: Boolean = false,
+    /** Leaves the step on screen for the next one. */
+    val leave: () -> Unit = {},
+    /** The inference gate's providers; null while it isn't shown. */
     val inference: InferenceHost? = null,
     /** The plugins gate's catalog; null while it isn't shown. */
     val plugins: PluginsHost? = null,
@@ -258,9 +434,23 @@ class OnboardingActions(
     val teammates: TeammatesHost? = null,
     /** The mobileApp gate's push; null while it isn't shown. */
     val notifications: NotificationsHost? = null,
-    /** The server's pictures: the admin bot's. */
-    val pictures: com.slopus.happy.agent.AgentPictures? = null,
+    /**
+     * Set up AI on your computer: home waits for the computer's setup
+     * ([AgentSession.awaitComputerSetup]) instead of this walk, which is
+     * neither completed nor skipped by it; null while nothing can wait.
+     */
+    val onComputer: (() -> Unit)? = null,
 )
+
+/** The bar's round ✕: Save and exit, whether or not a step blocks. */
+@Composable
+internal fun exitAction(actions: OnboardingActions): CloudAction? = actions.exit?.let {
+    CloudAction(stringResource(R.string.cloud_onboarding_save_exit), it, tag = CloudOnboardingTags.SAVE_EXIT)
+}
+
+/** Continue on a step whose gate is done. */
+@Composable
+internal fun continueAction(actions: OnboardingActions): CloudAction = CloudAction(stringResource(R.string.common_continue), actions.leave)
 
 /** How long Turn on notifications waits for the server to take this phone's registration. */
 private const val REGISTRATION_WAIT = 20_000L
@@ -269,58 +459,34 @@ private const val REGISTRATION_WAIT = 20_000L
 internal const val PLAY_STORE = "https://play.google.com/store/apps/details?id=com.ex3ndr.happy"
 
 /**
- * The flow itself, one full screen per [step] on Happy Cloud's gradient,
- * each taking the last one's place as the server moves on; a short bar at
- * the top fills as gates are done ([progress], null for a flow of one).
+ * The flow itself, one full screen per step on Happy Cloud's gradient,
+ * each taking the last one's place as the person moves on; a short bar at
+ * the top fills as steps are done (hidden for a flow of one).
  */
 @Composable
 internal fun CloudOnboardingFlow(
     onboarding: CloudOnboarding,
-    step: OnboardingPlan.Step,
-    progress: Float?,
-    handle: String,
+    plan: OnboardingPlan,
+    server: String,
     seed: String,
     name: String?,
-    photo: ImageBitmap?,
-    meets: Boolean,
     actions: OnboardingActions,
 ) {
+    val gate = plan.current ?: return
     Box(Modifier.fillMaxSize()) {
         AnimatedContent(
-            targetState = step,
-            contentKey = ::stepKey,
+            targetState = gate.id to plan.stance,
             transitionSpec = { (slideInHorizontally { it / 4 } + fadeIn()) togetherWith fadeOut() },
             label = "onboarding",
-        ) { shown ->
-            Box(Modifier.fillMaxSize().testTag(CloudOnboardingTags.screen(stepKey(shown)))) {
-                when (shown) {
-                    is OnboardingPlan.Step.Gate -> GateScreen(shown.gate, handle, seed, name, photo, actions)
-                    OnboardingPlan.Step.Update -> {
-                        val context = LocalContext.current
-                        val store = (onboarding.gates.firstNotNullOfOrNull { it.kind as? OnboardingGate.Kind.MobileApp })?.playStoreUrl ?: PLAY_STORE
-                        Notice(
-                            R.raw.state_magic_wand,
-                            stringResource(R.string.cloud_onboarding_update_title),
-                            stringResource(R.string.cloud_onboarding_update_body),
-                            primary = stringResource(R.string.cloud_onboarding_update_action) to suspend { openUrl(context, store) },
-                            onNotNow = actions.onNotNow,
-                        )
-                    }
-                    is OnboardingPlan.Step.Waiting -> WaitingScreen(shown.gates, actions)
-                    OnboardingPlan.Step.Finish -> FinishScreen(onboarding, handle, meets, actions)
-                }
+        ) { (id, stance) ->
+            val shown = plan.gates.firstOrNull { it.id == id } ?: gate
+            Box(Modifier.fillMaxSize().testTag(CloudOnboardingTags.screen(id))) {
+                if (stance == OnboardingPlan.Stance.Act) GateScreen(shown, onboarding, server, seed, name, actions)
+                else HeldScreen(shown, stance, plan.owners, onboarding, actions)
             }
         }
-        // Only over a gate's own screen: waiting, updating and the finish aren't steps along it.
-        if (progress != null && step is OnboardingPlan.Step.Gate) Progress(progress, Modifier.align(Alignment.TopCenter))
+        if (plan.sequence.size > 1) Progress(plan.progress, Modifier.align(Alignment.TopCenter))
     }
-}
-
-private fun stepKey(step: OnboardingPlan.Step): String = when (step) {
-    is OnboardingPlan.Step.Gate -> step.gate.id
-    OnboardingPlan.Step.Update -> "update"
-    is OnboardingPlan.Step.Waiting -> "waiting"
-    OnboardingPlan.Step.Finish -> "finish"
 }
 
 /** A short capsule centred where the bar is, filling as gates are done. */
@@ -359,79 +525,49 @@ internal fun Notice(
     body: String,
     primary: Pair<String, suspend () -> Unit>?,
     secondary: Pair<String, suspend () -> Unit>? = null,
-    onNotNow: (() -> Unit)?,
+    actions: OnboardingActions,
     failure: String = stringResource(R.string.cloud_onboarding_couldnt_check),
     secondaryFailure: String = stringResource(R.string.cloud_onboarding_couldnt_skip),
 ) {
-    val scope = rememberCoroutineScope()
-    var running by remember { mutableStateOf<Int?>(null) }
-    var problem by remember { mutableStateOf<String?>(null) }
-    fun run(which: Int, failed: String, act: suspend () -> Unit) {
-        if (running != null) return
-        running = which
-        problem = null
-        scope.launch {
-            try {
-                act()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                problem = failed
-            } finally {
-                running = null
-            }
-        }
-    }
+    val runner = rememberRunner()
     CloudFrame(
         pinActions = true,
+        raised = true,
         title = title,
-        onBack = onNotNow,
+        onBack = null,
+        closeAction = exitAction(actions),
         body = body,
         art = art,
-        primary = primary?.let { (label, act) -> CloudAction(label, { run(0, failure, act) }, enabled = running == null, loading = running == 0) },
-        secondary = secondary?.let { (label, act) -> CloudAction(label, { run(1, secondaryFailure, act) }, enabled = running == null) },
+        primary = primary?.let { (label, act) -> CloudAction(label, { runner.run(0, failure, act) }, enabled = runner.running == null, loading = runner.running == 0) },
+        secondary = secondary?.let { (label, act) -> CloudAction(label, { runner.run(1, secondaryFailure, act) }, enabled = runner.running == null) },
     ) {
-        problem?.let { Box(Modifier.testTag(CloudOnboardingTags.PROBLEM)) { NotePill(it, HappyTheme.colors.textDestructive) } }
+        Problem(runner.problem)
     }
 }
 
-/** Skip for now on an optional gate's screen; the server's answer moves the flow on. */
 @Composable
-private fun skipFor(gate: OnboardingGate, actions: OnboardingActions): Pair<String, suspend () -> Unit>? =
-    if (gate.requirement == OnboardingGate.Requirement.Optional) stringResource(R.string.cloud_onboarding_skip) to suspend { actions.skip(gate.id) } else null
-
-@Composable
-private fun GateScreen(gate: OnboardingGate, handle: String, seed: String, name: String?, photo: ImageBitmap?, actions: OnboardingActions) {
+private fun GateScreen(gate: OnboardingGate, onboarding: CloudOnboarding, server: String, seed: String, name: String?, actions: OnboardingActions) {
     when (gate.kind) {
-        OnboardingGate.Kind.Profile -> ProfileStep(handle, seed, name, actions)
-        OnboardingGate.Kind.Avatar -> PhotoStep(gate, seed, photo, actions)
-        is OnboardingGate.Kind.AdminBot -> AdminBotStep(gate, gate.kind, actions)
-        is OnboardingGate.Kind.Inference -> InferenceStep(gate, gate.kind, actions)
-        is OnboardingGate.Kind.Plugins -> PluginsStep(gate, gate.kind, actions)
-        is OnboardingGate.Kind.Teammates -> TeammatesStep(gate, handle, actions)
-        is OnboardingGate.Kind.MobileApp -> NotificationsStep(gate, actions)
-        // A payment method and paying, done in Happy on a computer: the app links to no payment, and Check again reads the gate.
-        else -> Notice(
-            R.raw.state_tv,
-            stringResource(R.string.cloud_onboarding_elsewhere_title),
-            stringResource(R.string.cloud_onboarding_elsewhere_body, stepName(gate)),
-            primary = stringResource(R.string.cloud_onboarding_check_again) to actions.check,
-            secondary = skipFor(gate, actions),
-            onNotNow = actions.onNotNow,
-        )
+        OnboardingGate.Kind.Profile -> ProfileStep(server, seed, name, actions)
+        is OnboardingGate.Kind.Inference -> InferenceStep(gate, actions, server)
+        is OnboardingGate.Kind.Plugins -> PluginsStep(gate.kind, actions)
+        is OnboardingGate.Kind.Teammates -> TeammatesStep(server, actions)
+        is OnboardingGate.Kind.MobileApp -> NotificationsStep(actions)
+        // Passed over on a phone, or one this app can't show: never the gate on screen while the person can act on it.
+        else -> HeldScreen(gate, OnboardingPlan.Stance.Update, emptyList(), onboarding, actions)
     }
 }
 
-/** Create your profile, as at sign-in: the name, then any picture. */
+/** Create your profile: the name and any picture in one step, prefilled with what the server has (another device may have saved it). */
 @Composable
-private fun ProfileStep(handle: String, seed: String, name: String?, actions: OnboardingActions) {
+private fun ProfileStep(server: String, seed: String, name: String?, actions: OnboardingActions) {
     val scope = rememberCoroutineScope()
     var picked by remember { mutableStateOf<ByteArray?>(null) }
     var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val choose = rememberProfilePhotoPicker(onPicked = { picked = it }, onFailed = {})
     CloudProfileScreen(
-        handle = handle,
+        server = server,
         seed = seed,
         suggested = name,
         photo = rememberPhoto(picked),
@@ -446,6 +582,7 @@ private fun ProfileStep(handle: String, seed: String, name: String?, actions: On
                     actions.saveName(typed.trim())
                     // The picture is optional: one that doesn't go up leaves the name kept.
                     picked?.let { runCatching { actions.savePhoto(it) } }
+                    actions.leave()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -455,108 +592,60 @@ private fun ProfileStep(handle: String, seed: String, name: String?, actions: On
                 }
             }
         },
-        onBack = actions.onNotNow,
-        pinActions = true,
+        onBack = null,
+        closeAction = exitAction(actions),
     )
-}
-
-/** Add a photo: the picker, then the picture goes up at once; Skip for now while optional. */
-@Composable
-private fun PhotoStep(gate: OnboardingGate, seed: String, photo: ImageBitmap?, actions: OnboardingActions) {
-    val scope = rememberCoroutineScope()
-    var picked by remember { mutableStateOf<ByteArray?>(null) }
-    var uploading by remember { mutableStateOf(false) }
-    var problem by remember { mutableStateOf<String?>(null) }
-    val failedWords = stringResource(R.string.cloud_onboarding_photo_failed)
-    val skipWords = stringResource(R.string.cloud_onboarding_couldnt_skip)
-    val unreadable = stringResource(R.string.settings_could_not_change_photo)
-    val choose = rememberProfilePhotoPicker(
-        onPicked = { jpeg ->
-            picked = jpeg
-            uploading = true
-            problem = null
-            scope.launch {
-                try {
-                    actions.savePhoto(jpeg)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    problem = failedWords
-                } finally {
-                    uploading = false
-                }
-            }
-        },
-        onFailed = { problem = unreadable },
-    )
-    val shown = rememberPhoto(picked) ?: photo
-    val skip = skipFor(gate, actions)
-    CloudFrame(
-        pinActions = true,
-        title = stringResource(R.string.cloud_onboarding_photo_title),
-        onBack = actions.onNotNow,
-        body = stringResource(R.string.cloud_onboarding_photo_body),
-        top = { ProfilePicturePicker(shown, seed, enabled = !uploading, onChoose = choose, caption = false) },
-        primary = CloudAction(stringResource(R.string.cloud_onboarding_choose_photo), choose, enabled = !uploading, loading = uploading),
-        secondary = skip?.let { (label, act) ->
-            CloudAction(label, {
-                scope.launch {
-                    try {
-                        act()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        problem = skipWords
-                    }
-                }
-            }, enabled = !uploading)
-        },
-    ) {
-        problem?.let { Box(Modifier.testTag(CloudOnboardingTags.PROBLEM)) { NotePill(it, HappyTheme.colors.textDestructive) } }
-    }
 }
 
 /**
- * Waiting for your admin: the blocking steps only someone else can see
- * to, named; or, where the server can't tell yet (payments before
- * billing), almost ready. Check again reads the server now.
+ * What holds the person, in desktop's words: a step this app can't show
+ * asks for an update; one only someone else can complete waits for an
+ * admin, named; one the server can't tell yet is almost ready. Check
+ * again reads the server now.
  */
 @Composable
-private fun WaitingScreen(gates: List<OnboardingGate>, actions: OnboardingActions) {
-    val theirs = gates.filter { !it.canComplete && it.status != OnboardingGate.Status.Unavailable }
+private fun HeldScreen(gate: OnboardingGate, stance: OnboardingPlan.Stance?, owners: List<String>, onboarding: CloudOnboarding, actions: OnboardingActions) {
+    val step = stepName(gate)
     val check = stringResource(R.string.cloud_onboarding_check_again) to actions.check
-    if (theirs.isEmpty()) {
-        Notice(R.raw.state_tree, stringResource(R.string.cloud_onboarding_not_ready_title), stringResource(R.string.cloud_onboarding_not_ready_body), check, onNotNow = actions.onNotNow)
-    } else {
-        val steps = theirs.map { stepName(it) }.joinToString(", ") { it.replaceFirstChar { c -> c.lowercase() } }
-        Notice(R.raw.state_owl, stringResource(R.string.cloud_onboarding_waiting_title), stringResource(R.string.cloud_onboarding_waiting_body, steps), check, onNotNow = actions.onNotNow)
+    when (stance) {
+        OnboardingPlan.Stance.Unavailable ->
+            Notice(R.raw.state_tree, stringResource(R.string.cloud_onboarding_not_ready_title), stringResource(R.string.cloud_onboarding_not_ready_body, step), check, actions = actions)
+        OnboardingPlan.Stance.WaitForAdmin ->
+            Notice(R.raw.state_owl, stringResource(R.string.cloud_onboarding_waiting_title), waitingBody(step, owners), check, actions = actions)
+        else -> {
+            val context = LocalContext.current
+            val store = (onboarding.gates.firstNotNullOfOrNull { it.kind as? OnboardingGate.Kind.MobileApp })?.playStoreUrl ?: PLAY_STORE
+            Notice(
+                R.raw.state_magic_wand,
+                stringResource(R.string.cloud_onboarding_update_title),
+                stringResource(R.string.cloud_onboarding_update_body),
+                primary = stringResource(R.string.cloud_onboarding_update_action) to suspend { openUrl(context, store) },
+                actions = actions,
+            )
+        }
     }
 }
 
-/** You're all set: completes onboarding, then the Chief of Staff's conversation for those who may talk to it, else home. */
+/** "Olga", "Olga or Sam", "Olga, Sam or Ana": who the person waits on, and what for. */
 @Composable
-private fun FinishScreen(onboarding: CloudOnboarding, handle: String, meets: Boolean, actions: OnboardingActions) {
-    val bot = (onboarding.gates.firstNotNullOfOrNull { it.kind as? OnboardingGate.Kind.AdminBot })?.name?.takeIf { it.isNotBlank() }
-    val action = if (meets && bot != null) stringResource(R.string.cloud_onboarding_meet, bot) else stringResource(R.string.cloud_onboarding_get_started)
-    Notice(
-        R.raw.state_sparkles,
-        stringResource(R.string.cloud_onboarding_done_title),
-        stringResource(R.string.cloud_onboarding_done_body, handle),
-        primary = action to actions.finish,
-        onNotNow = null,
-        failure = stringResource(R.string.cloud_onboarding_couldnt_finish),
+private fun waitingBody(step: String, owners: List<String>): String = when (owners.size) {
+    0 -> stringResource(R.string.cloud_onboarding_waiting_body_owner, step)
+    1 -> stringResource(R.string.cloud_onboarding_waiting_body_one, owners[0], step)
+    else -> stringResource(
+        R.string.cloud_onboarding_waiting_body_owners,
+        stringResource(R.string.cloud_onboarding_owners_or, owners.dropLast(1).joinToString(", "), owners.last()),
+        step,
     )
 }
 
-/** A gate as a step in a sentence. */
+/** A gate, as desktop's step bar names it. */
 @Composable
 internal fun stepName(gate: OnboardingGate): String = stringResource(
     when (gate.kind) {
         OnboardingGate.Kind.Profile -> R.string.cloud_onboarding_step_profile
-        OnboardingGate.Kind.Avatar -> R.string.cloud_onboarding_step_avatar
-        is OnboardingGate.Kind.AdminBot -> R.string.cloud_onboarding_step_admin_bot
         is OnboardingGate.Kind.Inference -> R.string.cloud_onboarding_step_inference
         is OnboardingGate.Kind.Plugins -> R.string.cloud_onboarding_step_plugins
+        OnboardingGate.Kind.Computer -> R.string.cloud_onboarding_step_computer
         is OnboardingGate.Kind.Teammates -> R.string.cloud_onboarding_step_teammates
         is OnboardingGate.Kind.MobileApp -> R.string.cloud_onboarding_step_mobile_app
         OnboardingGate.Kind.PaymentMethod -> R.string.cloud_onboarding_step_payment_method
@@ -566,6 +655,8 @@ internal fun stepName(gate: OnboardingGate): String = stringResource(
 )
 
 internal fun openUrl(context: android.content.Context, url: String) {
+    // A Happy Cloud invite is the app's own to open, on its invite screen.
+    if (com.slopus.happy.ui.connect.DeepLinks.offerCloudInvite(url)) return
     try {
         context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (_: android.content.ActivityNotFoundException) {

@@ -1,26 +1,29 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import HappyLayout
 import UIKit
 
-/// One of signing in to Happy Cloud by email's two steps: a field, a line
-/// under it that says what went wrong (its two lines' room kept whether or
-/// not it says anything, so nothing moves when it does), and buttons that may have to
-/// wait, their titles counting down (`update`), once the accounts service
-/// answers `429 rate_limited`. docs/SERVER-SIGN-IN.md, "Happy Cloud".
+/// One of signing in to Happy Cloud by email's two steps: a field, and
+/// buttons that may have to wait, their titles counting down (`update`),
+/// once the accounts service answers `429 rate_limited`. What went wrong
+/// (a wrong code, too many tries, no network) is said in the toast over
+/// the top of the step (`say`, `CloudStageViewController.warn`), so the
+/// step is laid out the same with and without it.
+/// docs/SERVER-SIGN-IN.md, "Happy Cloud".
 class CloudEmailStepViewController: CloudStageViewController, CloudSignInStep, UITextFieldDelegate {
     let field: CloudField
-    let status = CloudStageViewController.bodyLabel("")
     /// Where the codes are asked for and checked; the tests' fake accounts.
     let http: any HTTPTransport
     /// The clock the waits count down by; the tests' own.
     var now: () -> Date = Date.init
     private var ticker: Task<Void, Never>?
 
-    init(context: AppContext, http: any HTTPTransport, field: CloudField, title: String, body: String, primary: String, secondary: String? = nil) {
+    init(context: AppContext, http: any HTTPTransport, scene: StateScene, field: CloudField, title: String, body: String, primary: String, secondary: String? = nil,
+         tertiary: String? = nil) {
         self.http = http
         self.field = field
-        super.init(context: context, scene: nil, title: title, body: body, primary: primary, secondary: secondary)
+        super.init(context: context, scene: scene, title: title, body: body, primary: primary, secondary: secondary, tertiary: tertiary)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -30,7 +33,6 @@ class CloudEmailStepViewController: CloudStageViewController, CloudSignInStep, U
         field.text.delegate = self
         field.text.addTarget(self, action: #selector(edited), for: .editingChanged)
         content.addSubview(field)
-        content.addSubview(status)
         tick()
     }
 
@@ -53,7 +55,11 @@ class CloudEmailStepViewController: CloudStageViewController, CloudSignInStep, U
         }
     }
 
-    @objc func edited() { update() }
+    /// Typing again: what the toast said was about the last try.
+    @objc func edited() {
+        say(nil)
+        update()
+    }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
         // Through the button, which shows it working and runs it once.
@@ -61,12 +67,8 @@ class CloudEmailStepViewController: CloudStageViewController, CloudSignInStep, U
         return false
     }
 
-    /// `text` under the field, red when it's a problem; nil clears it.
-    func say(_ text: String?, problem: Bool = true) {
-        status.string = text ?? ""
-        status.textColor = UIColor(problem ? Palette.textDestructive : Palette.startTextSecondary)
-        relayout()
-    }
+    /// What went wrong, in the toast; nil takes it away.
+    func say(_ text: String?) { warn(text) }
 
     /// When a `429` says to ask again, from now; a minute when it doesn't say.
     func waitEnds(_ error: any Error) -> Date? {
@@ -74,20 +76,10 @@ class CloudEmailStepViewController: CloudStageViewController, CloudSignInStep, U
         return now().addingTimeInterval(retryAfter ?? 60)
     }
 
-    func items(width: CGFloat, steady: Bool = false) -> [CloudColumnLayout.Item] {
-        [
-            .init(height: CloudField.height),
-            .init(height: steady ? Self.statusRoom : Self.statusHeight(status, width: width), gap: 12),
-        ]
-    }
-
-    override func contentHeight(width: CGFloat) -> CGFloat { CloudColumnLayout.stack(items(width: width), width: width).height }
-    override func steadyContentHeight(width: CGFloat) -> CGFloat { CloudColumnLayout.stack(items(width: width, steady: true), width: width).height }
+    override func contentHeight(width: CGFloat) -> CGFloat { CloudField.height }
 
     override func layoutContent() {
-        let frames = CloudColumnLayout.stack(items(width: content.bounds.width), width: content.bounds.width).frames
-        field.setLayoutFrame(frames[0])
-        status.setLayoutFrame(frames[1])
+        field.setLayoutFrame(CGRect(x: 0, y: 0, width: content.bounds.width, height: CloudField.height))
     }
 }
 
@@ -95,12 +87,15 @@ class CloudEmailStepViewController: CloudStageViewController, CloudSignInStep, U
 /// asks the accounts service to email a one-time code
 /// (`POST /v1/auth/email/start`), then the code step.
 final class CloudEmailViewController: CloudEmailStepViewController {
+    override var onboardingStep: AnalyticsEvent.OnboardingStep? { .email }
     /// When Send code can be used again after a `429`.
     private(set) var sendAt: Date?
 
-    init(context: AppContext, http: any HTTPTransport) {
-        super.init(context: context, http: http, field: CloudField(prefix: nil, placeholder: Strings.CloudEmail.emailPlaceholder),
+    /// `email` fills the field in: the last sign-in's (`CloudLastSignIn`).
+    init(context: AppContext, http: any HTTPTransport, email: String? = nil) {
+        super.init(context: context, http: http, scene: .closedLock, field: CloudField(prefix: nil, placeholder: Strings.CloudEmail.emailPlaceholder),
                    title: Strings.CloudEmail.emailTitle, body: Strings.CloudEmail.emailMessage, primary: Strings.CloudEmail.send)
+        field.text.text = email
     }
 
     override func viewDidLoad() {
@@ -112,7 +107,6 @@ final class CloudEmailViewController: CloudEmailStepViewController {
         field.text.keyboardType = .emailAddress
         field.text.textContentType = .emailAddress
         field.text.returnKeyType = .send
-        status.accessibilityIdentifier = "cloud-email-status"
         primary.action = { [weak self] in await self?.send() }
     }
 
@@ -145,29 +139,43 @@ final class CloudEmailViewController: CloudEmailStepViewController {
 }
 
 /// Sign in with email, the second step: the 6-digit code sent to the
-/// address, a field Mail's code fills (`.oneTimeCode`), checked as soon as
-/// it has all six (`POST /v1/auth/email/verify`), then the servers as after
-/// any sign-in. Resend code waits a minute after each code sent; Change
-/// email goes back to the address.
+/// address, checked as soon as the field has all six
+/// (`POST /v1/auth/email/verify`), then the servers as after any sign-in.
+///
+/// The field is one plain `UITextField`: a number pad, `.oneTimeCode`, so
+/// iOS offers a code from Messages or Apple Mail over the keyboard, and
+/// its own edit menu pastes. However text gets in (a key, that
+/// suggestion, Paste), the field then holds the code in it and nothing
+/// else (`EmailCode.entered`): "Your code is 493021" pasted is `493021`,
+/// checked as typing the sixth digit is. The app itself never reads the
+/// pasteboard, so iOS asks no "Allow Paste".
+///
+/// Under Verify, in the order the person is likely to want them: Resend
+/// code, which waits a minute after each code sent, its title counting
+/// down; then Change email, the way out of the step, back to the address.
 final class CloudEmailCodeViewController: CloudEmailStepViewController {
-    static let length = 6
+    override var onboardingStep: AnalyticsEvent.OnboardingStep? { .emailCode }
+    static let length = EmailCode.length
     /// Between codes sent.
     static let resendInterval: TimeInterval = 60
 
     let email: String
-    let change = RoundButton(title: Strings.CloudEmail.changeEmail, size: .normal, display: .inverted)
+    /// Change email, the last action.
+    var change: RoundButton? { tertiary }
     /// When Resend code can be used: a minute after the last code sent, or
     /// when a `429` says.
     private(set) var resendAt: Date
     /// When Verify can be used again after a `429`.
     private(set) var verifyAt: Date?
+    /// What the field held after the last edit.
+    private var entered = ""
 
     init(context: AppContext, email: String, http: any HTTPTransport, sentAt: Date) {
         self.email = email
         resendAt = sentAt.addingTimeInterval(Self.resendInterval)
-        super.init(context: context, http: http, field: CloudField(prefix: nil, placeholder: Strings.CloudEmail.codePlaceholder),
+        super.init(context: context, http: http, scene: .tickets, field: CloudField(prefix: nil, placeholder: Strings.CloudEmail.codePlaceholder),
                    title: Strings.CloudEmail.codeTitle, body: Strings.CloudEmail.codeMessage(email), primary: Strings.CloudEmail.verify,
-                   secondary: Strings.CloudEmail.resend)
+                   secondary: Strings.CloudEmail.resend, tertiary: Strings.CloudEmail.changeEmail)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -177,16 +185,13 @@ final class CloudEmailCodeViewController: CloudEmailStepViewController {
         view.accessibilityIdentifier = "cloud-email-code-step"
         primary.accessibilityIdentifier = "cloud-email-verify"
         secondary?.accessibilityIdentifier = "cloud-email-resend"
+        tertiary?.accessibilityIdentifier = "cloud-email-change"
         field.text.accessibilityIdentifier = "cloud-email-code"
         field.text.accessibilityLabel = Strings.CloudEmail.codePlaceholder
         field.text.keyboardType = .numberPad
         field.text.textContentType = .oneTimeCode
         field.text.clearButtonMode = .never
-        status.accessibilityIdentifier = "cloud-email-code-status"
-        change.accessibilityIdentifier = "cloud-email-change"
-        Self.quiet(change)
-        change.onTap = { [weak self] in self?.navigationController?.popViewController(animated: true) }
-        content.addSubview(change)
+        tertiary?.onTap = { [weak self] in self?.navigationController?.popViewController(animated: true) }
         primary.action = { [weak self] in await self?.verify() }
         secondary?.action = { [weak self] in await self?.resend() }
     }
@@ -205,14 +210,18 @@ final class CloudEmailCodeViewController: CloudEmailStepViewController {
         return verifyWait > 0 || resendWait > 0
     }
 
-    /// Digits only, at most six (a pasted `123 456` or Mail's code alike);
-    /// the sixth checks the code at once.
+    /// The field after any edit holds the code in what is there now, or
+    /// its digits so far (`EmailCode.entered`); the sixth digit checks the
+    /// code at once, however it arrived.
     override func edited() {
-        let digits = String(code.filter { ("0"..."9").contains($0) }.prefix(Self.length))
+        let digits = EmailCode.entered(code, after: entered)
         if digits != code { field.text.text = digits }
-        if digits.count < Self.length, !status.string.isEmpty { say(nil) }
+        // A key past the sixth changes nothing, and checks nothing again.
+        let changed = digits != entered
+        entered = digits
+        say(nil)
         update()
-        if digits.count == Self.length, primary.isEnabled { primary.tapped() }
+        if changed, digits.count == Self.length, primary.isEnabled { primary.tapped() }
     }
 
     /// The primary button's action; it leaves `isLoading` to the button.
@@ -222,23 +231,25 @@ final class CloudEmailCodeViewController: CloudEmailStepViewController {
         say(nil)
         do {
             let account = try await CloudAccount.signIn(email: email, code: code, http: http)
-            view.endEditing(true)
-            CloudScreens.signedIn(account, context: context, from: self)
+            // The keyboard stays while the servers are read, and goes down with the push.
+            await CloudScreens.signedIn(account, method: .email, context: context, from: self)
         } catch {
+            Analytics.shared.cloudSignInFailed(error, provider: .email)
             say(Strings.CloudEmail.failure(error))
-            if let ends = waitEnds(error) { verifyAt = ends } else { field.text.text = "" }
+            if let ends = waitEnds(error) { verifyAt = ends } else { clear() }
             tick()
         }
     }
 
     /// Resend code's action: another code to the same address, and a
-    /// minute's wait again.
+    /// minute's wait again, which its title counts down from at once.
     func resend() async {
+        say(nil)
         do {
             try await CloudAccount.startEmailSignIn(email: email, http: http)
             resendAt = now().addingTimeInterval(Self.resendInterval)
-            field.text.text = ""
-            say(Strings.CloudEmail.resent, problem: false)
+            clear()
+            UIAccessibility.post(notification: .announcement, argument: Strings.CloudEmail.resent)
         } catch {
             say(Strings.CloudEmail.failure(error))
             if let ends = waitEnds(error) { resendAt = max(resendAt, ends) }
@@ -246,14 +257,10 @@ final class CloudEmailCodeViewController: CloudEmailStepViewController {
         tick()
     }
 
-    override func items(width: CGFloat, steady: Bool = false) -> [CloudColumnLayout.Item] {
-        super.items(width: width, steady: steady) + [.init(size: change.layout(width: width).size, gap: 4, centred: true)]
-    }
-
-    override func layoutContent() {
-        super.layoutContent()
-        let frames = CloudColumnLayout.stack(items(width: content.bounds.width), width: content.bounds.width).frames
-        change.setLayoutFrame(frames[2])
+    /// An empty field, for the next code.
+    private func clear() {
+        field.text.text = ""
+        entered = ""
     }
 }
 #endif

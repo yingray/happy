@@ -309,7 +309,7 @@ final class SidebarView: UIScrollView {
             case .widget: .widget
             default: .row
             }
-            return SidebarLayout.Row(kind: kind, depth: row.depth, hasMark: row.mark != .none, hasTrailing: row.hasTrailingMark, hasWorkingSignal: row.status == .working, hasFold: (row.kind == .space || row.kind == .session) && row.collapsed != nil, foldClosed: row.collapsed == true || row.hasHiddenSessions, lineChangesWidth: row.count.map(SidebarLineChanges.width(count:)) ?? SidebarLineChanges.width(row.lineChanges), trailingInk: SidebarTypography.trailingInk(row, scale: scale), hasDetail: row.detail != nil)
+            return SidebarLayout.Row(kind: kind, depth: row.depth, hasMark: row.mark != .none, hasTrailing: row.hasTrailingMark, hasWorkingSignal: row.status == .working, hasFold: (row.kind == .space || row.kind == .session) && row.collapsed != nil, foldClosed: row.collapsed == true || row.hasHiddenSessions, lineChangesWidth: row.isDraft ? SidebarLineChanges.draftWidth : row.badge != .none && row.badge != .dot ? MessagingBadge.laneWidth(row.badge) : row.count.map(SidebarLineChanges.width(count:)) ?? SidebarLineChanges.width(row.lineChanges), trailingInk: SidebarTypography.trailingInk(row, scale: scale), hasDetail: row.detail != nil)
         }
     }
 
@@ -351,7 +351,10 @@ final class SidebarView: UIScrollView {
         placed = shown.map(\.id)
         let cardFrames = placeCards(shown, result, animated: animated)
         let move = {
-            for (key, frame) in cardFrames { self.cards[key]?.frame = frame }
+            for (key, frame) in cardFrames {
+                self.cards[key]?.frame = frame
+                self.cards[key]?.layer.cornerRadius = GroupedSidebarMetrics.cornerRadius(height: frame.height)
+            }
             for (row, frame) in zip(shown, result.frames) {
                 guard let view = self.views[row.id], view.frames != frame else { continue }
                 view.bounds = CGRect(origin: .zero, size: frame.box.size)
@@ -400,7 +403,7 @@ final class SidebarView: UIScrollView {
             let card = UIView()
             card.isUserInteractionEnabled = false
             card.backgroundColor = UIColor(Palette.groupedCard)
-            card.layer.cornerRadius = GroupedSidebarMetrics.radius
+            card.layer.cornerRadius = GroupedSidebarMetrics.cornerRadius(height: frame.height)
             card.layer.cornerCurve = .continuous
             card.frame = animated ? CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: 0) : frame
             insertSubview(card, at: 0)
@@ -411,6 +414,8 @@ final class SidebarView: UIScrollView {
 
     /// The cards drawn now, top first, for the hosted tests.
     var cardFrames: [CGRect] { cards.values.map(\.frame).sorted { $0.minY < $1.minY } }
+    /// Their corners, in the same order.
+    var cardRadii: [CGFloat] { cards.values.sorted { $0.frame.minY < $1.frame.minY }.map(\.layer.cornerRadius) }
 
     /// A fold's rows: the ones it brought are put where they belong at once
     /// and fade in there, the others glide to their new places as desktop's

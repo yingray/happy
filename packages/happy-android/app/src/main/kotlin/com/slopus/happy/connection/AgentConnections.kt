@@ -5,6 +5,8 @@ import com.slopus.happy.auth.ExpoSecureStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,11 +44,38 @@ data class AgentConnection(
      * The team server's member signed in here ([OAuthCredential.userId]). A
      * connection is one person's on one server: another person signing in
      * gets one of their own, never this one's sessions, caches or cursor.
+     * On a pairing, the member its daemon says it acts for (`profile.userId`
+     * when last read): none on a standalone daemon.
      */
     val userId: String? = null,
     /** Last health response's daemon version, shown separately from this phone's build. */
     val daemonVersion: String? = null,
     val protocol: Int? = null,
+    /** A Happy Cloud server's state for its members, as its last refusal or `GET /v0/server/access` said: waitlisted or banned, home is that screen. */
+    val access: ServerAccess = ServerAccess.Active,
+    /** Health's `capabilities.pushRegistrations` when last read: the server keeps phones to notify (`/v0/cloud/push`). */
+    val pushRegistrations: Boolean = false,
+    /**
+     * A pairing's daemon has said whom it acts for: a bootstrap was read
+     * whose `profile.userId` was there, a member or null ([userId]). Until
+     * then a pairing has no member at all, and takes no part in push.
+     */
+    val memberRead: Boolean = false,
+    /** The device's home notice for a server that let this connection in. */
+    val waitlistNotice: Boolean = false,
+    /** This installation has dismissed the notice or already continued into onboarding. */
+    val waitlistNoticeSeen: Boolean = false,
+    /**
+     * Its home waits on a computer ("Continue setup on your computer",
+     * [com.slopus.happy.agent.AgentSession.setupCompleted]). Paired on this
+     * phone ([PairingFlow]), until the computer says its own setup is done;
+     * or a Happy Cloud server whose setup was handed to a computer
+     * ([com.slopus.happy.agent.AgentSession.awaitComputerSetup]),
+     * until the server says this person's onboarding is finished. Cleared
+     * by any answer but an explicit "not done", and by the person's Open
+     * anyway; never set for a connection kept another way.
+     */
+    val awaitsSetup: Boolean = false,
 ) {
     /**
      * A team server's session ended (not just a name owed): the phone shows
@@ -54,7 +83,20 @@ data class AgentConnection(
      * catalog, conversations, outbox, media) until the person signs in again.
      */
     val sessionEnded: Boolean get() = server != null && signInRequired && !profileRequired
+
+    /**
+     * A Happy Cloud server that keeps its member on its waitlist: kept
+     * signed in, so it is ready the moment it lets them in, but never the
+     * open account, and listed apart in the account menu.
+     */
+    val waitlisted: Boolean get() = access == ServerAccess.Waitlisted
+
+    /** Kept while on the waitlist; the server hasn't yet given the signed-in member a profile id. */
+    val needsKeptCloudProfile: Boolean get() = access == ServerAccess.Active && userId == null && !sessionEnded && HappyCloud.isServer(server)
 }
+
+/** A server's connection as [AgentConnections.keepServer] kept it: [added] when this phone had no connection of this member there. */
+data class KeptServer(val account: AgentConnection, val added: Boolean)
 
 /**
  * The paired agents (iOS's AgentConnections). Each one's credentials
@@ -77,6 +119,7 @@ class AgentConnections(
     /** Team servers' access tokens: in memory only, by connection id. */
     private val tokens = mutableMapOf<String, AccessToken>()
     private val refreshing = mutableMapOf<String, Mutex>()
+    private val checkingAccess = mutableMapOf<String, Mutex>()
     /** Each connection's current grant, counted up by every sign-in: a refresh of an older one is dropped. */
     private val generations = mutableMapOf<String, Long>()
     private val state = MutableStateFlow(read(registry))
@@ -152,7 +195,7 @@ class AgentConnections(
      * updates its entry; a fresh pairing has its own device ID and account.
      * An agent that refuses the new token is not kept.
      */
-    suspend fun add(credentials: AgentConnectionCredentials, fallbackName: String): AgentConnection = lock.withLock {
+    suspend fun add(credentials: AgentConnectionCredentials, fallbackName: String, fresh: Boolean = false): AgentConnection = lock.withLock {
         withContext(Dispatchers.IO) {
             val id = state.value.firstOrNull { existing ->
                 read(existing.id)?.let { it.address == credentials.address && it.deviceId == credentials.deviceId && it.deviceToken == credentials.deviceToken } == true
@@ -186,8 +229,12 @@ class AgentConnections(
                     avatarETag = previous?.avatarETag,
                     addedAt = previous?.addedAt ?: now(),
                     instanceId = agent?.instanceId ?: previous?.instanceId,
+                    userId = previous?.userId,
                     daemonVersion = agent?.daemonVersion ?: previous?.daemonVersion,
                     protocol = agent?.protocol ?: previous?.protocol,
+                    pushRegistrations = agent?.pushRegistrations ?: previous?.pushRegistrations ?: false,
+                    memberRead = previous?.memberRead ?: false,
+                    awaitsSetup = previous?.awaitsSetup ?: fresh,
                 ),
                 agent?.avatar ?: NodeAvatar.Unchanged,
             )
@@ -220,7 +267,25 @@ class AgentConnections(
      * session, caches and cursor) is wiped. Its name is the server's own
      * once it answers, else [fallbackName].
      */
-    suspend fun addServer(origin: AgentOrigin, credential: OAuthCredential, access: AccessToken, fallbackName: String, replacing: String? = null): AgentConnection {
+    suspend fun addServer(origin: AgentOrigin, credential: OAuthCredential, access: AccessToken, fallbackName: String, replacing: String? = null): AgentConnection =
+        keepServer(origin, credential, access, fallbackName, replacing).account
+
+    /**
+     * [addServer], saying whether the connection is new to this phone
+     * ([KeptServer.added]) or one it had, kept again. [admission] is what
+     * the server said of the member: a Happy Cloud server's waitlist is kept
+     * too, signed in, before the server knows who they are (no
+     * [OAuthCredential.userId] yet); the sign-in that follows its let-in
+     * takes that connection over.
+     */
+    suspend fun keepServer(
+        origin: AgentOrigin,
+        credential: OAuthCredential,
+        access: AccessToken,
+        fallbackName: String,
+        replacing: String? = null,
+        admission: ServerAccess = ServerAccess.Active,
+    ): KeptServer {
         val credentials = AgentConnectionCredentials(
             address = origin.host,
             port = origin.port,
@@ -248,7 +313,9 @@ class AgentConnections(
                 val userId = credential.userId
                 fun sameMember(account: AgentConnection) = userId != null && account.server == origin.value && account.userId == userId
                 val replaced = state.value.firstOrNull { it.id == replacing }
-                val existing = replaced?.takeIf(::sameMember) ?: state.value.firstOrNull(::sameMember)
+                // Kept while waitlisted, before the server knew who: this sign-in's to take over.
+                fun waiting(account: AgentConnection) = account.server == origin.value && account.userId == null
+                val existing = replaced?.takeIf(::sameMember) ?: state.value.firstOrNull(::sameMember) ?: state.value.firstOrNull(::waiting)
                 // Another member's: nothing of theirs stays for this one to see.
                 val dropped = replaced?.takeIf { it.id != existing?.id }
                 val id = existing?.id ?: "agent-connection-${UUID.randomUUID()}"
@@ -268,6 +335,9 @@ class AgentConnections(
                             userId = userId,
                             daemonVersion = agent?.daemonVersion ?: existing?.daemonVersion,
                             protocol = agent?.protocol ?: existing?.protocol,
+                            access = admission,
+                            pushRegistrations = agent?.pushRegistrations ?: existing?.pushRegistrations ?: false,
+                            waitlistNoticeSeen = existing?.waitlistNoticeSeen ?: false,
                         ),
                         agent?.avatar ?: NodeAvatar.Unchanged,
                     )
@@ -278,7 +348,7 @@ class AgentConnections(
                     // One write: the list changes once, from the replaced member's to this one's; then theirs is let go.
                     write(state.value.filterNot { it.id == id || it.id == dropped?.id } + account)
                     if (dropped != null) forget(dropped, keepEntry = true)
-                    account
+                    KeptServer(account, added = existing == null)
                 }
             }
         }
@@ -340,6 +410,71 @@ class AgentConnections(
 
     /** After [stale] was refused with a 401: a newer token, refreshed unless another request already did. */
     suspend fun renew(id: String, stale: String): String = refresh(id, stale)
+
+    /**
+     * Asks [id]'s Happy Cloud server again whether it lets its member in
+     * (`GET /v0/server/access`, its token renewed once on a 401) and keeps
+     * the answer ([AgentConnection.access]): home leaves the waitlist once
+     * it does. Null, and nothing changed, when it isn't reached or [id] has
+     * no server sign-in.
+     */
+    suspend fun recheckAccess(id: String): ServerAccess? {
+        val gate = synchronized(checkingAccess) { checkingAccess.getOrPut(id) { Mutex() } }
+        return gate.withLock { checkAccess(id) }
+    }
+
+    private suspend fun checkAccess(id: String): ServerAccess? {
+        val auth = serverAuth ?: return null
+        val origin = state.value.firstOrNull { it.id == id }?.takeUnless { it.sessionEnded }
+            ?.server?.let(HappyCloud::originOf) ?: return null
+        val generation = grant(id)
+        val access = try {
+            val credentials = credentials(id)?.takeIf { it.oauth != null } ?: return null
+            val token = bearer(id, credentials)
+            try {
+                auth.access(origin, token)
+            } catch (e: ServerAuthException) {
+                if (e.reason != ServerAuthException.Reason.SignInRequired) throw e
+                auth.access(origin, renew(id, token))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Offline, an expired grant, and unreadable local storage must not block the other servers.
+            // No URL, response body or credential belongs in the log.
+            android.util.Log.d("ServerAccess", "Access check failed: ${e.javaClass.simpleName}")
+            return null
+        }
+        return lock.withLock {
+            if (generation != grant(id) || state.value.none { it.id == id && !it.sessionEnded }) return@withLock null
+            change(id) {
+                it.copy(access = access, waitlistNotice = when {
+                    access != ServerAccess.Active -> false
+                    it.waitlisted && HappyCloud.isServer(it.server) -> !it.waitlistNoticeSeen
+                    else -> it.waitlistNotice
+                })
+            }
+            access
+        }
+    }
+
+    /** Startup and resume are quiet: keep every answer, without selecting an account. */
+    suspend fun recheckWaitlisted() = coroutineScope {
+        accounts.value.filter { it.waitlisted }.forEach { account -> launch { recheckAccess(account.id) } }
+    }
+
+    suspend fun dismissWaitlistNotice(id: String) = update(id) { it.copy(waitlistNotice = false, waitlistNoticeSeen = true) }
+
+    /** The sign-in screen and background checks share one refresh token, including after rotation. */
+    internal suspend fun serverGrant(id: String): Pair<OAuthGrant, OAuthCredential>? {
+        val credentials = credentials(id)?.takeIf { it.oauth != null } ?: return null
+        bearer(id, credentials)
+        return lock.withLock {
+            val saved = credentials(id)?.oauth ?: return@withLock null
+            val access = synchronized(tokens) { tokens[id] } ?: return@withLock null
+            OAuthGrant(access, saved.refreshToken) to saved
+        }
+    }
 
     private fun fresh(token: AccessToken) = token.expiresAtMillis == null || token.expiresAtMillis - now() > REFRESH_MARGIN_MILLIS
 

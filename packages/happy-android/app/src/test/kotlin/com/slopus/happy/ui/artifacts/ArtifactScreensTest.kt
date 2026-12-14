@@ -33,13 +33,8 @@ import com.slopus.happy.artifacts.ArtifactFile
 import com.slopus.happy.artifacts.ArtifactRef
 import com.slopus.happy.connection.Transport
 import com.slopus.happy.connection.TransportResponse
-import com.slopus.happy.conversation.Todo
 import com.slopus.happy.ui.PHONE
 import com.slopus.happy.ui.components.LocalImageLoader
-import com.slopus.happy.ui.connection.AgentPlacesTags
-import com.slopus.happy.ui.connection.PlaceRead
-import com.slopus.happy.ui.connection.SurfaceBody
-import com.slopus.happy.ui.connection.SurfaceScreen
 import com.slopus.happy.ui.node
 import com.slopus.happy.ui.setHappyContent
 import kotlinx.coroutines.CoroutineScope
@@ -269,6 +264,7 @@ class ArtifactScreensTest {
         shot("artifact-history-banner")
         rule.node(ArtifactHistoryTags.LATEST).performClick()
         assertEquals(1, latest[0])
+        rule.node(ArtifactMenuTags.MORE).performClick()
         rule.node(ArtifactHistoryTags.ACTION).performClick()
         rule.waitUntil(3_000) { rule.onAllNodesWithTag(ArtifactHistoryTags.ROW, useUnmergedTree = true).fetchSemanticsNodes().size == 2 }
         rule.node(ArtifactHistoryTags.MORE).performClick()
@@ -293,12 +289,14 @@ class ArtifactScreensTest {
             if (fail) throw IllegalStateException("refused")
         })
         rule.setHappyContent { ArtifactScreen("Launch plan", doc, null, "Studio", actions) }
+        rule.node(ArtifactMenuTags.MORE).performClick()
         rule.node(ArtifactTags.DELETE).performClick()
         rule.onNodeWithText("Delete “Launch plan”?").assertExists()
         rule.onNodeWithText("Cancel").performClick()
         rule.waitForIdle()
         assertEquals(0, deletes)
         fail = true
+        rule.node(ArtifactMenuTags.MORE).performClick()
         rule.node(ArtifactTags.DELETE).performClick()
         rule.onNode(hasText("Delete") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
         rule.waitUntil(3_000) { rule.onAllNodesWithText("This artifact couldn’t be deleted.").fetchSemanticsNodes().isNotEmpty() }
@@ -306,6 +304,7 @@ class ArtifactScreensTest {
         assertEquals(0, backs)
         rule.onNodeWithText("OK").performClick()
         fail = false
+        rule.node(ArtifactMenuTags.MORE).performClick()
         rule.node(ArtifactTags.DELETE).performClick()
         rule.onNode(hasText("Delete") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
         rule.waitUntil(3_000) { backs == 1 }
@@ -335,6 +334,7 @@ class ArtifactScreensTest {
     @Test fun theLatestVersionHasNoBannerAndOneVersionNoHistory() {
         rule.setHappyContent(dark = true) { ArtifactScreen("Plan", ArtifactUi.Loading, null, "Studio", ArtifactActions(onBack = {}), history = history(3, 3)) }
         rule.node(ArtifactHistoryTags.BANNER).assertDoesNotExist()
+        rule.node(ArtifactMenuTags.MORE).performClick()
         rule.node(ArtifactHistoryTags.ACTION).performClick()
         rule.waitUntil(3_000) { rule.onAllNodesWithTag(ArtifactHistoryTags.ROW, useUnmergedTree = true).fetchSemanticsNodes().size == 2 }
         rule.mainClock.advanceTimeBy(600)
@@ -377,44 +377,5 @@ class ArtifactScreensTest {
         shot("artifact-unavailable")
         ui = ArtifactUi.Loading
         rule.node(PlaceTags.LOADER).assertExists()
-    }
-
-    @Test fun aTodoSurfaceTakesANewOne() {
-        val added = mutableListOf<String>()
-        val todos = listOf(Todo("t1", "Eggs", false), Todo("t2", "Bread from the good bakery on the corner", false), Todo("t3", "Milk", true))
-        rule.setHappyContent { SurfaceScreen("Groceries", PlaceRead.Ready(SurfaceBody.Todos(todos)), {}, { added += it }, {}) }
-        rule.onAllNodesWithTag(AgentPlacesTags.TODO).assertCountEquals(3)
-        shot("surface-todo")
-        rule.node(AgentPlacesTags.TODO_FIELD).performTextInput("Butter")
-        rule.node(AgentPlacesTags.TODO_FIELD).performImeAction()
-        assertEquals(listOf("Butter"), added)
-    }
-
-    @Test fun anEmptyTodoSurfaceAndAWaitingOne() {
-        var read by androidx.compose.runtime.mutableStateOf<PlaceRead<SurfaceBody>>(PlaceRead.Reading)
-        rule.setHappyContent(dark = true) { SurfaceScreen("Groceries", read, {}, {}, {}) }
-        rule.node(PlaceTags.LOADER).assertExists()
-        read = PlaceRead.Ready(SurfaceBody.Todos(emptyList()))
-        rule.onNodeWithText("Nothing here yet.").assertExists()
-        shot("surface-todo-empty-dark")
-    }
-
-    @Test fun aDocumentSurfaceIsReadOnly() {
-        rule.setHappyContent {
-            SurfaceScreen("Launch plan", PlaceRead.Ready(SurfaceBody.Document("# Launch plan\n\nWhat ships, and when.\n\n- **Monday**: preview\n- **Thursday**: everyone")), {}, {}, {})
-        }
-        rule.node(AgentPlacesTags.DOCUMENT).assertExists()
-        rule.onAllNodesWithTag(AgentPlacesTags.TODO_FIELD).assertCountEquals(0)
-        shot("surface-document")
-    }
-
-    @Test fun anEmptyDocumentAndAnotherKind() {
-        var body by androidx.compose.runtime.mutableStateOf<SurfaceBody>(SurfaceBody.Document("  \n"))
-        rule.setHappyContent { SurfaceScreen("Notes", PlaceRead.Ready(body), {}, {}, {}) }
-        rule.onNodeWithText("This document is empty.").assertExists()
-        shot("surface-document-empty")
-        body = SurfaceBody.Elsewhere
-        rule.onNodeWithText("Open this on your computer to use it.").assertExists()
-        shot("surface-other")
     }
 }

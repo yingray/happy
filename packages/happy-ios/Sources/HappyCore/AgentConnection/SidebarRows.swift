@@ -6,8 +6,8 @@ import HappyWire
 /// Sections have no titles and nothing folds: each section is parted from
 /// the one before by a separator, and every nested row is shown.
 public enum SidebarRows {
-    /// Desktop's fixed Feed row under Artifacts, shown while the computer
-    /// keeps a feed for the person: how many entries they haven't seen.
+    /// Desktop's fixed Feed row (Activity), first of all, shown while the
+    /// computer keeps a feed for the person: how many entries they haven't seen.
     public struct FeedRow: Equatable, Sendable {
         public var unread: Int
         public init(unread: Int) { self.unread = unread }
@@ -15,21 +15,42 @@ public enum SidebarRows {
 
     /// `users`: the team members the tasks belong to, as last read, by ID.
     /// `feed`: the Feed's row, nil for none. `plugins`: a Happy Cloud
-    /// server's Plugins row under Artifacts. `pipelines`: its Pipelines row,
-    /// directly under Plugins, as desktop places it.
-    public static func make(_ desktop: DesktopSnapshot, settings: [String: JSONValue], users: [String: TeamUser] = [:], feed: FeedRow? = nil, plugins: Bool = false, pipelines: Bool = false) -> [Row] {
+    /// server's Plugins row under Artifacts (Steve: desktop has it in Settings
+    /// alone, the phones and the iPad here too). `pipelines`: its Pipelines
+    /// row, directly under that. `messaging`: Happy Messaging's Channels
+    /// and Direct messages sections (`MessagingRows`), after the places.
+    /// `returned`: tasks this phone sent back to Recent the server may not
+    /// have said yet, with when (`Recent`). `brought`: tasks opened here
+    /// and being joined or restored (`TaskAccess`), with when: listed, live
+    /// and first in Recent, until the server says.
+    public static func make(_ desktop: DesktopSnapshot, settings: [String: JSONValue], users: [String: TeamUser] = [:], feed: FeedRow? = nil, openedSpaces: [SpaceApp.Opened] = [], plugins: Bool = false, pipelines: Bool = false,
+                            returned: [String: Double] = [:], messaging: [Row] = [], brought: [String: Double] = [:]) -> [Row] {
         var rows: [Row] = []
         var descendants = Set<String>()
         let tasksByID = Dictionary((desktop.tasks ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let tasks = (desktop.taskMemberships ?? []).compactMap { tasksByID[$0.taskId] }.filter { $0.status != "archived" }
-        let bots = (desktop.bots ?? []).filter { $0.status != "archived" }
+        var memberships = desktop.taskMemberships ?? []
+        let held = Set(memberships.map(\.taskId))
+        // One being brought in goes first, as a task made here does.
+        memberships.insert(contentsOf: brought.keys.sorted().filter { !held.contains($0) && tasksByID[$0] != nil }.map { DesktopSnapshot.Membership(taskId: $0, orderKey: "") }, at: 0)
+        let joined = Set(memberships.map(\.taskId))
+        func live(_ task: DesktopSnapshot.Owner) -> Bool { !task.isArchived || brought[task.id] != nil }
+        // With pins, Recent is the joined tasks in no group, the latest
+        // first; without, the person's tasks in their own order. A group
+        // shows only the tasks the person is in and that are live.
+        let pins = desktop.taskPins
+        let groups = (pins?.groups ?? []).map { group in
+            (group, group.tasks.compactMap { pin in tasksByID[pin.taskId].flatMap { joined.contains($0.id) && live($0) ? $0 : nil } })
+        }.filter { !$0.1.isEmpty }
+        let recent = pins.map { Recent.order(memberships, tasks: tasksByID, pinned: $0.pinned, returned: returned.merging(brought) { max($0, $1) }) } ?? memberships.compactMap { tasksByID[$0.taskId] }
+        let tasks = recent.filter(live)
+        let bots = (desktop.bots ?? []).filter { !$0.isArchived }
         func collect(_ agent: AgentWire.Agent) {
             for child in agent.subtasks ?? [] {
-                descendants.insert(child.workspaceId)
+                if let workspaceId = child.workspaceId { descendants.insert(workspaceId) }
                 collect(child)
             }
         }
-        for owner in bots + tasks { if let agent = owner.agent { collect(agent) } }
+        for owner in bots + tasks + groups.flatMap(\.1) { if let agent = owner.agent { collect(agent) } }
         func separator(_ id: String) {
             rows.append(Row(id: id, nodeId: id, kind: .separator, label: ""))
         }
@@ -39,10 +60,10 @@ public enum SidebarRows {
             rows.append(Row(id: id, nodeId: id, kind: .space, depth: depth, label: title, mark: mark, workspaceId: workspaceId, targetKind: kind))
         }
         func status(_ agent: AgentWire.Agent) -> Row.Status { Rows.activity(agent) }
-        func agentRow(_ agent: AgentWire.Agent, depth: Int, label: String? = nil, owner: DesktopSnapshot.Owner? = nil, kind: String? = nil, muted: Bool = false) {
-            guard agent.archivedAt == nil else { return }
+        func agentRow(_ agent: AgentWire.Agent, depth: Int, label: String? = nil, owner: DesktopSnapshot.Owner? = nil, kind: String? = nil, muted: Bool = false, subtask: Bool = false) {
+            guard !agent.isArchived || (kind == "task" && owner.map { brought[$0.id] != nil } == true) else { return }
             let id = owner.map { "\(kind ?? "agent"):\($0.id)" } ?? "session:\(agent.id)"
-            let children = (agent.subtasks ?? []).filter { $0.archivedAt == nil }
+            let children = (agent.subtasks ?? []).filter { !$0.isArchived }
             // A subtask or a project's session has no mark, as on desktop.
             var row = Row(id: id, nodeId: id, kind: owner == nil ? .session : .space, depth: depth,
                 label: label ?? agent.title ?? "Untitled", mark: owner.map { ownerMark(kind: kind ?? "", $0, profile: desktop.profile, users: users) } ?? .none,
@@ -53,8 +74,28 @@ public enum SidebarRows {
             row.canArchive = owner?.systemKey != "chief_of_staff" && owner?.canArchive == true
             row.activityTime = agent.activityAt.map(Rows.minute)
             row.muted = muted
+            row.isSubtask = subtask
+            if kind == "bot", let owner { row.editable = owner.editable == true }
+            if kind == "task" { row.isDraft = owner?.draft == true }
             rows.append(row)
-            for child in children { agentRow(child, depth: depth + 1, muted: muted) }
+            for child in children { agentRow(child, depth: depth + 1, muted: muted, subtask: true) }
+        }
+        func botRow(_ bot: DesktopSnapshot.Owner) {
+            guard let agent = bot.agent else { return }
+            let attention = settings["happy-desktop.bot.\(bot.id)"]
+            guard attention?["hidden"] != .bool(true) else { return }
+            agentRow(agent, depth: 0, label: bot.name, owner: bot, kind: "bot", muted: attention?["muted"] == .bool(true))
+        }
+        // Desktop's first group: Activity and Artifacts, then Plugins and
+        // Pipelines, and the person's chats and vaults where they are shown
+        // (`SurfaceKinds`). Documents, todo lists and calendars are
+        // artifacts, under Artifacts. Every bot, the Chief of Staff among
+        // them, is the person's own conversation, listed with the bots.
+        if let feed {
+            // Bold while something is unread, with how many beside it.
+            var row = Row(id: "direct:feed", nodeId: "direct:feed", kind: .space, label: "Activity", mark: .glyph("feed"), unread: feed.unread > 0, targetKind: "feed")
+            row.count = feed.unread > 0 ? feed.unread : nil
+            rows.append(row)
         }
         rows.append(Row(id: "direct:artifacts", nodeId: "direct:artifacts", kind: .space, label: "Artifacts", mark: .glyph("doc"), targetKind: "artifacts"))
         if plugins {
@@ -63,41 +104,46 @@ public enum SidebarRows {
         if pipelines {
             rows.append(Row(id: "direct:pipelines", nodeId: "direct:pipelines", kind: .space, label: "Pipelines", mark: .glyph("pipeline"), targetKind: "pipelines"))
         }
-        if let feed {
-            // Bold while something is unread, with how many beside it.
-            var row = Row(id: "direct:feed", nodeId: "direct:feed", kind: .space, label: "Activity", mark: .glyph("feed"), unread: feed.unread > 0, targetKind: "feed")
-            row.count = feed.unread > 0 ? feed.unread : nil
-            rows.append(row)
-        }
-        rows.append(Row(id: "direct:todos", nodeId: "direct:todos", kind: .space, label: "Todos", mark: .glyph(Rows.surfaceGlyph("todo")), targetKind: "todos"))
-        let joined = (desktop.surfaces ?? []).compactMap { surface -> (DesktopSnapshot.Surface, String)? in
-            guard let member = surface.members.first(where: { $0.userId == desktop.profile?.userId }) else { return nil }
-            return (surface, member.orderKey)
-        }.sorted { ($0.1, $0.0.id) < ($1.1, $1.0.id) }
-        for (surface, _) in joined {
-            var row = Row(id: "surface:\(surface.id)", nodeId: "surface:\(surface.id)", kind: .space,
-                label: surface.name, mark: .glyph(Rows.surfaceGlyph(surface.type, access: surface.access, policyVault: surface.policyVault)), agentId: surface.chatAgentId, targetKind: "surface")
-            row.targetId = surface.id
-            row.surfaceType = surface.type
-            rows.append(row)
-        }
+        rows += joinedSurfaces(desktop).filter { SurfaceKinds.shown($0.surfaceType) && SurfaceKinds.opens($0) }
+        rows += messaging
         separator("direct:bots")
-        for bot in bots {
-            guard let agent = bot.agent else { continue }
-            let attention = settings["happy-desktop.bot.\(bot.id)"]
-            guard attention?["hidden"] != .bool(true) else { continue }
-            agentRow(agent, depth: 0, label: bot.name, owner: bot, kind: "bot", muted: attention?["muted"] == .bool(true))
+        for bot in bots { botRow(bot) }
+        // After all bots (and their sessions), before any pinned tasks.
+        if !openedSpaces.isEmpty {
+            if rows.last?.id == "direct:bots" { rows.removeLast() }
+            rows += Drawer.openedSection(openedSpaces.map(\.row))
         }
         if desktop.tasks != nil {
+            // Each group a card of its own under its heading, after the bots.
+            for (group, members) in groups {
+                var heading = Row(id: "pin-group:\(group.id)", nodeId: "pin-group:\(group.id)", kind: .section, label: group.name, mark: groupMark(group),
+                                  collapsed: group.collapsed, targetKind: "pinGroup")
+                heading.targetId = group.id
+                heading.pinGroupId = group.id
+                rows.append(heading)
+                for task in members {
+                    guard let agent = task.agent else { continue }
+                    let at = rows.count
+                    agentRow(agent, depth: 0, label: task.name, owner: task, kind: "task")
+                    for index in at..<rows.count { rows[index].pinGroupId = group.id }
+                    if rows.indices.contains(at) { rows[at].pinnable = true }
+                }
+            }
             separator("direct:tasks")
+            // Named once there are pins to tell it from.
+            if pins != nil, !tasks.isEmpty {
+                rows.append(Row(id: "direct:recent", nodeId: "direct:recent", kind: .section, label: "Recent", targetKind: "recent"))
+            }
             for task in tasks {
                 guard let agent = task.agent else { continue }
+                let at = rows.count
                 agentRow(agent, depth: 0, label: task.name, owner: task, kind: "task")
+                if pins != nil, rows.indices.contains(at) { rows[at].pinnable = true }
             }
         }
         if !DesktopSettingKeys.projectsHidden(settings) {
             separator("direct:projects")
-            let projects = desktop.projects.filter { $0.status != "archived" }.sorted { ($0.orderKey, $0.id) < ($1.orderKey, $1.id) }
+            let projects = desktop.projects.filter { $0.status != "archived" && $0.status != "archiving" }.sorted { ($0.orderKey, $0.id) < ($1.orderKey, $1.id) }
             for project in projects {
                 folder("project:\(project.id)", project.name, workspaceId: project.id, depth: 0, kind: "project", mark: projectMark(project))
                 for agent in project.agents where agent.parentAgentId == nil { agentRow(agent, depth: 1) }
@@ -111,6 +157,61 @@ public enum SidebarRows {
             }
         }
         return rows
+    }
+
+    /// A group's icon as its heading wears it: its picture, its glyph, or
+    /// the folder.
+    static func groupMark(_ group: PinGroup) -> Row.Mark {
+        switch group.icon {
+        case .glyph(let name): .glyph(pinGlyphPrefix + name)
+        case .image(let digest, _, let thumbhash):
+            // Its path stays as its picture changes: the hash tells them apart.
+            .image(path: "/v0/task-pin-groups/\(AgentClient.escape(group.id))/image", thumbhash: thumbhash ?? digest)
+        case nil: .glyph(pinGlyphPrefix)
+        }
+    }
+
+    /// A group glyph's mark name: this, then the name the server keeps.
+    public static let pinGlyphPrefix = "pin-group:"
+
+    /// Each Recent task's agent, with the time the one above it is ordered
+    /// by (nil for the top one): an agent whose activity passes that moves
+    /// up. Empty without pins, where Recent isn't ordered by activity.
+    static func recentAgents(_ desktop: DesktopSnapshot, returned: [String: Double]) -> [String: Double?] {
+        guard let pins = desktop.taskPins else { return [:] }
+        let tasks = Dictionary((desktop.tasks ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let ranked = Recent.ranked(desktop.taskMemberships ?? [], tasks: tasks, pinned: pins.pinned, returned: returned).filter { !$0.task.isArchived }
+        var above: [String: Double?] = [:]
+        for (index, entry) in ranked.enumerated() {
+            guard let agentId = entry.task.agent?.id else { continue }
+            above[agentId] = index == 0 ? nil : ranked[index - 1].at
+        }
+        return above
+    }
+
+    /// The Surfaces the person is in, in their own order.
+    private static func joinedSurfaces(_ desktop: DesktopSnapshot) -> [Row] {
+        let joined = (desktop.surfaces ?? []).compactMap { surface -> (DesktopSnapshot.Surface, String)? in
+            guard let member = surface.members.first(where: { $0.userId == desktop.profile?.userId }) else { return nil }
+            return (surface, member.orderKey)
+        }.sorted { ($0.1, $0.0.id) < ($1.1, $1.0.id) }
+        return joined.map { surface, _ in
+            var row = Row(id: "surface:\(surface.id)", nodeId: "surface:\(surface.id)", kind: .space,
+                label: surface.name, mark: .glyph(Rows.surfaceGlyph(surface.type, access: surface.access, policyVault: surface.policyVault)), agentId: surface.chatAgentId, targetKind: "surface")
+            row.targetId = surface.id
+            row.surfaceType = surface.type
+            // One kept for an artifact, bot or task opens what it points
+            // at, not a chat of its own (desktop's `surfaceTargetOpen`);
+            // one the reader can't see, nothing.
+            if ["artifact", "bot", "task"].contains(surface.type) {
+                let target = surface.target.flatMap { $0.available ? $0 : nil }
+                let owners = surface.type == "bot" ? desktop.bots : desktop.tasks
+                let ownerId = surface.type == "bot" ? target?.botId : target?.taskId
+                row.artifactId = surface.type == "artifact" ? target?.artifactId : nil
+                row.agentId = ownerId.flatMap { id in owners?.first { $0.id == id }?.agent?.id }
+            }
+            return row
+        }
     }
 
     /// What of an agent's row its agent draws (`make`): its status, its
@@ -128,7 +229,7 @@ public enum SidebarRows {
             unread = agent.unread != nil
             title = agent.title
             minute = agent.activityAt.map(Rows.minute)
-            archived = agent.archivedAt != nil
+            archived = agent.isArchived
         }
     }
 
@@ -162,9 +263,9 @@ public enum SidebarRows {
         return .placeholder(seed: id)
     }
 
-    /// A bot's or task's face, as its home row wears it: Happy's own logo,
-    /// a bot's picture, a team task's author, else the placeholder its ID
-    /// picks.
+    /// A bot's or task's face, as its home row wears it: a bot's picture, a
+    /// team task's author, the Chief of Staff's own picture where its
+    /// computer serves none, else the placeholder its ID picks.
     static func ownerMark(kind: String, _ owner: DesktopSnapshot.Owner, profile: DesktopSnapshot.Profile?, users: [String: TeamUser]) -> Row.Mark {
         if kind == "bot", let avatar = owner.avatar {
             return .image(path: "/v0/bots/\(AgentClient.escape(owner.id))/avatar", thumbhash: avatar.thumbhash)
@@ -210,7 +311,7 @@ public enum SidebarRows {
     public static func unjoinedTasks(_ desktop: DesktopSnapshot) -> [Row] {
         let joined = Set((desktop.taskMemberships ?? []).map(\.taskId))
         return (desktop.tasks ?? []).compactMap { task in
-            guard !joined.contains(task.id), task.status != "archived", let agent = task.agent, agent.archivedAt == nil else { return nil }
+            guard !joined.contains(task.id), !task.isArchived, let agent = task.agent, !agent.isArchived else { return nil }
             var row = Row(id: "unjoined:\(task.id)", nodeId: "unjoined:\(task.id)", kind: .space, label: task.name ?? agent.title ?? "",
                           agentId: agent.id, workspaceId: agent.workspaceId, targetKind: "task")
             row.targetId = task.id

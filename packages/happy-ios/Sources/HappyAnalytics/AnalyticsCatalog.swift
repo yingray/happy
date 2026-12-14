@@ -15,16 +15,17 @@ public enum AnalyticsEvent: Equatable, Sendable {
     case errorShown(area: ErrorArea, code: ErrorCode)
     case appCrashed(process: CrashProcess, reason: CrashReason, crashedVersion: String?, signature: CrashSignature? = nil)
     case mobilePairingFailed(method: PairingMethod, start: PairingStart?, errorCode: PairingErrorCode)
-    case signInFailed(method: SignInMethod, errorCode: SignInErrorCode)
+    case signInFailed(method: SignInMethod, errorCode: SignInErrorCode, provider: SignInProvider? = nil)
     case voiceSessionError(errorCode: VoiceErrorCode, duration: DurationBucket?)
     case paywallError(product: Product, errorCode: PaywallErrorCode)
+    case onboardingGateBlocked(gate: OnboardingGate, reason: GateBlockReason)
 
     // MARK: Usage
     case appOpened(isColdStart: Bool, config: AppConfig)
     case messageSent(MessageSent)
     case conversationCreated(source: ConversationSource, modelFamily: ModelFamily?, modelProviderKind: ProviderKind?, effort: Effort?)
     case botCreated(source: BotSource, result: CreateResult, errorCode: CreateErrorCode?)
-    case taskCreated(result: CreateResult, errorCode: CreateErrorCode?)
+    case taskCreated(source: TaskSource, result: CreateResult, errorCode: CreateErrorCode?)
     case mobilePairingCompleted(method: PairingMethod, start: PairingStart?)
     case mobilePairingCancelled(method: PairingMethod, start: PairingStart?)
     case teamServerSignedIn
@@ -33,6 +34,20 @@ public enum AnalyticsEvent: Equatable, Sendable {
     case paywallPurchased(product: Product)
     case paywallRestored(product: Product)
     case paywallCancelled(product: Product)
+    case onboardingCompleted(part: OnboardingPart, landsOn: LandsOn, duration: DurationBucket?)
+    case onboardingWayChosen(way: OnboardingWay, surface: WaySurface)
+    case onboardingStepViewed(step: OnboardingStep, surface: OnboardingSurface?)
+    case signInCompleted(method: SignInCompletedMethod, isNewAccount: Bool?, surface: OnboardingSurface, provider: SignInProvider? = nil)
+    case cloudServerCreated(result: CreateResult, errorCode: CreateErrorCode?, duration: DurationBucket)
+    case cloudServerJoined(via: JoinVia)
+    /// Home's notice that a kept waitlisted Happy Cloud server was let in.
+    case cloudWaitlistNoticeShown, cloudWaitlistNoticeOpened, cloudWaitlistNoticeDismissed
+    case onboardingGateViewed(gate: OnboardingGate, part: OnboardingPart, requirement: GateRequirement)
+    case onboardingGateCompleted(gate: OnboardingGate, part: OnboardingPart, outcome: GateOutcome, duration: DurationBucket, providerKind: ProviderKind?)
+    case inviteCreated(method: InviteMethod, role: InviteRole, surface: InviteSurface)
+    case ratingLinkShown, ratingLinkClicked
+    case screenViewed(Screen, conversationKind: ConversationKind? = nil, artifactType: ArtifactType? = nil)
+    case accountSwitched(from: AccountKind, to: AccountKind)
 
     public var name: String {
         switch self {
@@ -45,6 +60,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case .signInFailed: "sign_in_failed"
         case .voiceSessionError: "voice_session_error"
         case .paywallError: "paywall_error"
+        case .onboardingGateBlocked: "onboarding_gate_blocked"
         case .appOpened: "app_opened"
         case .messageSent: "message_sent"
         case .conversationCreated: "conversation_created"
@@ -58,6 +74,22 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case .paywallPurchased: "paywall_purchased"
         case .paywallRestored: "paywall_restored"
         case .paywallCancelled: "paywall_cancelled"
+        case .onboardingCompleted: "onboarding_completed"
+        case .onboardingWayChosen: "onboarding_way_chosen"
+        case .onboardingStepViewed: "onboarding_step_viewed"
+        case .signInCompleted: "sign_in_completed"
+        case .cloudServerCreated: "cloud_server_created"
+        case .cloudServerJoined: "cloud_server_joined"
+        case .cloudWaitlistNoticeShown: "cloud_waitlist_notice_shown"
+        case .cloudWaitlistNoticeOpened: "cloud_waitlist_notice_opened"
+        case .cloudWaitlistNoticeDismissed: "cloud_waitlist_notice_dismissed"
+        case .onboardingGateViewed: "onboarding_gate_viewed"
+        case .onboardingGateCompleted: "onboarding_gate_completed"
+        case .inviteCreated: "invite_created"
+        case .ratingLinkShown: "rating_link_shown"
+        case .ratingLinkClicked: "rating_link_clicked"
+        case .screenViewed: "screen_viewed"
+        case .accountSwitched: "account_switched"
         }
     }
 
@@ -77,12 +109,14 @@ public enum AnalyticsEvent: Equatable, Sendable {
                 .merging(signature?.properties ?? [:]) { $1 }
         case .mobilePairingFailed(let method, let start, let errorCode):
             Self.pairing(method, start).merging(["error_code": .word(errorCode)]) { $1 }
-        case .signInFailed(let method, let errorCode):
-            ["method": .word(method), "error_code": .word(errorCode)]
+        case .signInFailed(let method, let errorCode, let provider):
+            ["method": .word(method), "error_code": .word(errorCode)].merging(Self.provider(provider, happyCloud: method == .happyCloud)) { $1 }
         case .voiceSessionError(let errorCode, let duration):
             ["error_code": .word(errorCode), "duration": .word(duration)]
         case .paywallError(let product, let errorCode):
             ["product": .word(product), "error_code": .word(errorCode)]
+        case .onboardingGateBlocked(let gate, let reason):
+            ["gate": .word(gate), "reason": .word(reason)]
         case .appOpened(let isColdStart, let config):
             config.properties.merging(["is_cold_start": .bool(isColdStart)]) { $1 }
         case .messageSent(let message):
@@ -91,16 +125,45 @@ public enum AnalyticsEvent: Equatable, Sendable {
             ["source": .word(source), "model_family": .word(modelFamily), "model_provider_kind": .word(modelProviderKind), "effort": .word(effort)]
         case .botCreated(let source, let result, let errorCode):
             Self.created(result, errorCode).merging(["source": .word(source)]) { $1 }
-        case .taskCreated(let result, let errorCode):
-            Self.created(result, errorCode)
+        case .taskCreated(let source, let result, let errorCode):
+            Self.created(result, errorCode).merging(["source": .word(source)]) { $1 }
         case .mobilePairingCompleted(let method, let start), .mobilePairingCancelled(let method, let start):
             Self.pairing(method, start)
         case .voiceSessionStopped(let duration):
             ["duration": .word(duration)]
         case .paywallPresented(let product), .paywallPurchased(let product), .paywallRestored(let product), .paywallCancelled(let product):
             ["product": .word(product)]
-        case .teamServerSignedIn:
+        case .teamServerSignedIn, .cloudWaitlistNoticeShown, .cloudWaitlistNoticeOpened, .cloudWaitlistNoticeDismissed:
             [:]
+        case .onboardingCompleted(let part, let landsOn, let duration):
+            ["part": .word(part), "lands_on": .word(landsOn)].merging(duration.map { ["duration": .word($0)] } ?? [:]) { $1 }
+        case .onboardingWayChosen(let way, let surface):
+            ["way": .word(way), "surface": .word(surface)]
+        case .onboardingStepViewed(let step, let surface):
+            ["step": .word(step)].merging(surface.map { ["surface": .word($0)] } ?? [:]) { $1 }
+        case .signInCompleted(let method, let isNewAccount, let surface, let provider):
+            ["method": .word(method), "surface": .word(surface)].merging(isNewAccount.map { ["is_new_account": .bool($0)] } ?? [:]) { $1 }
+                .merging(Self.provider(provider, happyCloud: method == .happyCloud)) { $1 }
+        case .cloudServerCreated(let result, let errorCode, let duration):
+            Self.created(result, errorCode).merging(["duration": .word(duration)]) { $1 }
+        case .cloudServerJoined(let via):
+            ["via": .word(via)]
+        case .onboardingGateViewed(let gate, let part, let requirement):
+            ["gate": .word(gate), "part": .word(part), "requirement": .word(requirement)]
+        case .onboardingGateCompleted(let gate, let part, let outcome, let duration, let providerKind):
+            // The provider set up in the inference gate, and only when it was done there.
+            ["gate": .word(gate), "part": .word(part), "outcome": .word(outcome), "duration": .word(duration)]
+                .merging(gate == .inference && outcome == .done ? providerKind.map { ["provider_kind": .word($0)] } ?? [:] : [:]) { $1 }
+        case .inviteCreated(let method, let role, let surface):
+            ["method": .word(method), "role": .word(role), "surface": .word(surface)]
+        case .ratingLinkShown, .ratingLinkClicked: [:]
+        case .screenViewed(let screen, let conversationKind, let artifactType):
+            // Each only on its own screen; an artifact of another type says none.
+            ["screen": .word(screen)]
+                .merging(screen == .conversation ? conversationKind.map { ["conversation_kind": .word($0)] } ?? [:] : [:]) { $1 }
+                .merging(screen == .artifact ? artifactType.map { ["artifact_type": .word($0)] } ?? [:] : [:]) { $1 }
+        case .accountSwitched(let from, let to):
+            ["from_kind": .word(from), "to_kind": .word(to)]
         }
     }
 
@@ -109,6 +172,12 @@ public enum AnalyticsEvent: Equatable, Sendable {
         var out: [String: JSONValue] = ["method": .word(method)]
         if let start { out["start"] = .word(start) }
         return out
+    }
+
+    /// `sign_in_provider`: Happy Cloud's alone, and left out when unknown.
+    private static func provider(_ provider: SignInProvider?, happyCloud: Bool) -> [String: JSONValue] {
+        guard happyCloud, let provider else { return [:] }
+        return ["sign_in_provider": .word(provider)]
     }
 
     /// A create's outcome; `error_code` only for a failed one.
@@ -137,6 +206,12 @@ extension AnalyticsEvent {
         /// A provider's `type` as the daemon names it; anything else is `other`.
         public init(type: String?) {
             self = type.flatMap { ProviderKind(rawValue: $0.lowercased()) } ?? .other
+        }
+
+        /// A cloud credential's vendor as the server keeps it: Claude's
+        /// setup token (`claude-code`) is Claude, ChatGPT's plan Codex.
+        public init(vendor: String) {
+            self = vendor == "claude-code" ? .claude : .init(type: vendor)
         }
     }
 
@@ -205,7 +280,7 @@ extension AnalyticsEvent {
     }
 
     public enum Effort: String, AnalyticsWord {
-        case off, on, minimal, low, medium, high, xhigh, max, ultra
+        case off, on, minimal, low, medium, high, xhigh, max, ultra, persistent
     }
 
     /// The catalog's `model_family_rule`: the raw model id is never sent.
@@ -229,20 +304,6 @@ extension AnalyticsEvent {
         }
     }
 
-    /// 0, 1, 2 or 3 and more.
-    public enum Bucket123: String, AnalyticsWord {
-        case zero = "0", one = "1", two = "2", threeOrMore = "3+"
-
-        public init(_ count: Int) {
-            self = switch count {
-            case ..<1: .zero
-            case 1: .one
-            case 2: .two
-            default: .threeOrMore
-            }
-        }
-    }
-
     // MARK: Common properties
 
     public enum AnalyticsClient: String, AnalyticsWord { case desktop, ios, android }
@@ -258,6 +319,10 @@ extension AnalyticsEvent {
         }
     }
     public enum AnalyticsOS: String, AnalyticsWord { case mac, win, linux, ios, android }
+    public enum AccountKind: String, AnalyticsWord {
+        case happyCloud = "happy_cloud", happyRelay = "happy_relay", teamServer = "team_server", myComputer = "my_computer", none
+    }
+    public enum MemberRole: String, AnalyticsWord { case owner, member }
     public enum DeviceClass: String, AnalyticsWord { case desktop, phone, tablet }
     public enum AgentLocation: String, AnalyticsWord { case local, remote, relay }
     public enum AgentOS: String, AnalyticsWord {
@@ -315,7 +380,8 @@ extension AnalyticsEvent {
             self = switch error as? PairingError {
             case .invalidCode?: .invalidCode
             case .updateRequired?: .updateRequired
-            case .expired?: .expired
+            // The shared catalog has no word for a used code: it ran out for this phone.
+            case .expired?, .used?: .expired
             case .rejected?: .rejected
             case .invalidProof?: .invalidProof
             case .invalidResponse?: .invalidResponse
@@ -327,7 +393,9 @@ extension AnalyticsEvent {
         }
     }
 
-    public enum SignInMethod: String, AnalyticsWord { case relayCreate = "relay_create", relayRestore = "relay_restore", teamServer = "team_server" }
+    public enum SignInMethod: String, AnalyticsWord {
+        case relayCreate = "relay_create", relayRestore = "relay_restore", teamServer = "team_server", happyCloud = "happy_cloud"
+    }
     public enum SignInErrorCode: String, AnalyticsWord {
         case invalidAddress = "invalid_address", noSignIn = "no_sign_in", edgeBlocked = "edge_blocked", unreachable, denied
         case expired, invalidToken = "invalid_token", rejected, profileRequired = "profile_required", wrongServer = "wrong_server"
@@ -350,10 +418,13 @@ extension AnalyticsEvent {
         case chat, newSession = "new_session", voice, notificationReply = "notification_reply", share
     }
     public enum BotSystemKey: String, AnalyticsWord { case chiefOfStaff = "chief_of_staff" }
+    /// What a message went to: the Chief of Staff by its bot's
+    /// `systemKey`, any other bot, or else work.
+    public enum MessageTarget: String, AnalyticsWord { case chiefOfStaff = "chief_of_staff", bot, session }
 
     public struct MessageSent: Equatable, Sendable {
         public var source: MessageSource
-        public var target: ChatTarget?
+        public var target: MessageTarget?
         public var sessionClient: SessionClient?
         public var modelFamily: ModelFamily?
         public var modelProviderKind: ProviderKind?
@@ -364,7 +435,7 @@ extension AnalyticsEvent {
         /// Sent while the agent was still working.
         public var isSteering: Bool
 
-        public init(source: MessageSource, target: ChatTarget? = nil, sessionClient: SessionClient? = nil, modelFamily: ModelFamily? = nil,
+        public init(source: MessageSource, target: MessageTarget? = nil, sessionClient: SessionClient? = nil, modelFamily: ModelFamily? = nil,
                     modelProviderKind: ProviderKind? = nil, effort: Effort? = nil, botSystemKey: BotSystemKey? = nil,
                     taskDepth: Int? = nil, hasAttachment: Bool, isSteering: Bool = false) {
             self.source = source; self.target = target; self.sessionClient = sessionClient; self.modelFamily = modelFamily
@@ -388,23 +459,92 @@ extension AnalyticsEvent {
         case workspace, commandPalette = "command_palette", shortcut, voice, home
     }
     public enum BotSource: String, AnalyticsWord { case sidebar, voice, home }
+    /// Where a task was asked for.
+    public enum TaskSource: String, AnalyticsWord { case chat, chiefOfStaff = "chief_of_staff", sidebar, home, voice }
 
     public enum NotificationsState: String, AnalyticsWord { case granted, denied, notAsked = "not_asked" }
 
-    /// The little `app_opened` carries; nil leaves a field out.
+    /// What `app_opened` carries besides the cold start; nil leaves it out.
+    /// Never a count of anything the phone holds (no aggregates).
     public struct AppConfig: Equatable, Sendable {
         public var notifications: NotificationsState?
-        public var agentsConnected: Bucket123?
 
-        public init(notifications: NotificationsState? = nil, agentsConnected: Bucket123? = nil) {
-            self.notifications = notifications; self.agentsConnected = agentsConnected
+        public init(notifications: NotificationsState? = nil) {
+            self.notifications = notifications
         }
 
         var properties: [String: JSONValue] {
-            var out: [String: JSONValue] = [:]
-            if let notifications { out["notifications"] = .word(notifications) }
-            if let agentsConnected { out["agents_connected"] = .word(agentsConnected) }
-            return out
+            notifications.map { ["notifications": .word($0)] } ?? [:]
         }
     }
+
+    // MARK: Onboarding
+
+    /// How the person goes on from Start: `scanCode` is Scan QR code or
+    /// Enter link. A phone sends no `team_server` or `self_hosted`: Start's
+    /// ⋯ has no way in that is clearly either.
+    public enum OnboardingWay: String, AnalyticsWord {
+        case happyCloud = "happy_cloud", myComputer = "my_computer", teamServer = "team_server", selfHosted = "self_hosted", scanCode = "scan_code"
+    }
+    /// An onboarding step, as the catalog lists them for every client. A
+    /// phone sends only getting in's: welcome (Start), install_desktop,
+    /// pair, server_sign_in, and Happy Cloud's sign_in, email, email_code,
+    /// servers, create_server and waitlist; desktop's local setup (setup,
+    /// sandbox, subscriptions, get_app) and connect_phone, notifications
+    /// and done never.
+    public enum OnboardingStep: String, AnalyticsWord {
+        case welcome, installDesktop = "install_desktop", pair, serverSignIn = "server_sign_in"
+        case signIn = "sign_in", email, emailCode = "email_code", servers, createServer = "create_server", waitlist
+        case setup, sandbox, subscriptions, getApp = "get_app", connectPhone = "connect_phone", notifications, done
+    }
+    /// The way a Happy Cloud sign-in went.
+    public enum SignInProvider: String, AnalyticsWord {
+        case apple, google, github, email
+
+        public init(_ method: CloudLastSignIn.Method) {
+            self = switch method {
+            case .apple: .apple
+            case .google: .google
+            case .github: .github
+            case .email: .email
+            }
+        }
+    }
+    /// Start with no account on the phone yet, or adding another.
+    public enum WaySurface: String, AnalyticsWord { case firstLaunch = "first_launch", addAccount = "add_account" }
+    public enum OnboardingSurface: String, AnalyticsWord { case firstLaunch = "first_launch", addAccount = "add_account", signInAgain = "sign_in_again" }
+    public enum SignInCompletedMethod: String, AnalyticsWord {
+        case happyCloud = "happy_cloud", happyRelayCreate = "happy_relay_create", happyRelayRestore = "happy_relay_restore"
+        case teamServer = "team_server", computerCode = "computer_code"
+    }
+    public enum JoinVia: String, AnalyticsWord { case inviteLink = "invite_link", inviteCode = "invite_code", signIn = "sign_in" }
+
+    /// A server's onboarding gate, by the id `GET /v0/onboarding` gives it.
+    public enum OnboardingGate: String, AnalyticsWord {
+        case profile, computer, mobileApp = "mobile_app", inference, plugins, teammates
+        case paymentMethod = "payment_method", payment, unknown
+    }
+    /// A gate's `scope`: the person's own (`member`) or the server's.
+    public enum OnboardingPart: String, AnalyticsWord { case person, organization }
+    public enum GateRequirement: String, AnalyticsWord { case required, optional }
+    public enum GateOutcome: String, AnalyticsWord { case done, skipped }
+    public enum GateBlockReason: String, AnalyticsWord {
+        case waitingOnOwner = "waiting_on_owner", unavailable, updateRequired = "update_required"
+    }
+    public enum LandsOn: String, AnalyticsWord { case chiefOfStaff = "chief_of_staff", home }
+
+    public enum InviteMethod: String, AnalyticsWord { case link, email }
+    public enum InviteRole: String, AnalyticsWord { case member, owner }
+    public enum InviteSurface: String, AnalyticsWord { case onboarding, settings }
+
+    // MARK: Screens
+
+    /// The screens `screen_viewed` names; any other sends nothing.
+    public enum Screen: String, AnalyticsWord {
+        case home, conversation, activity, artifacts, artifact, accountSwitcher = "account_switcher", accountAdd = "account_add"
+        case settings, teamMembers = "team_members", teamInvites = "team_invites", teams, computers
+        case modelProviders = "model_providers", plugins, handbook, vault
+    }
+    public enum ConversationKind: String, AnalyticsWord { case chiefOfStaff = "chief_of_staff", bot, task, session }
+    public enum ArtifactType: String, AnalyticsWord { case markdown, html, genUI = "gen_ui", image, video, document }
 }

@@ -17,7 +17,9 @@ import com.slopus.happy.camera.cameraPresent
 
 /** What one scan came back with. */
 sealed interface ScanResult {
-    data class Scanned(val value: String) : ScanResult
+    data class Scanned(val value: String) : ScanResult {
+        override fun toString() = "Scanned(…)"
+    }
     data object Cancelled : ScanResult
 
     /** No camera on this device, or it failed: [reason] says which, the flows say it in words. */
@@ -32,13 +34,17 @@ sealed interface ScanResult {
  * `AccountAdding.otherWays`): a pasted link, restoring a Happy CLI account
  * from its key, the server Happy CLI accounts sign in on, and Get help,
  * which the scanner answers itself ([com.slopus.happy.ui.onboarding.GetHelpAlert]).
- * Happy Cloud isn't one: its ways in are the first screen's button and the
- * account menu's row.
+ * Whatever any scanner reads, a Happy Cloud invite included, goes where
+ * [ScanRoute] sends it.
  */
 enum class ScannerWay { EnterLink, Restore, Server, Help }
 
-/** What the scanner is opened with: the [ways] its ⋮ offers (none, no ⋮) and the custom server's host, under Server. */
-data class ScanRequest(val ways: List<ScannerWay> = emptyList(), val serverLabel: String? = null)
+/**
+ * What the scanner is opened with: the [ways] its ⋮ offers (none, no ⋮),
+ * the custom server's host, under Server, and whether it [explains] at the
+ * top where Happy on a computer shows its code (Add's).
+ */
+data class ScanRequest(val ways: List<ScannerWay> = emptyList(), val serverLabel: String? = null, val explains: Boolean = false)
 
 /** Why a scan couldn't run. */
 enum class ScanFailure {

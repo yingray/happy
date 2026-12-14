@@ -2,6 +2,12 @@
   "code": "ja",
   "rule": "one-other",
   "entries": {
+    "cloudSettings.secrets": "シークレット",
+    "cloudSettings.noSecrets": "表示できるシークレットはありません",
+    "cloudSettings.loadFailed": "一覧を読み込めませんでした",
+    "cloudSettings.ownerTeam": "サーバー",
+    "cloudSettings.ownerMine": "自分",
+    "cloudSettings.ownerAgent": "エージェント",
     "voiceStatusBar.tapToEnd": "タップして終了",
     "voiceStatusBar.connecting": "接続中…",
     "voiceStatusBar.error": "接続エラー",
@@ -1068,6 +1074,12 @@
     "imageUpload.fileTooLargeTitle": "ファイルが大きすぎます",
     "imageUpload.fileTooLargeMessage": {
       "t": "\"${name}\"は${maxMb}MBの制限を超えているため追加されませんでした。"
+    },
+    "imageUpload.filesAtMost": {
+      "t": "ファイルは最大 ${maxMb} MB までです。"
+    },
+    "imageUpload.photosAtMost": {
+      "t": "写真は最大 ${maxMb} MB までです。"
     },
     "imageUpload.uploadFailedTitle": "アップロードに失敗しました",
     "imageUpload.uploadFailedMessage": {

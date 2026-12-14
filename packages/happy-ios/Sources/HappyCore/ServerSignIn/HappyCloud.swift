@@ -23,18 +23,24 @@ public enum HappyCloud {
     /// and every token after sign-in, refreshed and revoked here.
     public static var api: String { stand(in: "HappyCloudAPI") ?? "https://api.\(base)" }
     /// The web app, where a server's settings the phone has no page for
-    /// are: `acme`'s under `https://acme.<web>/#/settings/`. Change it here only.
+    /// are: `acme`'s under `https://acme.<web>/settings/`, plain paths and
+    /// never after a `#`. A server's
+    /// links are its web app's addresses (`CloudWebLink`), and older invite
+    /// links point at the apex's `/join` (`CloudInviteLink`), so the apex
+    /// and every server under it are the app's associated domains. Change
+    /// it here and in the entitlements only.
     public static var web: String { stand(in: "HappyCloudWeb") ?? "happybases.com" }
-    /// Where invite links point, `https://<invite>/#<token>`; the app's
-    /// associated domain. Change it here and in the entitlements only.
-    public static var invite: String { stand(in: "HappyCloudInvite") ?? "join.happy.engineering" }
+    /// Where invite links point now, `https://<join>/#<token>`
+    /// (`CloudInviteLink`): a host of its own, an associated domain too.
+    /// Change it here and in the entitlements only.
+    public static var join: String { stand(in: "HappyCloudJoin") ?? "join.happy.engineering" }
 
-    private static let standInKeys = ["HappyCloudAccounts", "HappyCloudAPI", "HappyCloudBase", "HappyCloudWeb", "HappyCloudInvite"]
+    private static let standInKeys = ["HappyCloudAccounts", "HappyCloudAPI", "HappyCloudBase", "HappyCloudWeb", "HappyCloudJoin"]
 
     /// A debug build's stand-ins for the above, for a scratch deployment:
     /// launched once with `-HappyCloudAccounts <origin>` (and
     /// `-HappyCloudAPI`, `-HappyCloudBase`, `-HappyCloudWeb`,
-    /// `-HappyCloudInvite`), kept here
+    /// `-HappyCloudJoin`), kept here
     /// at launch for later launches, such as one from an invite link; an
     /// empty value forgets one. Other builds have none.
     public static func keepStandIns() {
@@ -65,10 +71,6 @@ public enum HappyCloud {
                     refreshUrl: api + "/token", clientId: "happy", scope: "happy", resource: server + "/")
     }
 
-    /// Offered in development and preview builds only, not yet in the
-    /// App Store app.
-    public static func isOffered(in variant: AppVariant) -> Bool { variant != .production }
-
     /// The origin of the server called `name`.
     public static func server(named name: String) -> String { "https://\(name).\(base)" }
 
@@ -91,7 +93,7 @@ public enum HappyCloud {
     /// `page` of the cloud server at `server`'s settings in the web app;
     /// nil for a server that isn't a cloud server.
     public static func webSettings(server: String?, page: HappyLink.SettingsPage) -> URL? {
-        serverName(server).flatMap { URL(string: "https://\($0).\(web)/#/settings/\(page.rawValue)") }
+        serverName(server).flatMap { CloudWebLink.format(HappyLink(.settings(page)), server: $0) }.flatMap(URL.init(string:))
     }
 
     /// The connection already signed in to `server`, if there is one.

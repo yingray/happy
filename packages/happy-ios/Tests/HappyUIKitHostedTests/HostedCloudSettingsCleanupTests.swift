@@ -109,7 +109,8 @@ final class HostedCloudSettingsCleanupTests: XCTestCase {
     }
 
     /// Privacy is a card of its own, and its page holds this phone's
-    /// Analytics switch with the words on what it shares.
+    /// Analytics switch with the words on what it shares, and the privacy
+    /// policy under it.
     func testPrivacyIsACardOfItsOwnWithAnalyticsOnItsPage() async throws {
         let (context, id) = try await rig(server: HappyCloud.server(named: "settings-test"))
         let settings = SettingsViewController(context: context, computer: id)
@@ -121,8 +122,8 @@ final class HostedCloudSettingsCleanupTests: XCTestCase {
         try await until { navigation.topViewController is SettingsPageViewController && navigation.transitionCoordinator == nil }
         let page = try XCTUnwrap(navigation.topViewController as? SettingsPageViewController)
         XCTAssertEqual(page.title, Strings.SettingsAccount.privacy)
-        XCTAssertEqual(page.shownRowIDs, [[SettingsIndex.analytics.id]])
-        XCTAssertEqual(page.shownFooters, [Strings.SettingsAccount.privacyDescription])
+        XCTAssertEqual(page.shownRowIDs, [[SettingsIndex.analytics.id], [SettingsIndex.privacy.id]])
+        XCTAssertEqual(page.shownFooters, [Strings.SettingsAccount.analyticsFooter])
     }
 
     /// The AI providers row and its page read Inference, desktop's word;
@@ -158,7 +159,7 @@ final class HostedCloudSettingsCleanupTests: XCTestCase {
                 add(shot)
             }
             let first = try XCTUnwrap(cards.firstIndex { $0.contains(SettingsIndex.appearance.id) }, "\(server ?? "paired"): \(cards)")
-            XCTAssertEqual(cards[first], [SettingsIndex.appearance.id, SettingsIndex.profile.id, SettingsIndex.agentVoice.id, SettingsIndex.dataStorage.id])
+            XCTAssertEqual(cards[first], [SettingsIndex.appearance.id, SettingsIndex.profile.id, SettingsIndex.agentVoice.id, SettingsIndex.dataStorage.id] + (agentsGroup ? [SettingsIndex.notifications.id] : []))
             XCTAssertEqual(cards[first + 1], [SettingsIndex.supportBoba.id])
             XCTAssertEqual(cards[first + 2].first, SettingsIndex.agents.id)
             XCTAssertEqual(cards[first + 2].contains(SettingsIndex.providers.id), agentsGroup, "\(cards)")
@@ -168,7 +169,54 @@ final class HostedCloudSettingsCleanupTests: XCTestCase {
         }
     }
 
+    /// Developer mode's line under About, first, while it is on: Version's
+    /// ten taps turn it off as they turned it on.
+    func testDeveloperModesLineIsUnderVersionWhileItIsOn() async throws {
+        let (rigged, id) = try await rig(server: nil)
+        let context = AppContext(account: rigged.account, variant: .preview, version: "test")
+        context.account.localSettings.devModeEnabled = true
+        let settings = SettingsViewController(context: context, computer: id)
+        let navigation = try await host(settings)
+        /// The line under the card Version is in.
+        func aboutFooter() -> String? {
+            settings.shownRowIDs.first { $0.contains(SettingsIndex.version.id) }?.last.flatMap { settings.shownRow($0)?.footer }
+        }
+        XCTAssertEqual(aboutFooter(), Strings.developerModeFooter + "\n\n" + Strings.Settings.aboutFooter)
+        captureBottom(settings, navigation, "settings-version-devmode-on")
+        for _ in 0..<9 { settings.shownRow(SettingsIndex.version.id)?.action?() }
+        XCTAssertTrue(context.account.localSettings.devModeEnabled, "fewer than ten taps turned developer mode off")
+        settings.shownRow(SettingsIndex.version.id)?.action?()
+        XCTAssertFalse(context.account.localSettings.devModeEnabled, "ten taps on Version didn't turn developer mode off")
+        XCTAssertEqual(aboutFooter(), Strings.Settings.aboutFooter)
+        // Its alert, once it has come up, out of the picture.
+        try await Task.sleep(for: .milliseconds(800))
+        XCTAssertTrue(settings.presentedViewController is UIAlertController, "no Developer Mode alert")
+        await withCheckedContinuation { done in settings.dismiss(animated: false) { done.resume() } }
+        captureBottom(settings, navigation, "settings-version-devmode-off")
+    }
+
+    /// The page scrolled to its end, Version and the lines under it, for a person to look at.
+    private func captureBottom(_ settings: SettingsViewController, _ navigation: UINavigationController, _ name: String) {
+        settings.view.layoutIfNeeded()
+        guard let scroll = settings.view.subviews.compactMap({ $0 as? UIScrollView }).first else { return XCTFail("no Settings page") }
+        capture(settings, navigation, name, at: max(-scroll.adjustedContentInset.top, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom))
+    }
+
+    /// The page at `offset`, for a person to look at.
+    private func capture(_ settings: SettingsViewController, _ navigation: UINavigationController, _ name: String, at offset: CGFloat) {
+        guard let window = navigation.view.window, let scroll = settings.view.subviews.compactMap({ $0 as? UIScrollView }).first
+        else { return XCTFail("no Settings page") }
+        scroll.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
+        window.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+        let shot = XCTAttachment(image: image)
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     func testLocalSearchKeepsThePolicyVaultLock() async throws {
+        try XCTSkipUnless(SurfaceKinds.chatsAndVaultsEnabled, "vaults are hidden")
         let (context, id) = try await rig(server: HappyCloud.server(named: "settings-test"))
         let home = HomeViewController(context: context, computer: id)
         _ = try await host(home)

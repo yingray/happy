@@ -40,6 +40,7 @@ public struct Onboarding: Decodable, Equatable, Sendable {
         finished = (try? c.decodeIfPresent(Bool.self, forKey: .finished)) ?? (try? c.decodeIfPresent(Bool.self, forKey: .completed)) ?? false
         blocking = (try? c.decodeIfPresent([String].self, forKey: .blocking)) ?? []
         gates = ((try? c.decodeIfPresent([Lossy<OnboardingGate>].self, forKey: .gates)) ?? []).compactMap(\.value)
+            .filter { !OnboardingGate.retired.contains($0.id) }
         owners = ((try? c.decodeIfPresent([Lossy<Owner>].self, forKey: .owners)) ?? []).compactMap(\.value)
     }
 
@@ -93,44 +94,26 @@ public struct OnboardingGate: Decodable, Equatable, Sendable {
     /// this app can't show (a newer one, or one it couldn't read).
     public enum Kind: Equatable, Sendable {
         case profile
-        case avatar
-        case adminBot(AdminBot)
         case inference(Inference)
         case plugins(Plugins)
+        /// One of the person's computers runs their agents' work: added on a
+        /// computer, so a phone passes it over (`OnboardingPlan.passesOver`).
+        case computer
         case teammates(Teammates)
         case mobileApp(MobileApp)
         case paymentMethod
         case payment
+        /// A computer paired a moment ago is still being set up there
+        /// (`SetupWait`): made on the phone, never read from a server.
+        case setup
         case unknown
     }
 
-    /// The Chief of Staff, and the words the server explains it with.
-    /// `version` goes in `If-Match` when it is renamed.
-    public struct AdminBot: Decodable, Equatable, Sendable {
-        public var botId: String
-        public var agentId: String?
-        public var name: String
-        public var version: String?
-        public var avatar: Avatar?
-        public var title: String?
-        public var description: String?
-        /// Short lines on what it can do, and a closing note.
-        public var points: [String]?
-        public var note: String?
-        /// Whether the person may talk to it, so the finish opens it (true)
-        /// or home (false); nil from a server before v7, where the app's
-        /// own reading of the person's role decides.
-        public var canTalk: Bool?
-
-        /// The bot's picture; happy-cluster sends `kind`, `source` and
-        /// `thumbhash` and no digest, the picture itself being the bot's
-        /// `/v0/bots/:id/avatar`.
-        public struct Avatar: Decodable, Equatable, Sendable {
-            public var digest: String?
-            public var mime: String?
-            public var thumbhash: String?
-        }
-    }
+    /// Gates the server no longer has, which one deployed before their
+    /// removal may still send: never a step. `avatar`: the photo is an
+    /// optional field of the profile step. `adminBot`: the Chief of Staff
+    /// is no longer named during onboarding (desktop removed it too).
+    public static let retired: Set<String> = ["avatar", "adminBot"]
 
     /// `connected`: the team's or the person's own providers;
     /// `freeModel`: whether the operator's free model runs meanwhile.
@@ -167,13 +150,15 @@ public struct OnboardingGate: Decodable, Equatable, Sendable {
             plugins = ((try? c.decodeIfPresent([Lossy<Plugin>].self, forKey: .plugins)) ?? []).compactMap(\.value)
         }
 
-        /// The gate's screen: the required plugins first, in the server's
-        /// order, then every other plugin `catalog` offers; each active
-        /// as the catalog's installations say, else as the gate did.
+        /// The gate's screen on a phone: GitHub first wherever it is
+        /// offered, then the plugins the server needs, in its order; each
+        /// active as the catalog's installations say, else as the gate did.
+        /// Every other tool is only shown (`more`), never set up here.
         public func rows(_ catalog: PluginCatalog?) -> [Plugin] {
-            let needed = plugins.filter(\.required)
-            let rest = catalog.map { catalog in catalog.plugins.map { Plugin(id: $0.id, name: $0.name, required: false, active: false) } } ?? plugins
-            return (needed + rest.filter { plugin in !needed.contains { $0.id == plugin.id } }).map { plugin in
+            let needed = plugins.filter { $0.required || required.contains($0.id) }
+            let github = needed.first { $0.id == Self.github } ?? plugins.first { $0.id == Self.github }
+                ?? catalog?.plugin(Self.github).map { Plugin(id: $0.id, name: $0.name, required: false, active: false) }
+            return ([github].compactMap { $0 } + needed.filter { $0.id != Self.github }).map { plugin in
                 var plugin = plugin
                 if let installations = catalog?.installations {
                     plugin.active = installations.contains { $0.pluginId == plugin.id && $0.status == .active }
@@ -181,6 +166,35 @@ public struct OnboardingGate: Decodable, Equatable, Sendable {
                 return plugin
             }
         }
+
+        /// The groups the other tools are shown in on a phone (Android's
+        /// `TOOL_JOBS`), each with the plugins it lists in order.
+        public enum Group: Equatable, Sendable { case ship, apps, more }
+        static let groups: [(Group, [String])] = [
+            (.ship, ["vercel", "cloudflare", "kubernetes", "grafana"]),
+            (.apps, ["app_store", "google_play", "revenuecat", "stripe"]),
+        ]
+        /// What "And many more" shows first; any other follows in the catalog's order.
+        static let moreFirst = ["browser_use", "browserbase", "firecrawl", "google_search_console", "mcp"]
+        /// At most this many logos a group: one line of them. Plugins lists every one.
+        public static let perGroup = 4
+
+        /// The other tools the team can connect, by group, then those no
+        /// group claims as "And many more": the catalog's integrations not
+        /// in `rows`, at most `perGroup` a group, never an empty one.
+        public func sections(_ catalog: PluginCatalog?) -> [(group: Group, plugins: [HappyCore.Plugin])] {
+            let shown = Set(rows(catalog).map(\.id))
+            let offered = (catalog?.integrations ?? []).filter { !shown.contains($0.id) }
+            let claimed = Set(Self.groups.flatMap(\.1))
+            let rank = { (id: String) in Self.moreFirst.firstIndex(of: id) ?? Self.moreFirst.count }
+            let rest = offered.enumerated().filter { !claimed.contains($0.element.id) }
+                .sorted { (rank($0.element.id), $0.offset) < (rank($1.element.id), $1.offset) }.map(\.element)
+            let all = Self.groups.map { group, ids in (group: group, plugins: ids.compactMap { id in offered.first { $0.id == id } }) }
+                + [(group: Group.more, plugins: rest)]
+            return all.filter { !$0.plugins.isEmpty }.map { (group: $0.group, plugins: Array($0.plugins.prefix(Self.perGroup))) }
+        }
+
+        static let github = "github"
     }
 
     public struct Teammates: Decodable, Equatable, Sendable {
@@ -239,8 +253,7 @@ public struct OnboardingGate: Decodable, Equatable, Sendable {
         func data<T: Decodable>(_ type: T.Type) -> T? { try? c.decode(T.self, forKey: .data) }
         kind = switch id {
         case "profile": .profile
-        case "avatar": .avatar
-        case "adminBot": data(AdminBot.self).map(Kind.adminBot) ?? .unknown
+        case "computer": .computer
         case "inference": .inference(data(Inference.self) ?? Inference())
         case "plugins": .plugins(data(Plugins.self) ?? Plugins())
         case "teammates": .teammates(data(Teammates.self) ?? Teammates())
@@ -263,9 +276,53 @@ public struct OnboardingIncomplete: Error, Equatable, Sendable {
     public var blocking: [String]
 }
 
+/// The onboarding each Happy Cloud server last answered on this phone, by
+/// the server's address, kept as it was sent: what a launch shows from its
+/// first frame, a step or nothing, never a screen waiting for the network.
+/// Read again at once; whatever is read then replaces it. A join reads it
+/// before the server opens (`ServerSignInFlow.onboarding`).
+public enum OnboardingCache {
+    private static let key = "happy.onboarding.cache.v1"
+
+    public static func read(_ server: String) -> Onboarding? {
+        guard let body = (UserDefaults.standard.dictionary(forKey: key) as? [String: Data])?[server] else { return nil }
+        return try? JSONDecoder().decode(Onboarding.self, from: body)
+    }
+
+    public static func keep(_ body: Data, for server: String) {
+        var kept = UserDefaults.standard.dictionary(forKey: key) as? [String: Data] ?? [:]
+        guard kept[server] != body else { return }
+        kept[server] = body
+        UserDefaults.standard.set(kept, forKey: key)
+    }
+
+    private static let titlesKey = "happy.cloud.titles.v1"
+
+    /// The server's name as its team sees it (Happy Cloud's display
+    /// name), kept when the phone joins or makes it, for the steps to say.
+    public static func title(_ server: String) -> String? {
+        (UserDefaults.standard.dictionary(forKey: titlesKey) as? [String: String])?[server]
+    }
+
+    public static func keepTitle(_ title: String, for server: String) {
+        var kept = UserDefaults.standard.dictionary(forKey: titlesKey) as? [String: String] ?? [:]
+        guard kept[server] != title else { return }
+        kept[server] = title
+        UserDefaults.standard.set(kept, forKey: titlesKey)
+    }
+}
+
 extension AgentClient {
     public func onboarding() async throws -> Onboarding {
-        try await decode(Onboarding.self, "GET", "/v0/onboarding")
+        try await onboardingAnswer().onboarding
+    }
+
+    /// `GET /v0/onboarding`, with the answer as the server sent it, for
+    /// `OnboardingCache`.
+    public func onboardingAnswer() async throws -> (onboarding: Onboarding, body: Data) {
+        let response = try await send("GET", "/v0/onboarding")
+        guard let onboarding = try? JSONDecoder().decode(Onboarding.self, from: response.body) else { throw AgentClientError.invalidResponse }
+        return (onboarding, response.body)
     }
 
     /// Skips an optional gate: for the person alone (a member gate) or the
@@ -276,33 +333,18 @@ extension AgentClient {
 
     /// Finishes onboarding, skipping every optional gate still open that the
     /// person can complete. Throws `OnboardingIncomplete` while a gate blocks.
-    public func completeOnboarding() async throws {
+    /// Answers the conversation the person lands in (`landingAgentId`):
+    /// their own Chief of Staff; nil for home.
+    @discardableResult
+    public func completeOnboarding() async throws -> String? {
         let body = try JSONEncoder().encode(JSONValue.object([:]))
         let response = try await transport.request(method: "POST", path: "/v0/onboarding/complete", credential: token, body: body, headers: [:], category: .query)
         if response.status == 401 { throw AgentClientError.revoked }
         if response.status == 409, let body = try? JSONValue.decode(response.body), body["code"]?.stringValue == "onboarding_incomplete" {
             throw OnboardingIncomplete(blocking: body["blocking"]?.arrayValue?.compactMap(\.stringValue) ?? [])
         }
-        _ = try Self.checked(response)
-    }
-
-    /// The finish: completes onboarding (not on a server without gates),
-    /// then reads it again, as the server settles whether the person may
-    /// talk to the admin bot only once their profile and the finish are in
-    /// (contract v8). Nil when that read fails.
-    public func finishOnboarding(legacy: Bool) async throws -> Onboarding? {
-        if !legacy { try await completeOnboarding() }
-        return try? await onboarding()
-    }
-}
-
-/// Where the finish goes: the admin bot's conversation where the server
-/// says the person may talk to it (`canTalk`, read after the finish), home
-/// where it says not; a server from before v7 says nothing, and `fallback`
-/// (the app's reading of the person's role) decides.
-public enum OnboardingFinish {
-    public static func opensAdminBot(_ read: Onboarding?, fallback: Bool) -> Bool {
-        guard case .adminBot(let bot)? = read?.gate("adminBot")?.kind, let canTalk = bot.canTalk else { return fallback }
-        return canTalk
+        let answer = try? JSONValue.decode(try Self.checked(response).body)
+        guard answer?["landOn"]?.stringValue == "chief" else { return nil }
+        return answer?["landingAgentId"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
     }
 }

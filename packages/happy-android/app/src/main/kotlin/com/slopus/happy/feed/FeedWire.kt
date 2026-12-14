@@ -66,6 +66,10 @@ data class FeedItem(
     val lastAt: Long = firstAt,
     /** Null while the entry is open. */
     val seenAt: Long? = null,
+    /** About an artifact its newest change left with a cover or a summary; false from a computer without highlights. */
+    val preview: Boolean = false,
+    /** One of the person's highlights when this copy was written: a [preview] made in a task they follow. */
+    val highlight: Boolean = false,
 ) {
     val open: Boolean get() = seenAt == null
 
@@ -89,6 +93,8 @@ data class FeedItem(
         put("firstAt", firstAt)
         put("lastAt", lastAt)
         seenAt?.let { put("seenAt", it) }
+        if (preview) put("preview", true)
+        if (highlight) put("highlight", true)
     }
 
     companion object {
@@ -115,6 +121,8 @@ data class FeedItem(
                 firstAt = firstAt,
                 lastAt = o["lastAt"].num?.toLong() ?: firstAt,
                 seenAt = o["seenAt"].takeUnless { it is JsonNull }.num?.toLong(),
+                preview = (o["preview"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                highlight = (o["highlight"] as? JsonPrimitive)?.booleanOrNull ?: false,
             )
         }
 
@@ -126,130 +134,89 @@ data class FeedItem(
 }
 
 /**
- * One place the feed gathers from (`The cluster object`): everything
- * (`*`), the team, or one task, bot, Surface, project or workspace. What
- * it is called comes from what the phone syncs.
+ * Which entries Activity shows (desktop dbc3d4a): the person's Highlights,
+ * the rich previews made in the tasks they follow, read with
+ * `highlights=true`; or everything on the team. Only a computer whose
+ * health says `feedHighlights` keeps Highlights.
  */
-@Immutable
-data class FeedCluster(
-    val cluster: String,
-    val kind: String,
-    /** The person's own choice: `subscribed`, `muted`, or null to follow `*`. */
-    val state: String? = null,
-) {
-    /** The ID of the thing a place's cluster (`<kind>:<id>`) names. */
-    val placeId: String? get() = cluster.takeIf { it.startsWith("$kind:") }?.removePrefix("$kind:")
+enum class FeedFilter(val wire: String) {
+    Highlights("highlights"),
+    All("all");
 
     companion object {
-        fun parse(element: JsonElement?): FeedCluster? {
-            val o = element.obj ?: return null
-            val cluster = o["cluster"].str ?: return null
-            return FeedCluster(cluster, o["kind"].str ?: kindOf(cluster), o["state"].str)
-        }
+        fun of(wire: String?): FeedFilter? = entries.firstOrNull { it.wire == wire }
+    }
+}
 
-        fun kindOf(cluster: String): String = when {
-            cluster == "*" -> "everything"
-            ':' in cluster -> cluster.substringBefore(':')
-            else -> cluster
+/** What the computer counts open: every entry, and the person's highlights where it keeps them. */
+data class FeedUnread(val all: Int, val highlights: Int? = null) {
+    companion object {
+        /** From a feed, seen or read-all answer, or `feed.unread.updated`; null without a count. */
+        fun of(o: JsonObject): FeedUnread? {
+            val all = o["unread"].num?.toInt() ?: return null
+            return FeedUnread(all.coerceAtLeast(0), o["highlightsUnread"].num?.toInt()?.coerceAtLeast(0))
         }
     }
 }
 
-/**
- * Which entries the Feed shows (the Highlights filter): all of them, or
- * only those about artifacts and tasks. The person's choice is kept per
- * connection.
- */
-enum class FeedFilter(val wire: String, val subjects: Set<String>?) {
-    All("all", null),
-    Highlights("highlights", setOf("artifact", "task"));
+/** `GET /v0/feed`: a page, what is open, and the event cursor it is as of. */
+data class FeedPage(
+    val items: List<FeedItem>,
+    val counts: FeedUnread,
+    val hasMore: Boolean,
+    val cursor: String? = null,
+)
 
-    fun admits(item: FeedItem): Boolean = subjects == null || item.subject.type in subjects
-
-    companion object {
-        fun of(wire: String?): FeedFilter = entries.firstOrNull { it.wire == wire } ?: All
-    }
-}
-
-/**
- * `GET /v0/feed`. [unread] is the person's whole count; [filteredUnread]
- * the filtered list's, from a daemon that filters by subject.
- */
-data class FeedPage(val items: List<FeedItem>, val unread: Int, val hasMore: Boolean, val cursor: String? = null, val filteredUnread: Int? = null)
-
-/** What health says of the Feed: whether there is one, and whether it filters by subject (`feedSubjectFilter`). */
-data class FeedCapabilities(val feed: Boolean, val subjectFilter: Boolean = false) {
+/** What health says of the Feed: whether there is one, and whether it keeps Highlights (`feedHighlights`). */
+data class FeedCapabilities(val feed: Boolean, val highlights: Boolean = false) {
     companion object {
         fun of(health: JsonObject): FeedCapabilities {
             val capabilities = health["capabilities"].obj
             fun flag(name: String) = (capabilities?.get(name) as? JsonPrimitive)?.booleanOrNull == true
-            return FeedCapabilities(flag("feed"), flag("feedSubjectFilter"))
+            return FeedCapabilities(flag("feed"), flag("feedHighlights"))
         }
     }
 }
 
 /** The Feed's routes (API.md "Feed"), as the library uses them: the computer's, or a test's fake. */
 interface FeedRoutes {
-    /** `capabilities.feed` and `capabilities.feedSubjectFilter`. */
+    /** `capabilities.feed` and `capabilities.feedHighlights`. */
     suspend fun capabilities(): FeedCapabilities
-    /** One page; [subjects] limits it to entries about those types (only where health says the daemon filters). */
-    suspend fun page(before: String?, limit: Int, subjects: Set<String>? = null): FeedPage
+    /** One page of everything, or of the person's [highlights] (only where health says the computer keeps them). */
+    suspend fun page(before: String?, limit: Int, highlights: Boolean = false): FeedPage
     /** The entries it closed, and what is open. */
-    suspend fun seen(subject: FeedSubject, through: String?, mutationId: String): Pair<List<FeedItem>, Int>
-    /** What stays open; [subjects] closes only entries about those types. */
-    suspend fun readAll(through: String?, mutationId: String, subjects: Set<String>? = null): Int
-    suspend fun clusters(): List<FeedCluster>
-    /** Follows [cluster], or mutes it; what the computer says it is now. */
-    suspend fun follow(cluster: String, follow: Boolean, mutationId: String): FeedCluster
-    /** A place's newest entries, as Following peeks at them (`GET /v0/feed/clusters/:cluster`). */
-    suspend fun peek(cluster: String, limit: Int): List<FeedItem>
+    suspend fun seen(subject: FeedSubject, through: String?, mutationId: String): Pair<List<FeedItem>, FeedUnread>
+    /** Closes every open entry; what stays open. */
+    suspend fun readAll(): FeedUnread
 }
 
 /** The Feed's routes through [client]. */
 class AgentFeedRoutes(private val client: AgentClient) : FeedRoutes {
     override suspend fun capabilities(): FeedCapabilities = FeedCapabilities.of(client.health())
 
-    override suspend fun page(before: String?, limit: Int, subjects: Set<String>?): FeedPage {
+    override suspend fun page(before: String?, limit: Int, highlights: Boolean): FeedPage {
         val query = "/v0/feed?limit=${limit.coerceIn(1, 200)}" +
             (before?.let { "&before=${AgentClient.escape(it)}" } ?: "") +
-            (subjects?.let { "&subjects=" + it.sorted().joinToString(",") { type -> AgentClient.escape(type) } } ?: "")
+            (if (highlights) "&highlights=true" else "")
         val answer = client.decode<JsonObject>("GET", query)
         return FeedPage(
             FeedItem.list(answer["items"]),
-            (answer["unread"].num?.toInt() ?: 0).coerceAtLeast(0),
+            FeedUnread.of(answer) ?: FeedUnread(0),
             (answer["hasMore"] as? JsonPrimitive)?.booleanOrNull ?: false,
             answer["cursor"].str,
-            answer["filteredUnread"].num?.toInt()?.coerceAtLeast(0),
         )
     }
 
-    override suspend fun seen(subject: FeedSubject, through: String?, mutationId: String): Pair<List<FeedItem>, Int> {
+    override suspend fun seen(subject: FeedSubject, through: String?, mutationId: String): Pair<List<FeedItem>, FeedUnread> {
         val entry = buildJsonObject {
             put("type", subject.type)
             put("id", subject.id)
             through?.let { put("through", it) }
         }
         val answer = client.decode<JsonObject>("POST", "/v0/feed/seen", buildJsonObject { put("subjects", JsonArray(listOf(entry))); put("mutationId", mutationId) })
-        return FeedItem.list(answer["items"]) to (answer["unread"].num?.toInt() ?: 0).coerceAtLeast(0)
+        return FeedItem.list(answer["items"]) to (FeedUnread.of(answer) ?: FeedUnread(0))
     }
 
-    override suspend fun readAll(through: String?, mutationId: String, subjects: Set<String>?): Int {
-        val answer = client.decode<JsonObject>("POST", "/v0/feed/read-all", buildJsonObject {
-            put("mutationId", mutationId)
-            through?.let { put("through", it) }
-            subjects?.let { put("subjects", JsonArray(it.sorted().map(::JsonPrimitive))) }
-        })
-        return (answer["unread"].num?.toInt() ?: 0).coerceAtLeast(0)
-    }
-
-    override suspend fun clusters(): List<FeedCluster> =
-        client.decode<JsonObject>("GET", "/v0/feed/clusters")["clusters"].arr.orEmpty().mapNotNull(FeedCluster::parse)
-
-    override suspend fun follow(cluster: String, follow: Boolean, mutationId: String): FeedCluster {
-        val answer = client.decode<JsonObject>(if (follow) "PUT" else "DELETE", "/v0/feed/subscriptions/${AgentClient.escape(cluster)}", buildJsonObject { put("mutationId", mutationId) })
-        return FeedCluster.parse(answer["cluster"]) ?: FeedCluster(cluster, FeedCluster.kindOf(cluster), if (follow) "subscribed" else "muted")
-    }
-
-    override suspend fun peek(cluster: String, limit: Int): List<FeedItem> =
-        FeedItem.list(client.decode<JsonObject>("GET", "/v0/feed/clusters/${AgentClient.escape(cluster)}?limit=${limit.coerceIn(1, 200)}")["entries"])
+    override suspend fun readAll(): FeedUnread =
+        FeedUnread.of(client.decode<JsonObject>("POST", "/v0/feed/read-all", JsonObject(emptyMap()))) ?: FeedUnread(0)
 }

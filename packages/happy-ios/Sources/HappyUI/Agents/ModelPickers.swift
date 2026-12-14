@@ -10,6 +10,9 @@ final class ModelState {
     private let client: AgentClient
     private(set) var catalog: ModelCatalog?
     private(set) var usage: [String: AccountUsage] = [:]
+    /// On Happy Cloud, each connection's accounts by its ID, in its order:
+    /// the pickers list them under it, each with its own usage.
+    private(set) var pools: [String: [CloudProvider.Credential]] = [:]
     private let offline: OfflineFile?
     private let store: Store?
     private var watchers: [UUID: () -> Void] = [:]
@@ -89,10 +92,16 @@ final class ModelState {
     private func readUsage() {
         guard reading == nil else { readAgain = true; return }
         let client = client
+        let cloud = cloud
         reading = Task { [weak self] in
-            let usage = try? await client.accountUsage()
+            var usage = try? await client.accountUsage()
+            var pools: [String: [CloudProvider.Credential]]?
+            if cloud, let read = await Self.cloudUsage(client) {
+                usage = (usage ?? [:]).merging(read.usage) { $1 }
+                pools = read.pools
+            }
             guard let self else { return }
-            if let usage { apply(usage) }
+            if let usage { apply(usage, pools: pools) }
             reading = nil
             if readAgain {
                 readAgain = false
@@ -149,6 +158,8 @@ final class ModelState {
     /// The accounts' readings now, then fresher ones for `accounts` once
     /// the computer has asked their services (desktop asks as its menu opens).
     func refreshUsage(_ accounts: [String]) {
+        // Happy Cloud reads its accounts' own usage as it comes.
+        if cloud { return readUsage() }
         let client = client
         refreshing?.cancel()
         refreshing = Task { [weak self] in
@@ -161,10 +172,28 @@ final class ModelState {
         }
     }
 
-    private func apply(_ usage: [String: AccountUsage]) {
-        guard usage != self.usage else { return }
+    private func apply(_ usage: [String: AccountUsage], pools: [String: [CloudProvider.Credential]]? = nil) {
+        guard usage != self.usage || (pools != nil && pools != self.pools) else { return }
         self.usage = usage
+        if let pools { self.pools = pools }
         changed()
+    }
+
+    /// Happy Cloud's connections as the pickers read them (desktop's
+    /// `happyAgentComposerModelCloudProject`): each connection's pool and
+    /// every account in it, from `GET /v0/account-usage/{connection}`, for
+    /// those whose accounts the person sees. Nil when the list can't be read.
+    nonisolated static func cloudUsage(_ client: AgentClient) async -> (usage: [String: AccountUsage], pools: [String: [CloudProvider.Credential]])? {
+        guard let listed = try? await client.cloudProviders() else { return nil }
+        let reads = await client.cloudAccountUsage(of: listed)
+        var usage: [String: AccountUsage] = [:]
+        var pools: [String: [CloudProvider.Credential]] = [:]
+        for provider in listed {
+            guard let credentials = provider.credentials, !credentials.isEmpty else { continue }
+            pools[provider.id] = credentials
+            if let read = reads[provider.id] { usage.merge(AccountUsage.cloud(read, credentials: credentials, now: Date())) { $1 } }
+        }
+        return (usage, pools)
     }
 }
 
@@ -175,10 +204,12 @@ final class ModelState {
 /// The "+" sheet's permission stays a native menu.
 @MainActor
 enum ModelPickers {
-    enum Kind: String { case model, provider, effort, permission }
+    enum Kind: String { case model, provider, effort, speed, permission }
     typealias Line = PickerContent.Line
 
-    /// The chips' labels for a mode: provider, model, effort.
+    /// The chips' labels for a mode: provider, model, effort. A speed other
+    /// than the default follows the effort on its chip, which opens both;
+    /// a model with speeds and no efforts names its speed there alone.
     static func chips(_ menus: ModelMenus?) -> (provider: String, model: String, effort: String?) {
         guard let menus, !menus.services.isEmpty || menus.current != nil else {
             return ("", Strings.modelsNotConfigured, nil)
@@ -188,7 +219,9 @@ enum ModelPickers {
             service.accounts.count > 1 ? Strings.serviceAccount(service.label, menus.selectedAccount?.label ?? service.label) : service.label
         } ?? menus.selection.providerId
         let effort = menus.current.flatMap { $0.efforts.isEmpty ? nil : menus.effort.map(ModelMenus.effortName) }
-        return (provider, menus.current?.label ?? menus.selection.modelId, effort)
+        let speed = menus.speed.flatMap { $0.id != nil || effort == nil ? $0.label : nil }
+        let chip = effort.map { effort in speed.map { Strings.effortAndSpeed(effort, $0) } ?? effort } ?? speed
+        return (provider, menus.current?.label ?? menus.selection.modelId, chip)
     }
 
     /// The card's model control, in its own bar beside send as desktop's
@@ -208,7 +241,8 @@ enum ModelPickers {
             model.accessibilityLabel += ". \(Strings.usageWarning(warning, now: now))."
         }
         card.configuration.model = model
-        card.configuration.effort = labels.effort.map { chip(Strings.effort, $0) }
+        let kind = menus?.speeds.isEmpty == false ? Strings.effortAndSpeedKind : Strings.effort
+        card.configuration.effort = labels.effort.map { chip(kind, $0) }
     }
 
     /// The window the selected account warns about, if it runs low.
@@ -221,7 +255,7 @@ enum ModelPickers {
     static func key(_ kind: Kind, _ id: String) -> String { "\(kind.rawValue)\t\(id)" }
 
     /// The modes a message may run with, from least to most it may do.
-    static let permissionModes = ["read_only", "workspace_write", "auto", "full_access"]
+    static let permissionModes = HappyAgentPermission.modes
 
     /// The permission the next message runs with, each with what it allows.
     static func permissionMenu(_ menus: ModelMenus) -> AgentInputMenu {
@@ -236,7 +270,7 @@ enum ModelPickers {
     /// under its heading (its name, the account it lists, the window it is
     /// running low on, and a chevron to its accounts), a hairline between
     /// them, the selected model checked.
-    static func modelContent(_ menus: ModelMenus, usage: [String: AccountUsage], now: Date = Date()) -> PickerContent {
+    static func modelContent(_ menus: ModelMenus, usage: [String: AccountUsage], pools: [String: [CloudProvider.Credential]] = [:], pinned: String? = nil, now: Date = Date()) -> PickerContent {
         var lines: [Line] = []
         func block() { if !lines.isEmpty { lines.append(.separator) } }
         if let notice = notice(menus) { lines.append(.notice(notice, warning: menus.notice != .hidden)) }
@@ -249,7 +283,7 @@ enum ModelPickers {
             block()
             let provider = chips(menus).provider
             lines.append(.heading(service: provider, account: nil, gauges: [], opens: nil, label: provider))
-            lines.append(.option(key: key(.model, "\(menus.selection.providerId)\n\(current.id)"), label: current.label, checked: true, disabled: true, gauge: nil))
+            lines.append(.option(key: key(.model, "\(menus.selection.providerId)\n\(current.id)"), label: current.label, detail: current.wire.map(Strings.sentAs), checked: true, disabled: true, gauge: nil))
         }
         for service in menus.services {
             block()
@@ -258,11 +292,12 @@ enum ModelPickers {
             // of it; nothing while the account has room.
             let warning = account.flatMap { usage[$0.id]?.warning }
             let gauges = warning.map { [gauge($0.window, blocked: $0.window.blocking)] } ?? []
-            let label = Strings.headingLabel(service.label, account?.label ?? service.account, warning.map { [Strings.usageWarning($0, now: now)] } ?? [])
-            lines.append(.heading(service: service.label, account: account?.label, gauges: gauges, opens: service.accounts.isEmpty ? nil : service.id, label: label))
+            let named = headingAccount(service, menus: menus, pools: pools, pinned: pinned)
+            let label = Strings.headingLabel(service.label, named ?? service.label, warning.map { [Strings.usageWarning($0, now: now)] } ?? [])
+            lines.append(.heading(service: service.label, account: named, gauges: gauges, opens: service.accounts.isEmpty ? nil : service.id, label: label))
             for model in account?.models ?? [] {
                 lines.append(.option(
-                    key: key(.model, "\(account?.id ?? service.account)\n\(model.id)"), label: model.label,
+                    key: key(.model, "\(account?.id ?? service.account)\n\(model.id)"), label: model.label, detail: model.wire.map(Strings.sentAs),
                     checked: account?.id == menus.selection.providerId && model.id == menus.selection.modelId,
                     disabled: model.disabled, gauge: nil
                 ))
@@ -274,14 +309,51 @@ enum ModelPickers {
         )
     }
 
-    /// The selected model's efforts, least to most, the current one checked.
+    /// What a service's heading says after its name (desktop's header): a
+    /// Happy Cloud connection that is its family's only one names the
+    /// account a chat starts on, the pinned one or "Any account"; other
+    /// connections are named only when there is a choice of them; anything
+    /// else names the account it lists.
+    static func headingAccount(_ service: ModelMenus.Service, menus: ModelMenus, pools: [String: [CloudProvider.Credential]], pinned: String?) -> String? {
+        if let pool = routed(service, pools: pools) {
+            let pin = service.accounts[0].id == menus.selection.providerId ? pinned.flatMap { id in pools[pool]?.first { $0.id == id } } : nil
+            return pin.map(memberName) ?? Strings.anyAccount
+        }
+        if service.cloud, service.accounts.count < 2 { return nil }
+        return service.shown?.label
+    }
+
+    /// The connection a service is, when it is a Happy Cloud connection
+    /// alone in its family whose accounts are known (desktop's `routedOf`):
+    /// which of its accounts a chat starts on is then the choice.
+    static func routed(_ service: ModelMenus.Service, pools: [String: [CloudProvider.Credential]]) -> String? {
+        guard service.accounts.count == 1, let only = service.accounts.first, pools[only.id]?.isEmpty == false else { return nil }
+        return only.id
+    }
+
+    /// The selected model's efforts, least to most, the current one
+    /// checked. When it offers a choice of speed (desktop's Speed menu),
+    /// the speeds follow under their own heading, the efforts under theirs.
     static func effortContent(_ menus: ModelMenus) -> PickerContent {
         let current = menus.effort
+        let efforts: [Line] = (menus.current?.efforts ?? []).map { level in
+            .option(key: key(.effort, level), label: ModelMenus.effortName(level), checked: level == current, disabled: false, gauge: nil)
+        }
+        let speeds = menus.speeds
+        guard !speeds.isEmpty else {
+            return PickerContent(
+                id: "picker-efforts", label: Strings.selectEffort, lines: efforts,
+                minWidth: PickerMetrics.effortsMinWidth, maxWidth: PickerMetrics.modelsMaxWidth
+            )
+        }
+        func heading(_ title: String) -> Line { .heading(service: title, account: nil, gauges: [], opens: nil, label: title) }
+        var lines: [Line] = efforts.isEmpty ? [] : [heading(Strings.effort)] + efforts + [.separator]
+        lines.append(heading(Strings.speed))
+        lines += speeds.map { speed in
+            .option(key: key(.speed, speed.id ?? ""), label: speed.label, checked: speed == menus.speed, disabled: false, gauge: nil)
+        }
         return PickerContent(
-            id: "picker-efforts", label: Strings.selectEffort,
-            lines: (menus.current?.efforts ?? []).map { level in
-                .option(key: key(.effort, level), label: ModelMenus.effortName(level), checked: level == current, disabled: false, gauge: nil)
-            },
+            id: "picker-efforts", label: efforts.isEmpty ? Strings.selectSpeed : Strings.selectEffortAndSpeed, lines: lines,
             minWidth: PickerMetrics.effortsMinWidth, maxWidth: PickerMetrics.modelsMaxWidth
         )
     }
@@ -289,25 +361,91 @@ enum ModelPickers {
     /// A service's accounts, the one it lists checked, each with what is
     /// left of its week (`ComposerModelAccountGauge`), or that it is signed
     /// out; under them, that account's windows.
-    static func accountsContent(_ service: ModelMenus.Service, menus: ModelMenus, usage: [String: AccountUsage], now: Date = Date()) -> PickerContent {
-        var lines: [Line] = service.accounts.map { account in
-            let reading = usage[account.id]
-            return .option(
-                key: key(.provider, account.id), label: account.label,
-                checked: account.id == service.shown?.id, disabled: menus.model(on: account) == nil,
-                gauge: reading.flatMap { reading in
-                    reading.signedOut ? PickerContent.Gauge(text: Strings.signedOut, left: 0, tone: .critical, ring: false)
-                        : reading.shown.map { gauge($0, blocked: reading.limited) }
-                }
-            )
+    ///
+    /// A Happy Cloud connection alone in its family (desktop's
+    /// `routedOnly`) is "Any account", its pool's average, with each of its
+    /// accounts a step in under it and `pinned` (the account the chat is on
+    /// or asked for) checked in place of it; with `pickable` they are
+    /// choices (`renderChoiceMember`), under a note that a chat falls back.
+    /// Beside other connections, each is listed by its name, its accounts
+    /// under it for their usage alone. The windows under the list are the
+    /// pinned account's, or the checked one's.
+    static func accountsContent(_ service: ModelMenus.Service, menus: ModelMenus, usage: [String: AccountUsage], pools: [String: [CloudProvider.Credential]] = [:],
+                                pinned: String? = nil, pickable: Bool = false, now: Date = Date()) -> PickerContent {
+        let routedPool = routed(service, pools: pools)
+        let choices = pickable && routedPool != nil
+        var lines: [Line] = choices ? [.note(Strings.fallsBack)] : []
+        var shown = service.shown?.id
+        for account in service.accounts {
+            let members = pools[account.id] ?? []
+            let current = account.id == service.shown?.id
+            let pin = current && routedPool != nil ? pinned.flatMap { id in members.first { $0.id == id }?.id } : nil
+            lines.append(.option(
+                key: key(.provider, account.id), label: routedPool != nil ? Strings.anyAccount : account.label,
+                checked: current && pin == nil, disabled: menus.model(on: account) == nil,
+                gauge: accountGauge(usage[account.id])
+            ))
+            for credential in members {
+                let reading = usage[credential.id]
+                lines.append(.member(
+                    key: memberKey(pool: account.id, credential.id), label: memberLabel(credential, reading),
+                    checked: credential.id == pin, disabled: reading?.signedOut == true || !credential.enabled || credential.state == "disabled",
+                    pickable: choices && menus.model(on: account) != nil, gauge: accountGauge(reading)
+                ))
+            }
+            if let pin { shown = pin }
         }
-        if let shown = service.shown {
-            lines += [.separator, .windows(details(usage[shown.id], now: now))]
+        if let shown {
+            lines += [.separator, .windows(details(usage[shown], now: now))]
         }
         return PickerContent(
             id: "picker-accounts", label: Strings.accountsOf(service.label), lines: lines,
             minWidth: PickerMetrics.accountsMinWidth, maxWidth: PickerMetrics.accountsMaxWidth
         )
+    }
+
+    /// What is left of an account's week, or that it is signed out.
+    private static func accountGauge(_ reading: AccountUsage?) -> PickerContent.Gauge? {
+        reading.flatMap { reading in
+            reading.signedOut ? PickerContent.Gauge(text: Strings.signedOut, left: 0, tone: .critical, ring: false)
+                : reading.shown.map { gauge($0, blocked: reading.limited) }
+        }
+    }
+
+    /// A pool's account's key: its connection, then its credential.
+    static func memberKey(pool: String, _ credential: String) -> String { "member\t\(pool)\n\(credential)" }
+
+    /// The connection and credential a member's key names.
+    static func member(key: String) -> (pool: String, credential: String)? {
+        guard key.hasPrefix("member\t") else { return nil }
+        let parts = key.dropFirst("member\t".count).split(separator: "\n", maxSplits: 1).map(String.init)
+        return parts.count == 2 ? (parts[0], parts[1]) : nil
+    }
+
+    /// One account of a Happy Cloud pool: its own name, then its plan or
+    /// that it is a key: "Steve · Max".
+    static func memberLabel(_ credential: CloudProvider.Credential, _ reading: AccountUsage?) -> String {
+        let kind = reading?.planName ?? memberKind(credential)
+        guard let name = CloudAccountName.name(credential.label ?? "", vendor: credential.vendor ?? "") else {
+            return kind ?? credential.label ?? Strings.CloudAccounts.unlabeled
+        }
+        return [name, kind].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// An account's own name alone, as a heading names the one a chat is
+    /// pinned to: "Steve", or what it is when its label names nothing more.
+    static func memberName(_ credential: CloudProvider.Credential) -> String {
+        CloudAccountName.name(credential.label ?? "", vendor: credential.vendor ?? "") ?? memberKind(credential) ?? credential.label ?? Strings.CloudAccounts.unlabeled
+    }
+
+    /// What a credential is when no plan is read (desktop's `KIND_NAMES`).
+    private static func memberKind(_ credential: CloudProvider.Credential) -> String? {
+        switch credential.kind {
+        case "oauth_token": Strings.CloudAccounts.auth(.setupToken)
+        case "api_key": Strings.CloudAccounts.auth(.apiKey)
+        case "aws_keys": Strings.CloudAccounts.auth(.awsKeys)
+        default: nil
+        }
     }
 
     private static func windows(_ usage: AccountUsage) -> [AccountUsage.Window] {
@@ -371,7 +509,8 @@ enum ModelPickers {
     /// What a pick makes the mode; nil leaves it as it is (a key that
     /// isn't a pick).
     static func pick(_ key: String, menus: ModelMenus, catalog: ModelCatalog) -> AgentWire.Mode? {
-        let parts = key.split(separator: "\t", maxSplits: 1).map(String.init)
+        // The default speed's id is empty, so an empty part is kept.
+        let parts = key.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 2, let kind = Kind(rawValue: parts[0]) else { return nil }
         let id = parts[1]
         let current = menus.selection
@@ -384,8 +523,16 @@ enum ModelPickers {
             guard let account = menus.services.flatMap(\.accounts).first(where: { $0.id == id }), let model = menus.model(on: account) else { return nil }
             return catalog.select(providerId: account.id, modelId: model.id, effort: current.effort, from: current)
         case .effort:
+            guard menus.current?.efforts.contains(id) == true else { return nil }
             var mode = current
             mode.effort = id
+            return mode
+        case .speed:
+            // The default route is the empty id; it goes out as null.
+            let tier = id.isEmpty ? nil : id
+            guard menus.speeds.contains(where: { $0.id == tier }) else { return nil }
+            var mode = current
+            mode.serviceTier = tier
             return mode
         case .permission:
             guard permissionModes.contains(id) else { return nil }
@@ -430,6 +577,20 @@ final class PickerPresenter {
     private let overlay = PickerOverlay()
     private var menus: ModelMenus
     private var usage: [String: AccountUsage]
+    /// Happy Cloud's accounts under each connection, listed with its own.
+    var pools: [String: [CloudProvider.Credential]] = [:] {
+        didSet { if pools != oldValue, isOpen { place(opening: false) } }
+    }
+    /// On Happy Cloud, the account the chat is on or asked to move to.
+    var pinned: String? {
+        didSet { if pinned != oldValue, isOpen { place(opening: false) } }
+    }
+    /// Moves the chat to one account of a connection, or leaves the choice
+    /// to the connection (nil). Without it a connection's accounts are
+    /// listed for their usage alone.
+    var onMember: ((_ pool: String, _ credential: String?) -> Void)? {
+        didSet { if (onMember == nil) != (oldValue == nil), isOpen { place(opening: false) } }
+    }
     /// The service whose accounts are stacked over the models.
     private var accounts: String?
     /// An account was switched: the models open again on the one picked.
@@ -469,7 +630,7 @@ final class PickerPresenter {
         guard menus != self.menus || usage != self.usage else { return }
         self.menus = menus
         self.usage = usage
-        if list == .effort, menus.current?.efforts.isEmpty != false { return close(animated: true) }
+        if list == .effort, menus.current?.efforts.isEmpty != false, menus.speeds.isEmpty { return close(animated: true) }
         place(opening: false)
     }
 
@@ -504,7 +665,7 @@ final class PickerPresenter {
 
     private func baseContent() -> PickerContent {
         switch list {
-        case .model: ModelPickers.modelContent(menus, usage: usage)
+        case .model: ModelPickers.modelContent(menus, usage: usage, pools: pools, pinned: pinned)
         case .effort: ModelPickers.effortContent(menus)
         }
     }
@@ -525,7 +686,7 @@ final class PickerPresenter {
         reopens = false
         guard overlay.panels.count > 1 else { return }
         guard let id = accounts, let service = menus.services.first(where: { $0.id == id }) else { return closeAccounts() }
-        let stacked = ModelPickers.accountsContent(service, menus: menus, usage: usage)
+        let stacked = ModelPickers.accountsContent(service, menus: menus, usage: usage, pools: pools, pinned: pinned, pickable: onMember != nil)
         let stackedLayout = Self.layout(stacked, in: bounds) { items, footer, width in
             PickerPanelLayout(items: items, footer: footer, width: width, stackedOver: layout.frame, in: bounds, selected: stacked.selected)
         }
@@ -541,8 +702,22 @@ final class PickerPresenter {
         switch line {
         case .heading(_, _, _, let opens?, _):
             openAccounts(opens)
-        case .option(let key, _, _, _, _):
+        case .member(let key, _, _, _, true, _):
+            guard let (pool, credential) = ModelPickers.member(key: key) else { return }
             Haptics.play(.pick)
+            // Another connection's account moves the chat to that connection first.
+            if menus.selection.providerId != pool { onChoose(ModelPickers.key(.provider, pool)) }
+            pinned = credential
+            onMember?(pool, credential)
+            reopens = true
+            closeAccounts()
+        case .option(let key, _, _, _, _, _):
+            Haptics.play(.pick)
+            if level > 0, let pool = key.split(separator: "\t", maxSplits: 1).last.map(String.init), pools[pool]?.isEmpty == false, let onMember {
+                // A connection's own line is "Any account": the request is withdrawn.
+                pinned = nil
+                onMember(pool, nil)
+            }
             if level > 0 {
                 // An account is not the last choice: the models stay, on
                 // that account's, open on the one it switched to.
@@ -559,6 +734,11 @@ final class PickerPresenter {
         default:
             break
         }
+    }
+
+    /// The selected service's accounts, as a tap on its heading opens them.
+    func openSelectedAccounts() {
+        if let id = menus.selectedService?.id { openAccounts(id) }
     }
 
     private func openAccounts(_ service: String) {

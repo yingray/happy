@@ -74,13 +74,70 @@ class CloudPushNotificationsTest {
         }
     }
 
+    @Test fun cloudLinkPushPreservesVisibleCopyAndTakesTheNormalLinkRoute() {
+        for ((index, url) in listOf("https://happybases.com/servers/acme", "happy://cloud/servers/acme").withIndex()) {
+            val body = """{"kind":"happy.cloud.link.v1","notificationId":"admit-$index","url":"$url"}"""
+            assertEquals(DeepLink.CloudServer("acme"), CloudLinkPush.parse(body)?.link)
+            val visible = push.copy(title = "You're in!", message = "Continue setting up @acme", body = body)
+            presentCloudLinkPush(context, visible)
+            presentCloudLinkPush(context, visible)
+            val notification = shadowOf(manager).allNotifications.single()
+            assertEquals(visible.title, notification.extras.getCharSequence(Notification.EXTRA_TITLE))
+            assertEquals(visible.message, notification.extras.getCharSequence(Notification.EXTRA_TEXT))
+            val tap = shadowOf(notification.contentIntent).savedIntent
+            assertTrue(DeepLinks.offer(tap))
+            assertEquals(DeepLink.CloudServer("acme"), DeepLinks.pending.value)
+            DeepLinks.consume(DeepLink.CloudServer("acme"))
+            manager.cancelAll()
+        }
+    }
+
+    @Test fun malformedCloudLinkPushesCannotFallbackToLegacyOrOpenAnotherRoute() {
+        val body = """{"kind":"happy.cloud.link.v1","notificationId":"admit","url":"happy://cloud/servers/acme"}"""
+        for (invalid in listOf(
+            body.replace("link.v1", "link.v2"), body.replace("\"admit\"", "42"),
+            body.replace("\"admit\"", "\"\""), body.replace("}", ",\"sessionId\":\"legacy\"}"),
+            body.replace("happy://cloud/servers/acme", "happy://settings"),
+            body.replace("happy://cloud/servers/acme", "https://example.net/servers/acme"),
+            body.replace("happy://cloud/servers/acme", "happy://cloud/servers"),
+        )) {
+            assertTrue(CloudLinkPush.owns(invalid))
+            assertNull(CloudLinkPush.parse(invalid))
+            presentCloudLinkPush(context, push.copy(body = invalid))
+            presentPush(context, push.copy(body = invalid))
+            assertTrue(shadowOf(manager).allNotifications.isEmpty())
+            assertFalse(DeepLinks.offer(pushTapIntent(context, "legacy").putExtra(EXTRA_PUSH_CLOUD_LINK, invalid)))
+            assertNull(DeepLinks.pending.value)
+        }
+    }
+
+    @Test fun messagingPushOpensItsChannelForTheSameMember() = runBlocking<Unit> {
+        val envelope = """{"kind":"happy.cloud.messaging.v1","instanceId":"${notice.instanceId}","userId":"${notice.userId}","channelId":"channel-one","messageId":"m1","seq":"7"}"""
+        val message = CloudPushNotification(notice.instanceId, notice.userId, null, null, channelId = "channel-one", messageId = "m1", seq = "7")
+        assertEquals(message, CloudPushNotification.parse(envelope))
+        for (invalid in listOf(
+            envelope.replace("channel-one", "../other"),
+            envelope.replace("happy.cloud.messaging.v1", "happy.cloud.push.v1"),
+            envelope.replace("\"7\"", "7"),
+            envelope.replace("}", ",\"agentId\":\"agent-one\"}"),
+            envelope.replace("}", ",\"sessionId\":\"legacy\"}"),
+        )) {
+            assertTrue(CloudPushNotification.owns(invalid))
+            assertNull(CloudPushNotification.parse(invalid))
+        }
+        presentCloudPush(context, push.copy(body = envelope), connections())
+        val intent = shadowOf(shadowOf(manager).allNotifications.single().contentIntent).savedIntent
+        assertTrue(DeepLinks.offer(intent))
+        assertEquals(DeepLink.Instance(notice.instanceId, HappyLink.Channel("channel-one"), notice.userId), DeepLinks.pending.value)
+    }
+
     @Test fun matchingUsesInstanceAndMemberNeverActiveAccountFallback() {
         val other = account.copy(id = "other-login", userId = "member-two")
         val accounts = listOf(other, account)
         assertEquals(account, cloudPushConnection(accounts, notice.instanceId, notice.userId, open = other.id))
         assertNull(cloudPushConnection(accounts, notice.instanceId, "unknown", open = other.id))
         assertNull(cloudPushConnection(accounts, "iother89pp9j4f4edhsw7rpz98", notice.userId, open = account.id))
-        for (invalid in listOf(account.copy(signInRequired = true), account.copy(profileRequired = true), account.copy(revoked = true), account.copy(server = "https://local.example"))) {
+        for (invalid in listOf(account.copy(signInRequired = true), account.copy(profileRequired = true), account.copy(revoked = true), account.copy(userId = null))) {
             assertNull(cloudPushConnection(listOf(invalid), notice.instanceId, notice.userId))
         }
     }
@@ -93,7 +150,7 @@ class CloudPushNotificationsTest {
         assertEquals("messages", notification.channelId)
         val intent = shadowOf(notification.contentIntent).savedIntent
         assertTrue(DeepLinks.offer(intent))
-        assertEquals(DeepLink.Instance(notice.instanceId, HappyLink.Reference(HappyReferenceKind.Agent, notice.agentId), notice.userId), DeepLinks.pending.value)
+        assertEquals(DeepLink.Instance(notice.instanceId, HappyLink.Reference(HappyReferenceKind.Agent, notice.agentId!!), notice.userId), DeepLinks.pending.value)
     }
 
     @Test fun absentRemovedMismatchedOrKeylessAccountsNeverDisplay() = runBlocking<Unit> {
@@ -126,5 +183,45 @@ class CloudPushNotificationsTest {
         val taps = shadowOf(manager).allNotifications.map { shadowOf(it.contentIntent).savedIntent }
         assertEquals(2, taps.map { it.data }.toSet().size)
         assertEquals(setOf(first.json(), second.json()), taps.map { it.getStringExtra(EXTRA_PUSH_CLOUD) }.toSet())
+    }
+
+    @Test fun clearPushTakesAwayOnlyThatChatsAlertsAndShowsNothing() = runBlocking<Unit> {
+        val connections = connections()
+        val sameChat = notice.copy(notificationId = "notification-two")
+        val otherChat = notice.copy(agentId = "agent-two", notificationId = "notification-three")
+        val otherMember = notice.copy(userId = "member-two", notificationId = "notification-four")
+        for (shown in listOf(notice, sameChat, otherChat)) presentCloudPush(context, push.copy(body = shown.json()), connections)
+        // Another member's alert on this phone, as a second sign-in would show it.
+        presentNotification(context, push.copy(tag = "cloud:${otherMember.key}"), cloudPushTapIntent(context, otherMember), androidx.core.os.bundleOf(
+            "com.slopus.happy.push.cloud.instanceId" to otherMember.instanceId, "com.slopus.happy.push.cloud.userId" to otherMember.userId, "com.slopus.happy.push.cloud.agentId" to otherMember.agentId,
+        ))
+        assertEquals(4, manager.activeNotifications.size)
+
+        val clear = """{"kind":"happy.cloud.push.clear.v1","instanceId":"${notice.instanceId}","userId":"${notice.userId}","agentId":"agent-one","notificationId":"fresh-uuid"}"""
+        assertTrue(CloudPushNotification.owns(clear))
+        assertNull(CloudPushNotification.parse(clear))
+        // As the relay delivers it: no title or message keys, the data as `body`.
+        val delivered = RemotePush.from(mapOf("body" to clear, "channelId" to "messages"), "provider-clear-id")
+        presentCloudPush(context, delivered, connections)
+        presentPush(context, delivered)
+        val left = manager.activeNotifications.map { shadowOf(it.notification.contentIntent).savedIntent.getStringExtra(EXTRA_PUSH_CLOUD) }.toSet()
+        assertEquals(setOf(otherChat.json(), otherMember.json()), left)
+
+        for (invalid in listOf(clear.replace("agent-one", "../other"), clear.replace("}", ",\"sessionId\":\"s\"}"), clear.replace("\"fresh-uuid\"", "\"\""))) {
+            presentCloudPush(context, delivered.copy(body = invalid), connections)
+            presentPush(context, delivered.copy(body = invalid))
+        }
+        assertEquals(2, manager.activeNotifications.size)
+    }
+
+    @Test fun clearedEventFindsAlertsByChatOrByTheirIds() = runBlocking<Unit> {
+        presentCloudPush(context, push, connections())
+        // An alert shown before alerts carried their chat: only its tag says which it is.
+        val earlier = notice.copy(notificationId = "notification-earlier")
+        presentNotification(context, push.copy(tag = "cloud:${earlier.key}"), cloudPushTapIntent(context, earlier))
+        clearCloudPushes(context, account.copy(userId = "member-two"), notice.agentId!!, listOf(earlier.notificationId!!))
+        assertEquals(2, manager.activeNotifications.size)
+        clearCloudPushes(context, account, notice.agentId!!, listOf(earlier.notificationId!!))
+        assertTrue(manager.activeNotifications.isEmpty())
     }
 }

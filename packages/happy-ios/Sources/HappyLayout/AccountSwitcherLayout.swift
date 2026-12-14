@@ -57,9 +57,29 @@ public struct AccountSwitcherLayout: Equatable, Sendable {
     public var chevron: CGRect
 
     /// Space left for the switcher after the navigation bar's margins,
-    /// its trailing actions and the glass the bar draws round the switcher.
-    public static func availableWidth(barWidth: CGFloat, safeArea: LayoutInsets, trailingItems: Int) -> CGFloat {
-        max(0, barWidth - safeArea.left - safeArea.right - 32 - CGFloat(trailingItems) * 48 - 2 * Metrics.barGlassOutset)
+    /// the buttons before it (the phone's ☰), its trailing actions and the
+    /// glass the bar draws round the switcher. A button before it takes 64:
+    /// its own glass, 44, the bar's 12 to the switcher's, and 8 more the
+    /// bar wants clear of the trailing glass. With 56, an iPhone 12's bar
+    /// dropped the switcher once "Waiting for network…" widened it
+    /// (`HostedHeaderSteadyTests`). Past two trailing buttons (a Happy
+    /// account's filter, voice and settings) each more takes 64: closer,
+    /// iOS folds them into a ⋯ menu while a status widens the switcher
+    /// (`HostedLinkTitleTests`).
+    public static func availableWidth(barWidth: CGFloat, safeArea: LayoutInsets, leadingItems: Int = 0, trailingItems: Int) -> CGFloat {
+        let actions = CGFloat(leadingItems) * 64 + CGFloat(trailingItems) * 48 + CGFloat(max(0, trailingItems - 2)) * 16
+        return max(0, barWidth - safeArea.left - safeArea.right - 32 - actions - 2 * Metrics.barGlassOutset)
+    }
+
+    /// Space for the switcher as the bar's title, centred (an iPhone's
+    /// agent home): as far in from either edge as the wider side's buttons
+    /// reach, each side's 16 margin, 48 a button and 16 clear of it (with
+    /// less the bar moved a long status off the middle), less the glass
+    /// round the switcher.
+    public static func centredWidth(barWidth: CGFloat, safeArea: LayoutInsets, leadingItems: Int, trailingItems: Int) -> CGFloat {
+        func side(_ items: Int) -> CGFloat { 16 + (items > 0 ? CGFloat(items) * 48 + 16 : 0) }
+        let inset = max(side(leadingItems), side(trailingItems))
+        return max(0, barWidth - safeArea.left - safeArea.right - 2 * inset - 2 * Metrics.barGlassOutset)
     }
 
     /// Sizes are single-line measurements; `maxWidth` is the room for the

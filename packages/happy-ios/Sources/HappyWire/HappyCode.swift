@@ -12,7 +12,16 @@ import Foundation
 ///   (src/api/webAuth.ts:11), when pasted.
 /// - `happy:///account?<key>`: happy-app's restore screen
 ///   (app/(app)/restore/index.tsx:141) and happy-agent (src/auth.ts:38).
-/// - `happy://direct?<bundle>`: a computer's direct pairing code.
+/// - `happy://direct?<bundle>`: a computer's direct pairing code, and
+///   `https://link.happy.page/#1/direct?<bundle>`, the same code as Happy
+///   Desktop's app link (`PairingLink.appLinkPrefix`).
+/// - `https://link.happy.page/#1/phone?<code>`: Happy Desktop, signed in
+///   to Happy Cloud, offering this phone the same account and server
+///   (`PhonePairingLink`).
+/// - `https://link.happy.page/#1/signin?…`: Happy Desktop's old request for
+///   a phone to approve its Happy Cloud sign-in. Retired: a phone no
+///   longer approves one (Happy Desktop signs in with the account itself),
+///   so it is told apart only to say so (`Problem.retiredDesktopSignIn`).
 public enum HappyCode: Equatable, Sendable {
     /// A computer asking to be connected to a Happy account.
     case terminal(publicKey: Data)
@@ -20,6 +29,8 @@ public enum HappyCode: Equatable, Sendable {
     case account(publicKey: Data)
     /// A computer to pair with directly.
     case agentConnection(PairingLink)
+    /// Happy Desktop's offer of its Happy Cloud account and server.
+    case phonePairing(PhonePairingLink)
     /// A team server to sign in to, from Happy Desktop's code.
     case server(ServerLink)
     /// A Happy link whose content is broken, expired or from a newer app.
@@ -33,10 +44,26 @@ public enum HappyCode: Equatable, Sendable {
         case agentConnection(PairingError)
         /// A team server's code that isn't well-formed.
         case server
+        /// Happy Desktop's phone sign-in code that isn't well-formed.
+        case phonePairing
+        /// Happy Desktop's retired sign-in approval code: never read past
+        /// its prefix, never sent anywhere.
+        case retiredDesktopSignIn
     }
+
+    /// Happy Desktop's retired sign-in approval code begins so.
+    public static let retiredDesktopSignInPrefix = "https://link.happy.page/#1/signin?"
 
     public init(_ text: String, now: Date = Date()) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix(PhonePairingLink.prefix) {
+            self = PhonePairingLink(text).map(Self.phonePairing) ?? .invalid(.phonePairing)
+            return
+        }
+        if text.hasPrefix(Self.retiredDesktopSignInPrefix) {
+            self = .invalid(.retiredDesktopSignIn)
+            return
+        }
         if PairingLink.isAgentConnection(text) {
             do {
                 self = .agentConnection(try PairingLink(text, now: now))

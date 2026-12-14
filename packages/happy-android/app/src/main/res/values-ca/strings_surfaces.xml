@@ -17,8 +17,6 @@
     <string name="document_markdown_only">Per editar aquest document cal una versió més recent de Happy Agent.</string>
     <string name="document_gone">Aquest document ja no existeix.</string>
     <string name="document_refused">L’agent no ha acceptat un canvi, així que s’ha tornat a llegir aquest document.</string>
-    <string name="document_rename_title">Canvia el nom del document</string>
-    <string name="document_name">Nom</string>
     <string name="document_text_style">Estil de text</string>
     <string name="document_text">Text</string>
     <string name="document_heading">Encapçalament %1$d</string>
@@ -66,4 +64,6 @@
     <string name="surface_gone_archived">S\'ha arxivat o no el pots veure. Es queda aquí per si torna.</string>
     <string name="surface_chat">Xat</string>
     <string name="surface_chat_failed">No s\'ha pogut obrir el xat</string>
+    <string name="surface_not_available_title">No disponible</string>
+    <string name="surface_not_available">Ara mateix això no està disponible a Happy.</string>
 </resources>

@@ -1,33 +1,50 @@
 package com.slopus.happy.ui.plugins
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
-import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.slopus.happy.plugins.GroupState
 import com.slopus.happy.plugins.Installability
 import com.slopus.happy.plugins.InstallationStatus
 import com.slopus.happy.plugins.Plugin
+import com.slopus.happy.plugins.PluginInstall
 import com.slopus.happy.plugins.PluginInstallation
 import com.slopus.happy.plugins.PluginTool
 import com.slopus.happy.plugins.PluginsSnapshot
 import com.slopus.happy.plugins.PluginsState
 import com.slopus.happy.ui.PHONE
+import com.slopus.happy.ui.PHONE_WIDTH
 import com.slopus.happy.ui.assertDp
 import com.slopus.happy.ui.bounds
 import com.slopus.happy.ui.node
 import com.slopus.happy.ui.setHappyContent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
-/** The plugins list and one plugin's page: what each groups and says, and their sizes. */
+/**
+ * The plugin store (the listing, a plugin's page, its setup) and an
+ * installation's page: what each shows and does, and their sizes against
+ * [StoreSpec] and [PluginSetupSpec], over [StoreFixtures].
+ */
 @RunWith(AndroidJUnit4::class)
 @Config(qualifiers = PHONE)
 class PluginScreensTest {
@@ -39,42 +56,64 @@ class PluginScreensTest {
     private fun installation(id: String, key: String, name: String, status: InstallationStatus, ordinal: Int = 1, label: String? = null, available: Boolean = true) =
         PluginInstallation(id, key, name, ordinal, label, status, null, null, available)
 
-    private val snapshot = PluginsSnapshot(
-        plugins = listOf(
-            plugin("github", "GitHub", "Repositories and pull requests.", listOf(PluginTool("list_repos", "Lists repositories."))),
-            plugin("linear", "Linear", "Issues and projects."),
-        ),
-        installations = listOf(
-            installation("i1", "github", "GitHub", InstallationStatus.Active),
-            installation("i2", "github", "GitHub", InstallationStatus.NeedsSetup, ordinal = 2, label = "Acme"),
-            installation("i3", "jira", "jira", InstallationStatus.Active, available = false),
-        ),
-        canManage = false,
-    )
+    private val store = PluginsState.Loaded(StoreFixtures.snapshot())
+
+    /** The page's main button, its label merged into it. */
+    private fun button() = rule.onNode(hasTestTag(PluginsTags.BUTTON))
+    private val memberStore = PluginsState.Loaded(StoreFixtures.snapshot(canManage = false))
 
     @Test
-    fun theListShowsInstalledThenAvailable() {
+    fun discoverShelvesOnlyWhatIsntInstalled() {
         val opened = mutableListOf<String>()
-        rule.setHappyContent { PluginsScreen(PluginsState.Loaded(snapshot), onOpen = { opened += it }, onRetry = {}, onBack = {}) }
-        rule.onNodeWithText("INSTALLED").assertIsDisplayed()
-        rule.onNodeWithText("GitHub").assertIsDisplayed()
-        rule.onNodeWithText("GitHub · Acme").assertIsDisplayed()
-        rule.onNodeWithText("Ready").assertIsDisplayed()
-        rule.onNodeWithText("Needs setup").assertIsDisplayed()
-        rule.onNodeWithText("Unavailable").assertIsDisplayed()
-        rule.onNodeWithText("AVAILABLE").assertIsDisplayed()
-        // GitHub is installed: only Linear is still on offer.
-        rule.onNodeWithText("Issues and projects.").assertIsDisplayed()
-        assertEquals(0, rule.onAllNodesWithText("Repositories and pull requests.").fetchSemanticsNodes().size)
-        rule.onNodeWithText("Only people whose role can manage plugins can install and set them up.").assertIsDisplayed()
-        rule.node(PluginsTags.available("linear")).performClick()
-        rule.node(PluginsTags.installation("i2")).performClick()
-        assertEquals(listOf("linear", "github"), opened)
-        assertDp("a row: its 24 title and 20 state between 16 above and below", 76, rule.node(PluginsTags.installation("i1")).bounds.let { it.bottom - it.top })
+        val acted = mutableListOf<Pair<String, StoreAction>>()
+        rule.setHappyContent { PluginsScreen(store, onOpen = { opened += it }, onRetry = {}, onBack = {}, onAction = { p, a -> acted += p.key to a }) }
+        // Shelves in the server's order: Create, Developer tools, Ship your app, then the plain ones; no Installed shelf.
+        rule.onAllNodesWithTag(PluginsTags.shelf("installed"), useUnmergedTree = true).assertCountEquals(0)
+        val tops = listOf("create", "developer", "apps", "more").map { rule.node(PluginsTags.shelf(it)).bounds.top }
+        assertEquals(tops.sorted(), tops)
+        // GitHub (needs setup), Audio and App Store Connect are installed: not on Discover, featured card included.
+        rule.node(PluginsTags.featured("image")).assertExists()
+        rule.onAllNodesWithTag(PluginsTags.featured("github"), useUnmergedTree = true).assertCountEquals(0)
+        for (key in listOf("github", "audio", "app-store")) rule.onAllNodesWithTag(PluginsTags.available(key), useUnmergedTree = true).assertCountEquals(0)
+        rule.onAllNodesWithText("Configure").assertCountEquals(0)
+        rule.node(PluginsTags.pill("video")).performScrollTo().performClick()
+        rule.node(PluginsTags.available("vercel")).performScrollTo().performClick()
+        assertEquals(listOf("video" to StoreAction.Install), acted)
+        assertEquals(listOf("vercel"), opened)
+        // The Installed chip lists them with Open or Configure.
+        rule.node(PluginsTags.tab(StoreTab.Installed)).performClick()
+        rule.node(PluginsTags.pill("github")).performClick()
+        rule.node(PluginsTags.pill("audio")).performClick()
+        assertEquals(listOf("video" to StoreAction.Install, "github" to StoreAction.Configure, "audio" to StoreAction.Open), acted)
     }
 
     @Test
-    fun aFailedReadOffersRetryAndAnEmptyServerSaysSo() {
+    fun discoverWithEverythingInstalledSaysSo() {
+        val all = StoreFixtures.snapshot().let { snap -> snap.copy(plugins = snap.plugins.map { it.copy(install = PluginInstall(PluginInstall.State.Ready, "i")) }) }
+        rule.setHappyContent { PluginsScreen(PluginsState.Loaded(all), {}, {}, {}) }
+        rule.onNodeWithText("You've installed every plugin.").assertExists()
+        rule.onAllNodesWithTag(PluginsTags.featured("image"), useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun theListingsSizes() {
+        rule.setHappyContent { PluginsScreen(store, {}, {}, {}) }
+        assertDp("the search pill", StoreSpec.searchHeight, rule.node(PluginsTags.SEARCH).bounds.let { it.bottom - it.top })
+        assertDp("the search pill on the 16 keylines", PHONE_WIDTH - 32, rule.node(PluginsTags.SEARCH).bounds.let { it.right - it.left })
+        assertDp("a chip", StoreSpec.chipHeight, rule.node(PluginsTags.tab(StoreTab.Discover)).bounds.let { it.bottom - it.top })
+        val card = rule.node(PluginsTags.featured("image")).bounds
+        assertDp("a featured card's width", StoreSpec.featuredWidth, card.right - card.left)
+        val row = rule.node(PluginsTags.available("image")).bounds
+        assertDp("a row: its 56 icon and 12 above and below", StoreSpec.rowHeight, row.bottom - row.top)
+        assertDp("a row spans the column", PHONE_WIDTH, row.right - row.left)
+        val pill = rule.node(PluginsTags.pill("image")).bounds
+        assertDp("a pill", StoreSpec.pillHeight, pill.bottom - pill.top)
+        assertDp("the pill ends on the keyline", PHONE_WIDTH - 16, pill.right)
+        assertTrue("a pill is at least 76 wide", pill.right - pill.left >= StoreSpec.pillMinWidth)
+    }
+
+    @Test
+    fun aFailedReadOffersRetry() {
         var retries = 0
         rule.setHappyContent { PluginsScreen(PluginsState.Failed, onOpen = {}, onRetry = { retries++ }, onBack = {}) }
         rule.node(PluginsTags.RETRY).performClick()
@@ -88,18 +127,89 @@ class PluginScreensTest {
     }
 
     @Test
-    fun aPluginPageShowsItsInstallationsAndTools() {
-        rule.setHappyContent { PluginScreen(PluginsState.Loaded(snapshot), "github", onBack = {}, onRetry = {}) }
-        rule.onNodeWithText("Version 1.2.0\nRepositories and pull requests.").assertIsDisplayed()
-        rule.onNodeWithText("GitHub · Acme").assertIsDisplayed()
-        rule.onNodeWithText("TOOLS").assertIsDisplayed()
-        rule.onNodeWithText("list_repos").assertIsDisplayed()
+    fun aMemberReadsWhoMayInstall() {
+        rule.setHappyContent { PluginsScreen(memberStore, {}, {}, {}) }
+        rule.onNodeWithText("Only people with permission to manage plugins can install and set them up.").assertExists()
+    }
+
+    @Test
+    fun aPluginPageShowsItsStore() {
+        var installs = 0
+        rule.setHappyContent { PluginScreen(store, "image", onBack = {}, onRetry = {}, onInstall = { installs++ }) }
+        rule.onNodeWithText("Make and edit pictures right in the chat").assertIsDisplayed()
+        rule.onNodeWithText("ACTIONS").assertExists()
+        rule.onNodeWithText("Pay per use").assertExists()
+        rule.onNodeWithText("Paid from your Happy credits").assertExists()
+        rule.onNodeWithText("MODELS").assertExists()
+        rule.onNodeWithText("For the whole team. Paid from your Happy credits.").assertExists()
+        button().assertTextEquals("Install").performClick()
+        assertEquals(1, installs)
+        // Only the phone's previews, three of them.
+        rule.onAllNodesWithTag(PluginsTags.preview(2), useUnmergedTree = true).assertCountEquals(1)
+        rule.onAllNodesWithTag(PluginsTags.preview(3), useUnmergedTree = true).assertCountEquals(0)
+        // A group opens onto its actions.
+        rule.onAllNodesWithText("Make images from a description").assertCountEquals(0)
+        rule.node(PluginsTags.group("create")).performClick()
+        rule.onNodeWithText("Make images from a description").assertExists()
+        rule.onNodeWithText("Whole team").assertExists()
+        rule.onNodeWithText("2026.12.1").assertExists()
+    }
+
+    @Test
+    fun aPluginPagesSizes() {
+        rule.setHappyContent { PluginScreen(store, "image", onBack = {}, onRetry = {}) }
         val hero = rule.node(PluginsTags.HERO).bounds
-        assertDp("the picture 8 under where the list begins, 24 under the glass bar", 32, hero.top - rule.node(com.slopus.happy.ui.components.HeaderTags.BAR).bounds.bottom)
+        assertDp("the hero 8 under where the list begins, 24 under the glass bar", 24.dp + StoreSpec.heroTop, hero.top - rule.node(com.slopus.happy.ui.components.HeaderTags.BAR).bounds.bottom)
+        assertDp("the hero is its 80 icon high", StoreSpec.heroIcon, hero.bottom - hero.top)
+        val button = rule.node(PluginsTags.BUTTON).bounds
+        assertDp("the button is 48", StoreSpec.buttonHeight, button.bottom - button.top)
+        assertDp("the button spans the keylines", PHONE_WIDTH - 32, button.right - button.left)
+        val preview = rule.node(PluginsTags.preview(0)).bounds
+        assertDp("a preview is 296 high", StoreSpec.previewHeight, preview.bottom - preview.top)
+        assertDp("its width keeps its picture's shape", StoreSpec.previewHeight * (780f / 1688f), preview.right - preview.left)
+        assertDp("the previews start on the keyline", 16, preview.left)
+    }
+
+    @Test
+    fun aPluginWaitingForSetupSaysSoAndConfigures() {
+        val configured = mutableListOf<String>()
+        rule.setHappyContent { PluginScreen(store, "github", onBack = {}, onRetry = {}, onConfigure = { _, id -> configured += id }) }
+        rule.node(PluginsTags.BANNER).assertIsDisplayed()
+        rule.onNodeWithText("Installed for the whole team. Connect an account to turn it on.").assertExists()
+        button().assertTextEquals("Configure").performClick()
+        rule.node(PluginsTags.BANNER).performClick()
+        assertEquals(listOf("i-github", "i-github"), configured)
+        rule.onNodeWithText("Your plan").assertExists()
+    }
+
+    @Test
+    fun aMemberCantConfigure() {
+        rule.setHappyContent { PluginScreen(memberStore, "github", onBack = {}, onRetry = {}) }
+        button().assertIsNotEnabled()
+        rule.onNodeWithText("Only people with permission to manage plugins can install and set them up.").assertExists()
+    }
+
+    @Test
+    fun aReadyPluginOpens() {
+        val opened = mutableListOf<String>()
+        rule.setHappyContent { PluginScreen(store, "audio", onBack = {}, onRetry = {}, onOpen = { _, id -> opened += id }) }
+        button().assertTextEquals("Open").assertIsEnabled().performClick()
+        assertEquals(listOf("i-audio"), opened)
+        rule.onAllNodesWithTag(PluginsTags.BANNER, useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun aPluginWithoutAStorePageWearsItsDescriptionAndTools() {
+        val snapshot = PluginsSnapshot(listOf(plugin("linear", "Linear", "Issues and projects.", listOf(PluginTool("search_issues", "Finds issues.")))), emptyList(), canManage = true)
+        rule.setHappyContent { PluginScreen(PluginsState.Loaded(snapshot), "linear", onBack = {}, onRetry = {}) }
+        rule.onNodeWithText("Issues and projects.").assertIsDisplayed()
+        rule.onNodeWithText("search_issues").assertExists()
+        button().assertTextEquals("Install")
     }
 
     @Test
     fun aPluginTheServerStoppedOfferingSaysSo() {
+        val snapshot = PluginsSnapshot(emptyList(), listOf(installation("i3", "jira", "jira", InstallationStatus.Active, available = false)), canManage = false)
         rule.setHappyContent { PluginScreen(PluginsState.Loaded(snapshot), "jira", onBack = {}, onRetry = {}) }
         rule.onNodeWithText("This server no longer offers this plugin.").assertIsDisplayed()
         rule.onNodeWithText("Unavailable").assertIsDisplayed()
@@ -107,8 +217,68 @@ class PluginScreensTest {
 
     @Test
     fun anUnknownPluginIsNotOffered() {
-        rule.setHappyContent { PluginScreen(PluginsState.Loaded(snapshot), "nope", onBack = {}, onRetry = {}) }
+        rule.setHappyContent { PluginScreen(store, "nope", onBack = {}, onRetry = {}) }
         rule.onNodeWithText("This server doesn't offer this plugin.").assertIsDisplayed()
+    }
+
+    private val groups = mapOf("pulls" to GroupState.On, "issues" to GroupState.On, "actions" to GroupState.On, "code" to GroupState.Off, "releases" to GroupState.Off, "access" to GroupState.Partial)
+
+    @Test
+    fun setupPicksAMethodConnectsAndSavesTheGroups() {
+        var connected = 0
+        val saved = mutableListOf<Triple<String?, Map<String, String>, List<String>?>>()
+        rule.setHappyContent {
+            PluginSetupScreen(store, "github", "i-github", groups, PluginActs(), false, { connected++ }, { m, v, g -> saved += Triple(m?.id, v, g) }, {}, {}, {})
+        }
+        // The recommended method comes picked, with nothing to paste and no guide.
+        rule.onNodeWithText("Recommended").assertExists()
+        rule.onAllNodesWithTag(PluginSetupTags.GUIDE, useUnmergedTree = true).assertCountEquals(0)
+        rule.node(PluginSetupTags.connect("install")).performClick()
+        assertEquals(1, connected)
+        rule.node(PluginSetupTags.GROUPS_FOOTER).assertTextEquals("4 of 6 groups on")
+        rule.node(PluginSetupTags.group("code")).performClick()
+        rule.onAllNodesWithText("Done")[0].performClick()
+        assertEquals(listOf(Triple<String?, Map<String, String>, List<String>?>(null, emptyMap(), listOf("pulls", "issues", "actions", "code", "access"))), saved)
+    }
+
+    /** The page opens before its plugins are read (each page reads its own): once they are, a method comes picked. */
+    @Test
+    fun setupOpenedWhileLoadingPicksAMethodOnceRead() {
+        var state by mutableStateOf<PluginsState>(PluginsState.Loading)
+        rule.setHappyContent {
+            PluginSetupScreen(state, "github", "i-github", groups, PluginActs(), false, {}, { _, _, _ -> }, {}, {}, {})
+        }
+        state = store
+        rule.onNodeWithText("Recommended").assertExists()
+        rule.node(PluginSetupTags.connect("install")).assertExists()
+    }
+
+    @Test
+    fun aTokenMethodShowsItsFieldAndGuide() {
+        val saved = mutableListOf<Pair<String?, Map<String, String>>>()
+        rule.setHappyContent {
+            PluginSetupScreen(store, "github", "i-github", groups, PluginActs(), false, {}, { m, v, _ -> saved += m?.id to v }, {}, {}, {})
+        }
+        rule.node(PluginSetupTags.method("token")).performClick()
+        rule.node(PluginSetupTags.GUIDE).assertExists()
+        rule.node(PluginSetupTags.GUIDE_LINK).assertExists()
+        rule.onNodeWithText("Open GitHub settings", useUnmergedTree = true).assertExists()
+        rule.node(PluginSetupTags.asset("token-1.png")).assertExists()
+        rule.node(PluginSetupTags.asset("token-video.mp4")).assertExists()
+        rule.node(PluginActionTags.field("token")).performTextInput(" github_pat_x ")
+        rule.node(PluginSetupTags.SAVE).performClick()
+        assertEquals(listOf<Pair<String?, Map<String, String>>>("token" to mapOf("token" to "github_pat_x")), saved)
+    }
+
+    @Test
+    fun setupsSizes() {
+        rule.setHappyContent { PluginSetupScreen(store, "github", "i-github", groups, PluginActs(), false, {}, { _, _, _ -> }, {}, {}, {}) }
+        val card = rule.node(PluginSetupTags.method("install")).bounds
+        assertDp("a method card on the keylines", PHONE_WIDTH - 32, card.right - card.left)
+        val next = rule.node(PluginSetupTags.method("token")).bounds
+        assertDp("cards 8 apart", 8, next.top - card.bottom)
+        val connect = rule.node(PluginSetupTags.connect("install")).bounds
+        assertDp("Connect is the page's 48 button", StoreSpec.buttonHeight, connect.bottom - connect.top)
     }
 
     private val token = com.slopus.happy.plugins.PluginAuthMethod.Fields(
@@ -189,15 +359,57 @@ class PluginScreensTest {
         assertEquals(0, rule.onAllNodesWithText("Remove").fetchSemanticsNodes().size)
     }
 
+    private val pipelines = Plugin(
+        "pipelines", "pipelines", "Pipelines", "Typed graphs of steps.", "1.0.0", null, listOf(PluginTool("run_pipeline", "Starts a run.")),
+        authRequired = false, authMethods = emptyList(), installability = Installability.Installable, multiInstance = false, feature = true,
+    )
+    private val pipelinesInstalled = PluginInstallation("pipelines", "pipelines", "Pipelines", 1, null, InstallationStatus.Active, null, null, true, feature = true)
+
+    /** A feature plugin is every member's own: Install for someone who can't manage plugins, then what uninstalling does. */
     @Test
-    fun aManagerInstalls() {
+    fun aMemberInstallsAFeaturePlugin() {
         var installs = 0
-        val snapshot = PluginsSnapshot(listOf(plugin("linear", "Linear")), emptyList(), canManage = true)
-        rule.setHappyContent {
-            PluginScreen(PluginsState.Loaded(snapshot), "linear", onBack = {}, onRetry = {}, actions = { p, s -> PluginInstallActions(p, s, PluginActs()) { installs++ } })
-        }
-        rule.onNodeWithText("Install").assertIsDisplayed()
-        rule.node(PluginActionTags.INSTALL).performClick()
+        val snapshot = PluginsSnapshot(listOf(pipelines), emptyList(), canManage = false)
+        rule.setHappyContent { PluginScreen(PluginsState.Loaded(snapshot), "pipelines", onBack = {}, onRetry = {}, onInstall = { installs++ }) }
+        rule.node(PluginActionTags.INSTALL).assertIsDisplayed().performClick()
         assertEquals(1, installs)
+        rule.node(PluginActionTags.FEATURE_NOTE).assertIsDisplayed()
+        rule.onNodeWithText("keeps all its data", substring = true).assertIsDisplayed()
+        assertEquals("no word about roles", 0, rule.onAllNodesWithText("Only people with permission to manage plugins can install and set them up.").fetchSemanticsNodes().size)
+        val install = rule.node(PluginActionTags.INSTALL).bounds
+        assertDp("the note 8 under the button", install.bottom + 8.dp, rule.node(PluginActionTags.FEATURE_NOTE).bounds.top)
+    }
+
+    /** Installed, it offers Uninstall alone: nothing to install again, set up, connect or name. */
+    @Test
+    fun anInstalledFeaturePluginOffersUninstall() {
+        var uninstalls = 0
+        val snapshot = PluginsSnapshot(listOf(pipelines), listOf(pipelinesInstalled), canManage = false)
+        rule.setHappyContent { PluginScreen(PluginsState.Loaded(snapshot), "pipelines", onBack = {}, onRetry = {}, onUninstall = { uninstalls++ }) }
+        rule.onAllNodesWithTag(PluginActionTags.INSTALL, useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithText("Install again").assertDoesNotExist()
+        rule.node(PluginActionTags.UNINSTALL).assertIsDisplayed().performClick()
+        assertEquals(1, uninstalls)
+        rule.onNodeWithText("Just you").assertExists()
+    }
+
+    /** With only feature plugins left to install, a member reads no note about roles under the list. */
+    @Test
+    fun theListSaysNothingOfRolesForFeaturePlugins() {
+        rule.setHappyContent { PluginsScreen(PluginsState.Loaded(PluginsSnapshot(listOf(pipelines), emptyList(), canManage = false)), onOpen = {}, onRetry = {}, onBack = {}) }
+        rule.node(PluginsTags.available("pipelines")).assertIsDisplayed()
+        assertEquals(0, rule.onAllNodesWithText("Only people with permission to manage plugins can install and set them up.").fetchSemanticsNodes().size)
+    }
+
+    /** The server's word on which button, else the installations': one ready is Open, one waiting is Configure. */
+    @Test
+    fun theButtonFollowsTheServerElseTheInstallations() {
+        val github = plugin("github", "GitHub")
+        val waiting = PluginsSnapshot(listOf(github), listOf(installation("i1", "github", "GitHub", InstallationStatus.NeedsSetup)), true)
+        assertEquals(PluginInstall(PluginInstall.State.NeedsSetup, "i1"), waiting.installOf(github))
+        val ready = waiting.copy(installations = waiting.installations + installation("i2", "github", "GitHub", InstallationStatus.Active, ordinal = 2))
+        assertEquals(PluginInstall(PluginInstall.State.Ready, "i2"), ready.installOf(github))
+        val said = github.copy(install = PluginInstall(PluginInstall.State.NotInstalled, null))
+        assertEquals(PluginInstall.State.NotInstalled, ready.installOf(said).state)
     }
 }

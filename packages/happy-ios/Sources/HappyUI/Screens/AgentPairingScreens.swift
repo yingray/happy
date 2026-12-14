@@ -5,29 +5,183 @@ import HappyLayout
 import HappyWire
 import UIKit
 
-final class AgentIdentityView: UIView {
-    let image = UIImageView()
-    let heading = StyledLabel(style: TextStyles.restoreInstruction, color: Palette.text, alignment: .center)
-    let body = StyledLabel(style: TextStyles.restorePath, color: Palette.textSecondary, alignment: .center)
+/// Where a pairing is, as the screen shows it.
+enum PairingStage: Equatable {
+    case connecting
+    /// The emoji are up and the person is asked.
+    case asking(emoji: [String])
+    /// Emoji match was tapped, the person's one answer: the pairing
+    /// finishes (an older computer asks there too, and is waited for), the
+    /// computer's account is added, and it opens. Nothing more is asked or
+    /// said here: this stays until home takes its place.
+    case pairing(emoji: [String])
+    /// Failed, expired or cancelled from the computer: why.
+    case ended(String)
+}
+
+/// The pairing screen's content (`AgentPairingLayout`) on the first
+/// screen's Grain Gradient, read as the screen before it (Open Happy on
+/// your computer): its still TV in the same square, Link your computer
+/// where that one's title is and in its type, the computer's name right
+/// under it, then the question over the emoji, the two answers as equal
+/// pills, and one quiet status line under them.
+final class AgentPairingView: UIView {
+    static let title = "Link your computer"
+    static let question = "Does your computer show the same four emoji, in this order?"
+    /// After Emoji match, until the computer's home takes this screen's
+    /// place: true of a computer that asks nothing more, and of an older
+    /// one that is still to be answered on.
+    static let waiting = "Waiting for your computer…"
+
+    private let gradient = GrainGradientView(palette: StartViewController.Colors.grain)
+    let scrollView = UIScrollView()
+    /// The screen before's TV, still; its title says what it stands for.
+    let art: StateSceneView = {
+        let art = StateSceneView(scene: .tv, size: StartLayout.Metrics.art, play: .still, replayLabel: "")
+        art.isUserInteractionEnabled = false
+        art.isAccessibilityElement = false
+        art.accessibilityElementsHidden = true
+        return art
+    }()
+    let titleLabel = StartGalleryView.titleLabel(AgentPairingView.title)
+    /// Where Open Happy on your computer has its TV and title.
+    private let anchor = InstallDesktopViewController.Anchor()
+    /// The bar over this screen, as over that one.
+    var bar: () -> UINavigationBar? = { nil }
+    /// The computer's name.
+    let heading = StyledLabel(style: TextStyles.restorePath, color: Palette.startTextSecondary, alignment: .center)
+    let question = StyledLabel(style: TextStyles.startSlideBody, color: Palette.startText, alignment: .center)
     let emoji = PairingEmojiLabel()
+    /// The answers look alike: neither is the filled primary.
+    let decline = RoundButton(title: "Don’t match")
+    let accept = RoundButton(title: "Emoji match")
+    private var statusLabels: [StyledLabel] = []
+    private var checks: [IconView] = []
+    private var spinners: [UIActivityIndicatorView] = []
+    /// Measured for kept room; never shown.
+    private let questionRoom = StyledLabel(style: TextStyles.startSlideBody, color: Palette.startText, alignment: .center)
+    private let emojiRoom = PairingEmojiLabel()
+    private let statusRoom = StyledLabel(style: TextStyles.restorePath, color: Palette.startTextSecondary)
+    /// Each line's mark: nil none, true a checkmark, false a spinner.
+    private var shownStatus: [(done: Bool?, text: String)] = []
+    /// Back takes the answers' place once pairing has ended.
+    private var ended = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        image.image = UIImage.happy("logo-black")?.withRenderingMode(.alwaysTemplate)
-        image.tintColor = UIColor(Palette.headerTint)
-        image.contentMode = .scaleAspectFit
-        image.clipsToBounds = true
-        for child in [image, heading, body, emoji] { addSubview(child) }
+        addSubview(gradient)
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.alwaysBounceVertical = false
+        addSubview(scrollView)
+        questionRoom.string = Self.question
+        emojiRoom.string = "🙂"
+        statusRoom.string = "Waiting"
+        for room in [questionRoom, emojiRoom, statusRoom] as [UIView] { room.isHidden = true; addSubview(room) }
+        for button in [decline, accept] { button.glass = .regular }
+        anchor.attach(to: self)
+        titleLabel.decoration = StartGalleryView.noOrphan
+        for child in [art, titleLabel, heading, question, emoji, decline, accept] as [UIView] { scrollView.addSubview(child) }
+        for _ in 0..<2 {
+            let label = StyledLabel(style: TextStyles.restorePath, color: Palette.startTextSecondary)
+            let check = IconView(.ionicons("checkmark-circle"), size: AgentPairingLayout.Metrics.mark, tint: Palette.success)
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.color = UIColor(Palette.startTextSecondary)
+            spinner.hidesWhenStopped = true
+            for child in [label, check, spinner] as [UIView] { scrollView.addSubview(child) }
+            statusLabels.append(label); checks.append(check); spinners.append(spinner)
+        }
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-    func layout(_ width: CGFloat) -> AgentIdentityLayout {
-        AgentIdentityLayout(width: width, title: heading.measurable, body: body.measurable, emoji: emoji.measurable)
+
+    func show(_ stage: PairingStage, name: String) {
+        heading.string = name
+        let faded: Bool
+        switch stage {
+        case .connecting:
+            question.string = ""; emoji.string = ""; faded = false
+            shownStatus = [(false, "Connecting to your computer…")]
+        case .asking(let words):
+            question.string = Self.question; show(words); faded = false
+            shownStatus = [(nil, "Only pair if all four match.")]
+        case .pairing(let words):
+            question.string = Self.question; show(words); faded = true
+            shownStatus = [(false, Self.waiting)]
+        case .ended(let reason):
+            question.string = reason; emoji.string = ""; faded = false
+            shownStatus = []
+        }
+        switch stage {
+        case .connecting:
+            ended = false
+            accept.isHidden = true; decline.isHidden = true
+        case .asking:
+            ended = false
+            accept.isHidden = false; decline.isHidden = false
+            accept.isOutlined = false
+            accept.isEnabled = true; decline.isEnabled = true
+        case .pairing:
+            ended = false
+            accept.isHidden = false; decline.isHidden = false
+            // The chosen answer keeps only its outline; both wait, faded.
+            accept.isOutlined = true
+            accept.isEnabled = false; decline.isEnabled = false
+        case .ended:
+            ended = true
+            accept.isHidden = true; decline.isHidden = false
+            decline.isEnabled = true
+        }
+        decline.title = ended ? "Back" : "Don’t match"
+        // On the gradient in its ink; an outline change sets the theme's.
+        for button in [decline, accept] { button.label.color = Palette.startText }
+        if faded { accept.alpha = 0.55; decline.alpha = 0.55 }
+        for (index, label) in statusLabels.enumerated() {
+            let line = index < shownStatus.count ? shownStatus[index] : nil
+            label.string = line?.text ?? ""
+            label.isHidden = line == nil
+            checks[index].isHidden = line?.done != true
+            if line?.done == false { spinners[index].startAnimating() } else { spinners[index].stopAnimating() }
+        }
+        setNeedsLayout()
     }
-    override func sizeThatFits(_ size: CGSize) -> CGSize { layout(size.width).size }
+
+    private func show(_ words: [String]) {
+        emoji.string = words.joined(separator: " ")
+        emoji.accessibilityLabel = "Verification emoji: " + words.joined(separator: ", ")
+    }
+
+    func layout() -> AgentPairingLayout {
+        AgentPairingLayout(.init(
+            size: bounds.size, safeArea: LayoutInsets(safeAreaInsets),
+            title: heading.measurable, question: question.measurable, questionRoom: questionRoom.measurable,
+            emoji: emoji.measurable, emojiRoom: emojiRoom.measurable,
+            decline: decline.label.measurable, accept: accept.label.measurable,
+            status: statusLabels.prefix(shownStatus.count).map(\.measurable), statusRoom: statusRoom.measurable,
+            statusMarked: shownStatus.contains { $0.done != nil }, asks: !accept.isHidden || ended,
+            hero: { () -> AgentPairingLayout.Hero in
+                let place = anchor.place(in: self, bar: bar())
+                return .init(art: place.art, titleTop: place.title, title: titleLabel.measurable)
+            }()
+        ))
+    }
+
     override func layoutSubviews() {
-        let layout = layout(bounds.width)
-        image.setLayoutFrame(layout.image); image.layer.cornerRadius = layout.image.width / 2
-        heading.setLayoutFrame(layout.title); body.setLayoutFrame(layout.body); emoji.setLayoutFrame(layout.emoji)
+        super.layoutSubviews()
+        let layout = layout()
+        gradient.setLayoutFrame(bounds)
+        scrollView.setLayoutFrame(bounds)
+        if scrollView.contentSize != layout.contentSize { scrollView.contentSize = layout.contentSize }
+        // The gradient runs clear under the bar, as on the first screen's
+        // steps; only content that scrolls under it gets the bar's edge.
+        if #available(iOS 26.0, *) { scrollView.topEdgeEffect.isHidden = layout.contentSize.height <= bounds.height }
+        art.setLayoutFrame(layout.art); titleLabel.setLayoutFrame(layout.heroTitle)
+        heading.setLayoutFrame(layout.title); question.setLayoutFrame(layout.question); emoji.setLayoutFrame(layout.emoji)
+        accept.setLayoutFrame(layout.accept)
+        decline.setLayoutFrame(ended ? layout.single : layout.decline)
+        for (index, line) in layout.status.enumerated() {
+            statusLabels[index].setLayoutFrame(line.label)
+            checks[index].setLayoutFrame(line.mark)
+            spinners[index].setLayoutFrame(line.mark)
+        }
     }
 }
 
@@ -64,22 +218,29 @@ enum PairingFlow {
 
 }
 
-final class AgentPairingViewController: UIViewController {
+/// An `AccountAddingFlow`: paired, it dissolves into the computer's home
+/// (or its wait for the computer's setup, `SetupWait`) where it stands.
+final class AgentPairingViewController: UIViewController, AccountAddingFlow {
     private let context: AppContext
     private let link: PairingLink
     private let service: PairingService
-    private let identity = AgentIdentityView()
-    private lazy var screen = OnboardingScreenView(content: identity, primary: RoundButton(title: "Connecting…"), secondary: RoundButton(title: "Cancel", size: .normal, display: .inverted))
+    private let screen = AgentPairingView()
     private var job: Task<Void, Never>?
     private var expiry: Task<Void, Never>?
     private var ready = false
     private var finished = false
+    private var emoji: [String] = []
     private let start: PairingStart
     /// Its ending, once logged.
     private var reported = false
+    #if DEBUG
+    /// Shown as it is, with nothing started: the harness's screenshots.
+    var previewStage: PairingStage?
+    #endif
 
-    init(context: AppContext, link: PairingLink, start: PairingStart = .openedLink) {
-        self.context = context; self.link = link; self.start = start; service = PairingService(link: link)
+    /// `service`: the handshake, a test's own.
+    init(context: AppContext, link: PairingLink, start: PairingStart = .openedLink, service: PairingService? = nil) {
+        self.context = context; self.link = link; self.start = start; self.service = service ?? PairingService(link: link)
         super.init(nibName: nil, bundle: nil)
         followsTextSize()
     }
@@ -87,27 +248,32 @@ final class AgentPairingViewController: UIViewController {
     override func loadView() { view = screen }
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = Strings.AccountKind.connectAgent
-        identity.heading.string = link.name
-        identity.body.string = "Name from pairing code · not verified yet\nConnecting to the agent…"
-        screen.primary.isLoading = true; screen.primary.isEnabled = false
-        screen.primary.onTap = { [weak self] in
+        // Link your computer is the screen's own title, where the screen before had its own.
+        screen.bar = { [weak self] in self?.navigationController?.navigationBar }
+        // The gradient shows through the bar, as on the first screen's steps.
+        let bar = UINavigationBarAppearance()
+        bar.configureWithTransparentBackground()
+        navigationItem.standardAppearance = bar
+        navigationItem.scrollEdgeAppearance = bar
+        navigationItem.compactAppearance = bar
+        #if DEBUG
+        if let previewStage { screen.show(previewStage, name: link.name); return }
+        #endif
+        screen.show(.connecting, name: link.name)
+        screen.accept.onTap = { [weak self] in
             guard let self else { return }
             job = Task { [weak self] in await self?.confirm() }
         }
-        screen.secondary.onTap = { [weak self] in self?.cancel() }
+        screen.decline.onTap = { [weak self] in self?.cancel() }
         NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
         let service = service
         job = Task { [weak self] in
             do {
                 let emoji = try await service.start(deviceName: UIDevice.current.name)
                 guard let self, !Task.isCancelled else { return }
-                identity.emoji.string = emoji.joined(separator: " ")
-                identity.emoji.accessibilityLabel = "Verification emoji: " + emoji.joined(separator: ", ")
-                identity.body.string = "Name from pairing code · unverified\n\nCompare these four emoji with the agent. Continue only when all four match. Confirm on both screens."
-                screen.primary.title = "Emoji match"; screen.primary.isLoading = false; screen.primary.isEnabled = true
-                screen.secondary.title = "They don’t match"
-                ready = true; view.setNeedsLayout()
+                self.emoji = emoji
+                screen.show(.asking(emoji: emoji), name: link.name)
+                ready = true
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.fail(error)
@@ -122,8 +288,8 @@ final class AgentPairingViewController: UIViewController {
     }
     private func confirm() async {
         guard ready, !finished else { return }
-        ready = false; screen.primary.title = "Waiting for computer…"; screen.primary.isLoading = true; screen.primary.isEnabled = false
-        identity.body.string = "Name from pairing code · unverified\n\nConfirm the same emoji on your computer to finish pairing."
+        ready = false
+        screen.show(.pairing(emoji: emoji), name: link.name)
         do {
             let credentials = try await service.confirm()
             try Task.checkCancellation()
@@ -131,8 +297,10 @@ final class AgentPairingViewController: UIViewController {
             // Proof is valid; account creation now loads authenticated node
             // identity immediately, and the home observes subsequent refreshes.
             expiry?.cancel()
-            screen.primary.title = "Loading computer…"
-            try await context.account.addAgentConnection(credentials, name: link.name)
+            // Paired just now: the computer says whether its setup is over
+            // before it opens (`SetupWait`), so it opens on home or on
+            // Continue setup on your computer, with no step between.
+            try await context.account.addAgentConnection(credentials, name: link.name, awaitsSetup: true)
             finished = true
             report { Analytics.shared.directPairingCompleted(start: $0) }
         } catch {
@@ -151,10 +319,7 @@ final class AgentPairingViewController: UIViewController {
         report { Analytics.shared.directPairingFailed(error, start: $0) }
         finished = true; job?.cancel(); expiry?.cancel()
         let service = service; Task { await service.cancel() }
-        screen.primary.isLoading = false; screen.primary.isEnabled = false; screen.primary.title = "Pairing ended"
-        identity.body.string = error is PairingError ? error.localizedDescription : PairingError.unavailable.localizedDescription
-        identity.emoji.string = ""; screen.secondary.title = "Back"
-        view.setNeedsLayout()
+        screen.show(.ended(error is PairingError ? error.localizedDescription : PairingError.unavailable.localizedDescription), name: link.name)
     }
     private func cancel() {
         // "They don't match" once the emoji are up.
@@ -177,4 +342,40 @@ final class AgentPairingViewController: UIViewController {
     }
 }
 
+#endif
+#if canImport(UIKit) && DEBUG
+/// The pairing screen in each of its states, with nothing started, for the
+/// harness's screenshots (`-screen pairing -pairingStage …`): `connecting`,
+/// `asking`, `pairing`, and its endings `failed`, `expired`, `rejected`
+/// and `used`.
+public enum AgentPairingPreview {
+    @MainActor
+    public static func make(context: AppContext, stage: String, name: String = "Kirill’s MacBook Pro") -> UINavigationController {
+        let bundle: [String: Any] = [
+            "v": 1, "a": "127.0.0.1", "p": 1, "n": name,
+            "t": CanonicalBase64URL.encode(Data(repeating: 7, count: 32)),
+            "e": (Date().timeIntervalSince1970 + 86_400) * 1000,
+        ]
+        let json = (try? JSONSerialization.data(withJSONObject: bundle)) ?? Data()
+        // swiftlint:disable:next force_try
+        let link = try! PairingLink(PairingLink.prefix + CanonicalBase64URL.encode(json))
+        let emoji = ["🦊", "🌵", "🚲", "🍋"]
+        let pairing = AgentPairingViewController(context: context, link: link)
+        pairing.previewStage = switch stage {
+        case "asking": .asking(emoji: emoji)
+        case "pairing": .pairing(emoji: emoji)
+        case "failed": .ended(PairingError.unavailable.localizedDescription)
+        case "expired": .ended(PairingError.expired.localizedDescription)
+        case "rejected": .ended(PairingError.rejected.localizedDescription)
+        case "used": .ended(PairingError.used.localizedDescription)
+        default: .connecting
+        }
+        let root = UIViewController()
+        root.view.backgroundColor = UIColor(Palette.groupedBackground)
+        root.title = "Home"
+        let navigation = UINavigationController(rootViewController: root)
+        navigation.pushViewController(pairing, animated: false)
+        return navigation
+    }
+}
 #endif

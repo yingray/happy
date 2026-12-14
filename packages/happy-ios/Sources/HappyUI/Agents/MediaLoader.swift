@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import AVFoundation
+import ImageIO
 import HappyCore
 import os
 import UIKit
@@ -15,7 +16,7 @@ import UniformTypeIdentifiers
 /// while memory allows. A recording streams through `MediaStream`, from
 /// what is here and a range at a time from the computer.
 @MainActor
-final class MediaLoader: NSObject, ChatMediaSource {
+final class MediaLoader: NSObject, ChatMediaSource, ChatMediaSharing {
     private let client: AgentClient
     /// New work's is the daemon's ID once it has made it.
     var agentId: String
@@ -84,7 +85,10 @@ final class MediaLoader: NSObject, ChatMediaSource {
                 case .sentFile(let file): local[Self.sentKey(file.id)] = file
                 case .gallery(let media, _), .tree(let media, _): for one in media { tools[one.key] = one }
                 case .file(let one): tools[one.key] = one
-                case .text, .artifact, .sidebarProposal, .genUI: break
+                case .genUI(let toolCallId, _, let pictures, _):
+                    // A card's pictures are its call's media, read as the chat's own are.
+                    for one in pictures.values.map({ GenUIMessageFiles.media(toolCallId: toolCallId, $0) }) { tools[one.key] = one }
+                case .text, .artifact, .sidebarProposal: break
                 }
             }
         }
@@ -100,7 +104,8 @@ final class MediaLoader: NSObject, ChatMediaSource {
     /// The file's ID in the library: a tool call's media is never another's.
     /// One the person sent is kept there as it went (`deliverMessage`).
     func resourceID(_ media: Media) -> String {
-        media.attachment.map { Media.attachmentResource(agentId: agentId, id: $0) } ?? "tool/\(agentId)/\(media.toolCallId)/\(media.index)"
+        if let blob = media.imageBlob { return "image/\(agentId)/\(media.toolCallId)/\(blob)" }
+        return media.attachment.map { Media.attachmentResource(agentId: agentId, id: $0) } ?? "tool/\(agentId)/\(media.toolCallId)/\(media.index)"
     }
 
     /// Where its bytes come from: the computer's media or attachment
@@ -108,12 +113,10 @@ final class MediaLoader: NSObject, ChatMediaSource {
     func source(_ media: Media) -> MediaSource {
         let client = client
         let agentId = agentId
-        let (toolCallId, index, attachment) = (media.toolCallId, media.index, media.attachment)
         return MediaSource(length: media.item.size.map { Int($0) }) { range in
             do {
                 let bytes = range.lowerBound...(range.upperBound - 1)
-                let response = if let attachment { try await client.attachment(agentId, id: attachment, range: bytes) }
-                    else { try await client.media(agentId, toolCallId: toolCallId, index: index, range: bytes) }
+                let response = try await client.media(agentId, item: media, range: bytes)
                 return try MediaPiece.http(status: response.status, headers: response.headers, body: response.body)
             } catch AgentClientError.status(let status, _, _) where (400..<500).contains(status) && status != 408 && status != 429 {
                 throw MediaError.status(status)
@@ -128,7 +131,8 @@ final class MediaLoader: NSObject, ChatMediaSource {
     /// What reads itself as it shows up, at low priority, a few at a time.
     private func startAutomatic() {
         guard let library else { return }
-        for media in tools.values where !automatic.contains(media.key) {
+        // Registering history must not fetch message images. Visible tiles call picture(_:pixels:).
+        for media in tools.values where media.imageBlob == nil && !automatic.contains(media.key) {
             automatic.insert(media.key)
             guard rules.allows(Self.kind(media), size: media.item.size.map { Int($0) }) else { continue }
             let (id, source) = (resourceID(media), source(media))
@@ -196,9 +200,7 @@ final class MediaLoader: NSObject, ChatMediaSource {
         let id = resourceID(media)
         let source = source(media)
         guard let library else {
-            let read = if let attachment = media.attachment { try? await client.attachment(agentId, id: attachment) }
-                else { try? await client.media(agentId, toolCallId: media.toolCallId, index: media.index) }
-            guard let response = read else { return nil }
+            guard let response = try? await client.media(agentId, item: media) else { return nil }
             return await Task.detached(priority: .userInitiated) { Images.decode(response.body, maxPixels: pixels) }.value
         }
         let allowed = requested.contains(media.key) || rules.allows(.photos, size: media.item.size.map { Int($0) })
@@ -220,7 +222,7 @@ final class MediaLoader: NSObject, ChatMediaSource {
             return UIImage(cgImage: frame.image)
         }
         return await Task.detached(priority: .userInitiated) {
-            (try? Data(contentsOf: file.file, options: .mappedIfSafe)).flatMap { Images.decode($0, maxPixels: pixels) }
+            Images.decode(file.file, maxPixels: pixels)
         }.value
     }
 
@@ -280,6 +282,41 @@ final class MediaLoader: NSObject, ChatMediaSource {
                 return false
             }
         }.value
+    }
+
+    // MARK: Sharing
+
+    /// The whole file behind `key`, for the viewer's and a held tile's
+    /// Share menu: a tool's or an attachment's read into the library and
+    /// linked under its own name, a file still on its way from its copy on
+    /// this phone, a photo the person sent from the bytes they sent.
+    func shareable(_ key: String) async -> URL? {
+        if let file = local[key] { return file.file }
+        let folder = MediaExport.folder()
+        if let media = tools[key] {
+            let url = folder.appendingPathComponent(MediaExport.fileName(media.item.name, mimeType: media.item.mimeType))
+            return await download(media, to: url) ? url : nil
+        }
+        guard let data = sent[key] else { return nil }
+        let name = Strings.picture
+        return await Task.detached(priority: .userInitiated) { () -> URL? in
+            let type = CGImageSourceCreateWithData(data as CFData, nil).flatMap(CGImageSourceGetType).map { $0 as String }
+            let ext = type.flatMap { UTType($0)?.preferredFilenameExtension } ?? "jpg"
+            let url = folder.appendingPathComponent("\(name).\(ext)")
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try data.write(to: url)
+                return url
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    func exportOffered(_ key: String) -> [MediaExportAction]? {
+        if let file = local[key] { return MediaExportAction.offered(mimeType: file.mimeType, name: file.name) }
+        if let media = tools[key] { return MediaExportAction.offered(mimeType: media.item.mimeType, video: media.isVideo, name: media.item.name) }
+        return sent[key] == nil ? nil : MediaExportAction.offered(mimeType: "image/*")
     }
 
     // MARK: Playback

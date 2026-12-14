@@ -44,35 +44,16 @@ class FeedTest {
 
     private class Routes : FeedRoutes {
         @Volatile var capable = true
-        @Volatile var filters = false
-        @Volatile var page = FeedPage(emptyList(), 0, hasMore = false)
-        /** Pages by subjects and `before`, where a test gives them; else [page]. */
-        val pages = java.util.concurrent.ConcurrentHashMap<Pair<Set<String>?, String?>, FeedPage>()
-        val asked = CopyOnWriteArrayList<Pair<Set<String>?, String?>>()
-        val seen = CopyOnWriteArrayList<Pair<FeedSubject, String?>>()
-        val readAll = CopyOnWriteArrayList<String?>()
-        val readAllSubjects = CopyOnWriteArrayList<Set<String>?>()
-        @Volatile var seenAnswer: (FeedSubject) -> Pair<List<FeedItem>, Int> = { emptyList<FeedItem>() to 0 }
-        @Volatile var refuse: Int? = null
+        @Volatile var page = FeedPage(emptyList(), FeedUnread(0), hasMore = false)
+        val asked = CopyOnWriteArrayList<Pair<Boolean, String?>>()
 
-        override suspend fun capabilities() = FeedCapabilities(capable, filters)
-        override suspend fun page(before: String?, limit: Int, subjects: Set<String>?): FeedPage {
-            asked += subjects to before
-            return pages[subjects to before] ?: page
+        override suspend fun capabilities() = FeedCapabilities(capable)
+        override suspend fun page(before: String?, limit: Int, highlights: Boolean): FeedPage {
+            asked += highlights to before
+            return page
         }
-        override suspend fun seen(subject: FeedSubject, through: String?, mutationId: String): Pair<List<FeedItem>, Int> {
-            refuse?.let { throw AgentApiException(it, "invalid_request", "No such subject") }
-            seen += subject to through
-            return seenAnswer(subject)
-        }
-        override suspend fun readAll(through: String?, mutationId: String, subjects: Set<String>?): Int {
-            readAll += through
-            readAllSubjects += subjects
-            return 0
-        }
-        override suspend fun clusters() = emptyList<FeedCluster>()
-        override suspend fun follow(cluster: String, follow: Boolean, mutationId: String) = FeedCluster(cluster, FeedCluster.kindOf(cluster), if (follow) "subscribed" else "muted")
-        override suspend fun peek(cluster: String, limit: Int) = emptyList<FeedItem>()
+        override suspend fun seen(subject: FeedSubject, through: String?, mutationId: String): Pair<List<FeedItem>, FeedUnread> = emptyList<FeedItem>() to FeedUnread(0)
+        override suspend fun readAll(): FeedUnread = FeedUnread(0)
     }
 
     private suspend fun eventually(check: () -> Boolean) {
@@ -139,7 +120,7 @@ class FeedTest {
 
     @Test
     fun aComputerHasAFeedWhereHealthSaysSoAndNoBootstrapDenies(): Unit = runBlocking {
-        val routes = Routes().apply { page = FeedPage(listOf(item("a", "c2"), item("b", "c1", seenAt = 5)), unread = 1, hasMore = false, cursor = "e9") }
+        val routes = Routes().apply { page = FeedPage(listOf(item("a", "c2"), item("b", "c1", seenAt = 5)), FeedUnread(1), hasMore = false, cursor = "e9") }
         val outbox = IntentOutbox(scope, MemoryIntentStorage())
         val feed = library(routes, outbox)
         feed.start()
@@ -147,8 +128,9 @@ class FeedTest {
         feed.connected()
         eventually { feed.state.value.items.size == 2 }
         assertEquals(true, feed.state.value.available)
-        assertEquals(1, feed.state.value.unread)
-        assertEquals(listOf(true, false), feed.state.value.items.map(feed.state.value::isUnread))
+        // Without highlights there is no badge, and nothing is new until Activity is visited.
+        assertEquals(0, feed.state.value.unread)
+        assertEquals(listOf(false, false), feed.state.value.items.map(feed.state.value::isUnread))
 
         // An older daemon's bootstrap carries no `feedUnread`: no feed, and nothing of it kept.
         val old = library(Routes().apply { capable = false }, IntentOutbox(scope, MemoryIntentStorage()))
@@ -157,236 +139,6 @@ class FeedTest {
         old.connected()
         eventually { old.state.value.available == false }
         assertEquals(emptyList<FeedItem>(), old.state.value.items)
-    }
-
-    @Test
-    fun anEntryOpenedReadsSeenAtOnceGoesThroughTheOutboxAndItsAnswerClosesIt(): Unit = runBlocking {
-        val open = item("a", "c2")
-        val routes = Routes().apply {
-            page = FeedPage(listOf(open, item("b", "c1")), unread = 2, hasMore = false)
-            seenAnswer = { listOf(open.copy(version = "2", seenAt = 9)) to 1 }
-        }
-        val outbox = IntentOutbox(scope, MemoryIntentStorage())
-        val feed = library(routes, outbox)
-        feed.start()
-        feed.bootstrap(2, "e1")
-        feed.connected()
-        eventually { feed.state.value.items.size == 2 }
-
-        feed.open(open)
-        eventually { feed.state.value.unread == 1 }
-        assertEquals("seen here before the computer hears", setOf("a"), feed.state.value.seenHere)
-        assertEquals(emptyList<Pair<FeedSubject, String?>>(), routes.seen.toList())
-
-        outbox.setOnline(true)
-        eventually { routes.seen.isNotEmpty() && outbox.pending.value.isEmpty() }
-        assertEquals(listOf(FeedSubject("artifact", "a") to "c2"), routes.seen.toList())
-        eventually { feed.state.value.seenHere.isEmpty() }
-        assertFalse(feed.state.value.isUnread(feed.state.value.items.first { it.id == "a" }))
-        assertEquals(1, feed.state.value.unread)
-
-        // Seen again from its own screen: nothing more to send.
-        feed.seen(FeedSubject("artifact", "a"))
-        delay(100)
-        assertEquals(1, routes.seen.size)
-    }
-
-    @Test
-    fun markAllReadReadsThroughTheNewestEntryShownAndARefusalIsDropped(): Unit = runBlocking {
-        val routes = Routes().apply { page = FeedPage(listOf(item("a", "c3"), item("b", "c2")), unread = 2, hasMore = false) }
-        val outbox = IntentOutbox(scope, MemoryIntentStorage())
-        val feed = library(routes, outbox)
-        feed.start()
-        feed.bootstrap(2, "e1")
-        feed.connected()
-        eventually { feed.state.value.items.size == 2 }
-        feed.readAll()
-        eventually { feed.state.value.unread == 0 }
-        outbox.setOnline(true)
-        eventually { routes.readAll.isNotEmpty() && outbox.pending.value.isEmpty() }
-        assertEquals(listOf<String?>("c3"), routes.readAll.toList())
-        eventually { feed.state.value.items.none { it.open } }
-        assertEquals(listOf(77L, 77L), feed.state.value.items.map { it.seenAt })
-
-        // The computer refusing a seen is final: the intent goes, rather than wait forever.
-        routes.refuse = 400
-        try {
-            feed.deliver(com.slopus.happy.agent.Intent("i1", FeedLibrary.FEED_SEEN, "artifact:x", buildJsonObject { put("type", "artifact"); put("id", "x") }, 1))
-            fail("a 400 is a refusal")
-        } catch (_: IntentRefusal) {
-        }
-        // A daemon without the route has none to refuse: done.
-        routes.refuse = 404
-        feed.deliver(com.slopus.happy.agent.Intent("i2", FeedLibrary.FEED_SEEN, "artifact:x", buildJsonObject { put("type", "artifact"); put("id", "x") }, 1))
-    }
-
-    @Test
-    fun eventsKeepItCurrentAndAnOlderCountNeverReplacesANewerOne(): Unit = runBlocking {
-        val feed = library(Routes(), IntentOutbox(scope, MemoryIntentStorage()))
-        feed.start()
-        feed.bootstrap(0, "e1")
-        feed.connected()
-        eventually { feed.state.value.loaded && !feed.state.value.refreshing }
-        val made = item("a", "c5")
-        feed.receive(AgentEvent("e2", "feed.item.created", buildJsonObject { put("item", made.json()) }))
-        feed.receive(AgentEvent("e5", "feed.unread.updated", buildJsonObject { put("unread", 1) }))
-        feed.receive(AgentEvent("e3", "feed.unread.updated", buildJsonObject { put("unread", 9) }))
-        assertEquals(listOf("a"), feed.state.value.items.map { it.id })
-        assertEquals(1, feed.state.value.unread)
-        feed.receive(AgentEvent("e6", "feed.item.updated", buildJsonObject { put("item", made.copy(version = "2", updates = 4).json()) }))
-        assertEquals(4, feed.state.value.items.single().updates)
-        feed.receive(AgentEvent("e7", "feed.item.removed", buildJsonObject { put("itemId", "a") }))
-        assertEquals(emptyList<FeedItem>(), feed.state.value.items)
-    }
-
-    @Test
-    fun whatWasKeptShowsFirstAndAnEntryRoundTrips(): Unit = runBlocking {
-        val entry = item("a", "c2", actors = listOf(FeedActor(agentId = "ab1"), FeedActor(userId = "u2")), actorCount = 7)
-        assertEquals(entry, FeedItem.parse(entry.json()))
-        val written = CopyOnWriteArrayList<JsonObject>()
-        val first = library(Routes(), IntentOutbox(scope, MemoryIntentStorage()), written = written)
-        first.start()
-        first.bootstrap(1, "e1")
-        first.connected()
-        eventually { first.state.value.loaded && !first.state.value.refreshing }
-        first.receive(AgentEvent("e2", "feed.item.created", buildJsonObject { put("item", entry.json()) }))
-        eventually { written.any { FeedItem.list(it["items"]).isNotEmpty() } }
-
-        val next = library(Routes(), IntentOutbox(scope, MemoryIntentStorage()), kept = written.last())
-        next.start()
-        eventually { next.state.value.loaded }
-        assertEquals(true, next.state.value.available)
-        assertEquals(listOf(entry), next.state.value.items)
-    }
-
-    private val highlightTypes = FeedFilter.Highlights.subjects
-
-    /** Two pages of everything: a task, a Surface and an artifact, then a bot and an artifact. */
-    private fun mixed(routes: Routes) {
-        routes.pages[null to null] = FeedPage(
-            listOf(item("t", "c9", subject = FeedSubject("task", "t1")), item("s", "c8", subject = FeedSubject("surface", "s1")), item("a", "c7")),
-            unread = 5, hasMore = true, cursor = "e9",
-        )
-        routes.pages[null to "c7"] = FeedPage(listOf(item("b", "c6", subject = FeedSubject("bot", "b1")), item("a2", "c5")), unread = 5, hasMore = false)
-    }
-
-    @Test
-    fun highlightsAreFilteredHereWhereTheDaemonDoesntAndTheChoiceIsKept(): Unit = runBlocking {
-        val routes = Routes().apply(::mixed)
-        val written = CopyOnWriteArrayList<JsonObject>()
-        val feed = library(routes, IntentOutbox(scope, MemoryIntentStorage()), written = written)
-        val published = CopyOnWriteArrayList<FeedLibrary.State>()
-        // Observe each publication immediately: a normal collector can conflate
-        // a new filter with old rows away before the assertion sees it.
-        val observation = scope.launch(Dispatchers.Unconfined) { feed.state.collect { published += it } }
-        feed.start()
-        feed.bootstrap(5, "e1")
-        feed.connected()
-        eventually { feed.state.value.items.size == 3 && !feed.state.value.refreshing }
-        feed.show(FeedFilter.Highlights)
-        eventually { feed.state.value.filter == FeedFilter.Highlights }
-        assertEquals(listOf("t", "a"), feed.state.value.items.map { it.id })
-        // Older pages may hold more: the screen pages everything on while its end shows.
-        assertTrue(feed.state.value.hasMore)
-        feed.loadMore()
-        eventually { !feed.state.value.hasMore && !feed.state.value.loadingMore }
-        assertEquals(listOf("t", "a", "a2"), feed.state.value.items.map { it.id })
-        assertTrue("a daemon that doesn't filter is never asked to", routes.asked.all { it.first == null })
-        // The whole count stays the person's, whatever is shown.
-        assertEquals(5, feed.state.value.unread)
-
-        // Kept for the connection: the next start opens on Highlights, from what was kept.
-        eventually { written.lastOrNull()?.get("filter")?.toString() == "\"highlights\"" }
-        val next = library(Routes(), IntentOutbox(scope, MemoryIntentStorage()), kept = written.last())
-        next.start()
-        eventually { next.state.value.loaded }
-        assertEquals(FeedFilter.Highlights, next.state.value.filter)
-        assertEquals(listOf("t", "a", "a2"), next.state.value.items.map { it.id })
-
-        // Back to All: everything held, and the choice kept as the default again.
-        feed.show(FeedFilter.All)
-        eventually { feed.state.value.filter == FeedFilter.All }
-        assertEquals(listOf("t", "s", "a", "b", "a2"), feed.state.value.items.map { it.id })
-        eventually { written.last()["filter"] == null }
-        observation.cancel()
-        assertTrue("every published filter has its own rows", published.all { snapshot -> snapshot.items.all(snapshot.filter::admits) })
-    }
-
-    @Test
-    fun whereTheDaemonFiltersHighlightsAreAListOfTheirOwn(): Unit = runBlocking {
-        val routes = Routes().apply {
-            filters = true
-            mixed(this)
-            // Deeper than everything's first page: only the daemon's filter finds it at once.
-            pages[highlightTypes to null] = FeedPage(listOf(item("t", "c9", subject = FeedSubject("task", "t1")), item("a", "c7"), item("a3", "c2")), unread = 5, hasMore = true)
-            pages[highlightTypes to "c2"] = FeedPage(listOf(item("a4", "c1")), unread = 5, hasMore = false)
-        }
-        val feed = library(routes, IntentOutbox(scope, MemoryIntentStorage()))
-        feed.start()
-        feed.bootstrap(5, "e1")
-        feed.connected()
-        eventually { feed.state.value.items.size == 3 && !feed.state.value.refreshing }
-        feed.show(FeedFilter.Highlights)
-        eventually { feed.state.value.items.map { it.id } == listOf("t", "a", "a3") }
-        assertEquals(highlightTypes to null, routes.asked.last())
-        assertTrue(feed.state.value.hasMore)
-        feed.loadMore()
-        eventually { feed.state.value.items.size == 4 && !feed.state.value.loadingMore }
-        assertEquals(highlightTypes to "c2", routes.asked.last())
-        assertFalse(feed.state.value.hasMore)
-
-        // Live entries outside the filter stay out of it, and show under All.
-        feed.receive(AgentEvent("e2", "feed.item.created", buildJsonObject { put("item", item("s2", "d1", subject = FeedSubject("surface", "s9")).json()) }))
-        feed.receive(AgentEvent("e3", "feed.item.created", buildJsonObject { put("item", item("a5", "d2").json()) }))
-        assertEquals(listOf("a5", "t", "a", "a3", "a4"), feed.state.value.items.map { it.id })
-        feed.show(FeedFilter.All)
-        eventually { feed.state.value.filter == FeedFilter.All }
-        assertEquals(listOf("a5", "s2", "t", "s", "a"), feed.state.value.items.map { it.id })
-    }
-
-    @Test
-    fun markAllReadInHighlightsClosesOnlyThem(): Unit = runBlocking {
-        val routes = Routes().apply {
-            filters = true
-            page = FeedPage(listOf(item("t", "c9", subject = FeedSubject("task", "t1")), item("s", "c8", subject = FeedSubject("surface", "s1")), item("a", "c7")), unread = 3, hasMore = false)
-            pages[highlightTypes to null] = FeedPage(listOf(item("t", "c9", subject = FeedSubject("task", "t1")), item("a", "c7")), unread = 3, hasMore = false)
-        }
-        val outbox = IntentOutbox(scope, MemoryIntentStorage())
-        val feed = library(routes, outbox)
-        feed.start()
-        feed.bootstrap(3, "e1")
-        feed.connected()
-        eventually { feed.state.value.items.size == 3 && !feed.state.value.refreshing }
-        feed.show(FeedFilter.Highlights)
-        eventually { feed.state.value.filter == FeedFilter.Highlights && !feed.state.value.refreshing }
-        feed.readAll()
-        // Seen here at once, the Surface's entry still open.
-        eventually { feed.state.value.unread == 1 }
-        assertEquals(setOf("t", "a"), feed.state.value.seenHere)
-        outbox.setOnline(true)
-        eventually { routes.readAll.isNotEmpty() && outbox.pending.value.isEmpty() }
-        assertEquals(listOf<String?>("c9"), routes.readAll.toList())
-        assertEquals(listOf(highlightTypes), routes.readAllSubjects.toList())
-        feed.show(FeedFilter.All)
-        eventually { feed.state.value.filter == FeedFilter.All }
-        assertEquals(listOf("s"), feed.state.value.items.filter { it.open }.map { it.id })
-
-        // A daemon without the filter would close everything: each unread highlight is seen on its own.
-        val old = Routes().apply { page = routes.page }
-        val oldOutbox = IntentOutbox(scope, MemoryIntentStorage())
-        val older = library(old, oldOutbox)
-        older.start()
-        older.bootstrap(3, "e1")
-        older.connected()
-        eventually { older.state.value.items.size == 3 && !older.state.value.refreshing }
-        older.show(FeedFilter.Highlights)
-        eventually { older.state.value.filter == FeedFilter.Highlights }
-        older.readAll()
-        eventually { older.state.value.unread == 1 }
-        oldOutbox.setOnline(true)
-        eventually { old.seen.size == 2 && oldOutbox.pending.value.isEmpty() }
-        assertEquals(setOf(FeedSubject("task", "t1") to "c9", FeedSubject("artifact", "a") to "c7"), old.seen.toSet())
-        assertEquals(emptyList<String?>(), old.readAll.toList())
     }
 
     @Test
@@ -464,15 +216,19 @@ class FeedTest {
         val items = listOf(
             item("e1", "c6", subject = FeedSubject("bot", "b1"), actors = listOf(FeedActor(agentId = "ab1"), FeedActor(userId = "u2"), FeedActor(agentId = "zz"), FeedActor(userId = "u3")), actorCount = 5),
             item("e2", "c5", subject = FeedSubject("task", "t1")),
-            item("e3", "c4", subject = FeedSubject("surface", "s1")).copy(latest = FeedLatest("todo.created", todoId = "td1")),
+            item("e3", "c4", subject = FeedSubject("artifact", "l1")).copy(latest = FeedLatest("todo.created", todoId = "td1")),
             item("e4", "c3", subject = FeedSubject("artifact", "a1")),
             item("e5", "c2", subject = FeedSubject("artifact", "a2")),
             item("e6", "c1", subject = FeedSubject("surface", "gone")),
             item("e7", "c0", subject = FeedSubject("artifact", "dead")),
         )
         val found = FeedLookups.Found(
-            artifacts = mapOf("a1" to FeedLookups.Artifact("Plan", "markdown", 3, deleted = false), "dead" to FeedLookups.Artifact("Old", "html", 1, deleted = true)),
-            todos = mapOf(FeedLookups.todoKey("s1", "td1") to "Buy milk"),
+            artifacts = mapOf(
+                "a1" to FeedLookups.Artifact("Plan", "markdown", 3, deleted = false),
+                "dead" to FeedLookups.Artifact("Old", "html", 1, deleted = true),
+                "l1" to FeedLookups.Artifact("Groceries", "todo", 1, deleted = false),
+            ),
+            todos = mapOf(FeedLookups.todoKey("l1", "td1") to "Buy milk"),
         )
         val rows = FeedRows.make(items, { it.id != "e2" }, synced, found, personSeed = "conn")
         assertEquals(listOf("e1", "e2", "e3", "e4", "e7"), rows.map { it.id })
@@ -488,8 +244,9 @@ class FeedTest {
         assertEquals(FeedFace.Mark("zz", round = false), bot.actors[2])
         assertFalse(byId.getValue("e2").unread)
         assertEquals("Buy milk", byId.getValue("e3").detail)
-        assertEquals(FeedFace.Tile(FeedSubjectKind.TodoList), byId.getValue("e3").face)
-        assertEquals(FeedTarget.Surface("s1", "todo", "Groceries"), byId.getValue("e3").target)
+        // A todo list is an artifact: its new todo's words are its line, its tile a todo list's, and it opens as an artifact.
+        assertEquals(FeedFace.Tile(FeedSubjectKind.TodoList, "todo"), byId.getValue("e3").face)
+        assertEquals("Groceries", (byId.getValue("e3").target as FeedTarget.Artifact).ref.title)
         assertEquals(3, (byId.getValue("e4").target as FeedTarget.Artifact).ref.version)
         assertNull("a deleted artifact shows and opens nothing", byId.getValue("e7").target)
     }
@@ -530,9 +287,9 @@ class FeedTest {
     }
 
     @Test
-    fun homesFeedRowSitsUnderArtifactsWhileTheComputerKeepsAFeed() {
+    fun homesFeedRowLeadsThePlacesWhileTheComputerKeepsAFeed() {
         val with = AgentFeed.derive(synced, feedUnread = 4).rows.map { it.key }
-        assertEquals(listOf("section-places", "artifacts", "feed"), with.take(3))
+        assertEquals(listOf("section-places", "feed", "artifacts"), with.take(3))
         assertEquals(AgentFeedRow.Feed(4), AgentFeed.derive(synced, feedUnread = 4).rows.first { it is AgentFeedRow.Feed })
         assertTrue(AgentFeed.derive(synced).rows.none { it is AgentFeedRow.Feed })
     }

@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.slopus.happy.auth.InvalidLinkException
 import com.slopus.happy.ui.PHONE
 import com.slopus.happy.ui.components.PromptTags
 import com.slopus.happy.ui.setHappyContent
@@ -144,6 +145,59 @@ class ConnectFlowTest {
         rule.onNodeWithText("Error").assertDoesNotExist()
     }
 
+    /**
+     * Every scanner there is, signed in or out (Settings' terminal scan and
+     * Link New Device on a Happy CLI account, and Add), scanned and pasted:
+     * the link page's pairing code pairs as the raw one it wraps, and Happy
+     * Cloud's desktop sign-in opens its own screen, the code held in memory.
+     * Neither is ever approved as this scanner's own code.
+     */
+    @Test
+    fun everyScannerSendsTheLinkPagesCodesToTheirOwnFlows() {
+        val paired = CopyOnWriteArrayList<String>()
+        val flows = mutableListOf<Pair<String, ConnectFlow>>()
+        rule.setHappyContent {
+            CompositionLocalProvider(LocalQrScanner provides scanner, LocalAgentPairing provides { code, _ -> paired += code }) {
+                flows.clear()
+                flows += "terminal" to rememberTerminalConnect(approve = { url -> approved += url })
+                flows += "account" to rememberAccountLink(approve = { url -> approved += url })
+                flows += "add" to rememberAddConnect(approve = { url -> approved += url })
+            }
+        }
+        val raw = com.slopus.happy.connection.pairingCode()
+        val wrapped = raw.replace(com.slopus.happy.connection.PairingLink.PREFIX, com.slopus.happy.connection.PairingLink.WEB_PREFIX)
+        val signIn = com.slopus.happy.ui.connection.phoneLink
+        for ((name, flow) in flows.toList()) for (pasted in listOf(false, true)) {
+            fun read(code: String) {
+                if (pasted) rule.runOnIdle { flow.connectWithUrl(code) } else {
+                    scanner.results += ScanResult.Scanned(code)
+                    rule.runOnIdle { flow.scan() }
+                }
+            }
+            paired.clear()
+            read(wrapped)
+            rule.waitUntil { paired.isNotEmpty() }
+            assertEquals("$name pasted=$pasted", listOf(raw), paired)
+            read(raw)
+            rule.waitUntil { paired.size == 2 }
+            assertEquals(listOf(raw, raw), paired)
+
+            read(signIn)
+            rule.waitUntil { DeepLinks.pending.value != null }
+            val pending = DeepLinks.pending.value as DeepLink.PhoneSignIn
+            assertEquals(com.slopus.happy.connection.PhoneCode.parse(signIn)?.value, pending.code?.value)
+            assertTrue(DeepLinks.consume(pending))
+            // Not a sign-in code after all: its own screen says so, with no code to ask about.
+            read("$signIn=")
+            rule.waitUntil { DeepLinks.pending.value != null }
+            val broken = DeepLinks.pending.value as DeepLink.PhoneSignIn
+            assertEquals(null, broken.code)
+            assertTrue(DeepLinks.consume(broken))
+        }
+        assertTrue(approved.isEmpty())
+        rule.onNodeWithText("Error").assertDoesNotExist()
+    }
+
     @Test
     fun aPastedLinkWithoutThePrefixIsInvalid() {
         setTerminal()
@@ -169,6 +223,27 @@ class ConnectFlowTest {
         rule.runOnIdle { flow.connectWithUrl(terminalUrl) }
         rule.onNodeWithText("Failed to connect terminal").assertExists()
         assertEquals(0, successes)
+    }
+
+    /** A terminal code whose key isn't one says the link is invalid, not that connecting failed. */
+    @Test
+    fun aTerminalCodeWithoutAKeyIsAnInvalidLink() {
+        failWith = InvalidLinkException("Not a terminal link")
+        setTerminal()
+        rule.runOnIdle { flow.connectWithUrl(terminalUrl) }
+        rule.onNodeWithText("Invalid authentication URL").assertExists()
+        rule.onNodeWithText("Failed to connect terminal").assertDoesNotExist()
+        assertEquals(0, successes)
+    }
+
+    /** Add says so too, for the code it would have made an account for. */
+    @Test
+    fun addSaysATerminalCodeWithoutAKeyIsAnInvalidLink() {
+        failWith = InvalidLinkException("Not a terminal link")
+        setStart()
+        rule.runOnIdle { flow.connectWithUrl(terminalUrl) }
+        rule.onNodeWithText("Invalid authentication URL").assertExists()
+        rule.onNodeWithText("Failed to connect terminal").assertDoesNotExist()
     }
 
     @Test
@@ -255,7 +330,7 @@ class ConnectFlowTest {
         }
     }
 
-    /** Add's scanner offers the other ways in under its ⋮ (iOS's AccountAdding.otherWays), and each goes where it says. */
+    /** Add's scanner explains where its code is, offers the other ways in under its ⋮ (iOS's AccountAdding.otherWays), and each goes where it says. */
     @Test
     fun addsScannerOffersTheOtherWaysIn() {
         setStart()
@@ -263,7 +338,7 @@ class ConnectFlowTest {
         rule.runOnIdle { flow.scan() }
         rule.waitUntil { ways.isNotEmpty() }
         assertEquals(
-            ScanRequest(listOf(ScannerWay.EnterLink, ScannerWay.Restore, ScannerWay.Server, ScannerWay.Help), "happy.example.com"),
+            ScanRequest(listOf(ScannerWay.EnterLink, ScannerWay.Restore, ScannerWay.Server, ScannerWay.Help), "happy.example.com", explains = true),
             scanner.lastRequest,
         )
         scanner.results += ScanResult.Chose(ScannerWay.Server)

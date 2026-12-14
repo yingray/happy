@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="billing_title">Billing</string>
+    <string name="billing_reading">Reading payments…</string>
+    <string name="billing_refused">You don\'t have permission to manage billing here.</string>
+    <string name="billing_credit">Credit</string>
+    <string name="billing_balance">Balance</string>
+    <string name="billing_no_credit">No credit yet</string>
+    <string name="billing_available">%1$s available</string>
+    <string name="billing_available_held">%1$s available · %2$s held for work under way</string>
+    <string name="billing_pending">%1$s on its way from Stripe</string>
+    <string name="billing_cap">Monthly spending cap</string>
+    <string name="billing_cap_row">Cap</string>
+    <string name="billing_no_cap">No cap</string>
+    <string name="billing_cap_spent">%1$s of %2$s spent this month</string>
+    <string name="billing_spent">%1$s spent this month</string>
+    <string name="billing_activity">Activity</string>
+    <string name="billing_nothing_yet">Nothing yet</string>
+    <string name="billing_nothing_yet_detail">Top-ups and what agents spend appear here.</string>
+    <string name="billing_show_older">Show older</string>
+    <string name="billing_balance_after">Balance %1$s</string>
+    <string name="billing_entry_top_up">Top-up</string>
+    <string name="billing_entry_charge">Agent work</string>
+    <string name="billing_entry_refund">Refund</string>
+    <string name="billing_entry_adjustment">Adjustment</string>
+    <string name="billing_entry_other">Ledger entry</string>
+    <string name="billing_actor_operator">Operator</string>
+    <string name="billing_actor_agent">An agent</string>
+    <string name="billing_actor_member">A member</string>
+    <string name="billing_actor_stripe" translatable="false">Stripe</string>
+</resources>

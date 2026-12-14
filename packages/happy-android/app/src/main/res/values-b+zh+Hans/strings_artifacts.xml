@@ -45,7 +45,6 @@
     <string name="artifact_list_previous_7_days">前 7 天</string>
     <string name="artifact_list_previous_30_days">前 30 天</string>
     <string name="artifact_kind_live">实时页面</string>
-    <string name="artifact_kind_markdown">文档</string>
     <string name="artifact_kind_html">网页</string>
     <string name="artifact_kind_image">图片</string>
     <string name="artifact_kind_image_series">图片组</string>
@@ -87,8 +86,8 @@
     <string name="feed_following">关注</string>
     <string name="feed_all">全部</string>
     <string name="feed_highlights">精选</string>
-    <string name="feed_highlights_empty_title">还没有精选</string>
-    <string name="feed_highlights_empty">制品和新任务会显示在这里。</string>
+    <string name="feed_highlights_empty_title">还没有精选内容</string>
+    <string name="feed_highlights_empty">精选是你参与的任务中带图片或摘要的制品。切换到“全部”可查看团队的所有动态。</string>
     <string name="feed_show_more">显示更多</string>
     <string name="feed_mark_all_read">全部标为已读</string>
     <string name="feed_empty">还没有任何动态。新的任务、机器人、文档、待办清单和制品会显示在这里，连同它们的每一次更改。</string>
@@ -102,7 +101,7 @@
     <string name="feed_clusters_unavailable">无法加载。请检查你的电脑是否开机。</string>
     <string name="feed_unread_mark">未读</string>
     <string name="feed_everything">全部</string>
-    <string name="feed_team">团队</string>
+    <string name="feed_team">服务器</string>
     <string name="feed_follow">关注%1$s</string>
     <string name="feed_mute">静音%1$s</string>
     <string name="feed_muted">已静音</string>
@@ -131,4 +130,19 @@
     <plurals name="feed_updates">
         <item quantity="other">%1$d 次更新</item>
     </plurals>
+
+    <string name="artifact_new">新建</string>
+    <string name="artifact_new_document">新建文档</string>
+    <string name="artifact_new_todo">新建待办清单</string>
+    <string name="artifact_new_calendar">新建日历</string>
+    <string name="artifact_name">名称</string>
+    <string name="artifact_create_failed">无法创建。</string>
+    <string name="artifact_rename_failed">无法重命名。</string>
+    <string name="artifact_picture_choose">选择图片…</string>
+    <string name="artifact_picture_change">更换图片…</string>
+    <string name="artifact_picture_remove">移除图片</string>
+    <string name="artifact_picture_failed">无法更改图片。</string>
+    <string name="feed_team_view">团队</string>
+    <string name="feed_team_empty_title">团队暂无动态</string>
+    <string name="feed_team_empty">此服务器上其他人发起的任务会显示在这里。</string>
 </resources>

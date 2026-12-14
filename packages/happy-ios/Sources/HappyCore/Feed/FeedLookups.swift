@@ -7,13 +7,14 @@ public protocol FeedLookupRoutes: Sendable {
     func agent(_ agentId: String) async throws -> AgentWire.Agent
     func teamUsers(_ ids: [String]) async throws -> [TeamUser]
     func artifact(_ artifactId: String) async throws -> JSONValue
-    func todo(_ surfaceId: String, _ todoId: String) async throws -> TodoItem
+    func todo(_ artifactId: String, _ todoId: String) async throws -> TodoItem
     /// `GET /v0/projects/:id` (`kind` "project") or `/v0/workspaces/:id`.
     func place(_ kind: String, _ id: String) async throws -> JSONValue
 }
 
 extension AgentClient: FeedLookupRoutes {
     public func place(_ kind: String, _ id: String) async throws -> JSONValue {
+        guard !workspaceless else { throw AgentClientError.noWorkspaces }
         let answer = try await decode(JSONValue.self, "GET", "/v0/\(kind == "project" ? "projects" : "workspaces")/\(Self.escape(id))")
         guard let object = answer[kind] else { throw AgentClientError.invalidResponse }
         return object
@@ -127,6 +128,8 @@ public actor FeedLookups {
     private var again = Wanted()
     /// Answered as not there, on this connection.
     private var missing = Wanted()
+    /// Being read now: a `want` meanwhile doesn't ask for it again.
+    private var asking = Wanted()
     private var live = false
     private var started = false
     private var reading: Task<Void, Never>?
@@ -206,6 +209,7 @@ public actor FeedLookups {
         var next = wanted
         next.subtract(found.held)
         next.subtract(missing)
+        next.subtract(asking)
         queue = next
         read()
     }
@@ -236,7 +240,7 @@ public actor FeedLookups {
             if let id = payload["userId"]?.stringValue, found.people[id] != nil { again.people.insert(id) }
         case "todo.created":
             if let todo = payload["todo"].flatMap(TodoItem.init(json:)) {
-                let key = FeedDirectory.todoKey(todo.surfaceId, todo.id)
+                let key = FeedDirectory.todoKey(todo.artifactId, todo.id)
                 // One named before its event came: here now.
                 if found.todos[key] != nil || queue.todos.contains(key) || missing.todos.contains(key) {
                     missing.todos.remove(key)
@@ -245,9 +249,9 @@ public actor FeedLookups {
                 }
             }
         case "todo.updated":
-            if let surfaceId = payload["surfaceId"]?.stringValue, let todoId = payload["todoId"]?.stringValue,
-               found.todos[FeedDirectory.todoKey(surfaceId, todoId)] != nil {
-                again.todos.insert(FeedDirectory.todoKey(surfaceId, todoId))
+            if let artifactId = payload["artifactId"]?.stringValue, let todoId = payload["todoId"]?.stringValue,
+               found.todos[FeedDirectory.todoKey(artifactId, todoId)] != nil {
+                again.todos.insert(FeedDirectory.todoKey(artifactId, todoId))
             }
         case "project.updated", "workspace.updated":
             let kind = type == "project.updated" ? "project" : "workspace"
@@ -284,12 +288,13 @@ public actor FeedLookups {
     }
 
     private func drain() async {
-        defer { reading = nil }
+        defer { reading = nil; asking = Wanted() }
         while live, !Task.isCancelled, !(queue.isEmpty && again.isEmpty) {
             var batch = queue
             batch.formUnion(again)
             queue = Wanted()
             again = Wanted()
+            asking = batch
             // What this pass read, laid over what is held once it is done,
             // so an event taken in meanwhile stands.
             var next = Found()
@@ -348,6 +353,7 @@ public actor FeedLookups {
                 again.formUnion(batch)
                 return
             }
+            asking = Wanted()
             missing.formUnion(gone)
             // Away: asked again when the stream comes back.
             missing.formUnion(failed)

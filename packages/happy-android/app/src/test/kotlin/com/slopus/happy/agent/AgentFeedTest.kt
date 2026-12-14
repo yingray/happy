@@ -31,6 +31,75 @@ class AgentFeedTest {
         }
     }
 
+    /**
+     * Happy Cloud's counts (`GET /v0/tasks/repositories`, desktop's taskRepositories.ts): a task's
+     * row sums every checkout in its tree, a subtask's only its own agent's; a failed checkout or one
+     * without changes counts nothing, and nothing shows while both sums are 0.
+     */
+    @Test
+    fun cloudCountsSumATasksCheckoutsAndASubtasksOwn() {
+        val snapshot = Wire.bootstrap(
+            tasks = listOf(
+                Wire.task("task", "Task", Wire.agent("parent", subtasks = listOf(
+                    Wire.agent("child", subtask = true, parent = "parent"),
+                    Wire.agent("idle", subtask = true, parent = "parent"),
+                ))),
+                Wire.task("clean", "Clean", Wire.agent("tidy")),
+            ),
+            memberships = listOf(Wire.membership("task", "1"), Wire.membership("clean", "2")),
+        )
+        val changes = TaskLineChanges.parse(AgentClient.json.parseToJsonElement("""{"tasks":[
+            {"taskId":"task","agentId":"parent","repositories":[
+                {"repositoryId":"r1","name":"happy","path":"slopus/happy","host":"github.com","avatar":null,"avatarUrl":null,"checkouts":[
+                    {"checkoutId":"c1","agentId":"parent","folder":"happy","branch":"happy/a","status":"ready","scoped":true,"computer":{"id":"cmp_1","name":"joy"},"changes":{"changedFiles":3,"insertions":10,"deletions":2,"comparison":"ready"}},
+                    {"checkoutId":"c2","agentId":"child","folder":"happy-2","branch":"happy/b","status":"ready","scoped":true,"computer":null,"changes":{"changedFiles":1,"insertions":5,"deletions":1,"comparison":"ready"}},
+                    {"checkoutId":"c3","agentId":"child","folder":"happy-3","branch":"happy/c","status":"failed","scoped":true,"computer":null,"changes":{"changedFiles":9,"insertions":100,"deletions":100,"comparison":"ready"}},
+                    {"checkoutId":"c4","agentId":"idle","folder":"happy-4","branch":"happy/d","status":"pending","scoped":true,"computer":null,"changes":null}
+                ]},
+                {"repositoryId":"r2","name":"cluster","path":"slopus/cluster","host":"github.com","checkouts":[
+                    {"checkoutId":"c5","agentId":"child","folder":"cluster","branch":"happy/e","status":"ready","scoped":false,"computer":null,"changes":{"changedFiles":1,"insertions":1,"deletions":0,"comparison":"ready"}}
+                ]}
+            ]},
+            {"taskId":"clean","agentId":"tidy","repositories":[{"repositoryId":"r1","checkouts":[
+                {"checkoutId":"c6","agentId":"tidy","status":"ready","changes":{"changedFiles":0,"insertions":0,"deletions":0,"comparison":"ready"}}
+            ]}]}
+        ]}""") as JsonObject)
+        val rows = AgentFeed.derive(catalog(snapshot), taskChanges = changes).conversations.associateBy { it.agentId }
+        assertEquals(WorkspaceLineChanges("ready", 16, 3, true, 0.0), rows.getValue("parent").lineChanges)
+        assertEquals(WorkspaceLineChanges("ready", 6, 1, true, 0.0), rows.getValue("child").lineChanges)
+        assertEquals(null, rows.getValue("idle").lineChanges)
+        assertEquals(null, rows.getValue("tidy").lineChanges)
+        // Off Happy Cloud nothing is read, and the workspace counts stand.
+        assertTrue(AgentFeed.derive(catalog(snapshot)).conversations.all { it.lineChanges == null })
+    }
+
+    /**
+     * Happy Cloud's bootstrap since it dropped workspaces (hc-api 879dff0ad): no `workspaces`, no
+     * agent `workspaceId`, each agent its `rootAgentId`. A bot's or task's rows are its own id
+     * (desktop's `workspaceless`), its subtasks' too; an agent whose bot or task isn't here yet its root agent's.
+     */
+    @Test
+    fun aBootstrapWithoutWorkspacesListsBotsAndTasksByTheirOwnIds() {
+        val bootstrap = AgentClient.json.decodeFromString(WireDesktopBootstrap.serializer(), CloudWire.BOOTSTRAP)
+        assertTrue(bootstrap.workspaces.isEmpty())
+        val catalog = AgentCatalog().withBootstrap(bootstrap)
+        val feed = AgentFeed.derive(catalog)
+        val rows = feed.conversations.associateBy { it.agentId }
+        assertEquals(mapOf("ab" to "bot_cloud", "as1" to "bot_cloud", "at" to "task_cloud"), rows.mapValues { it.value.workspaceId })
+        assertEquals("Scout", rows.getValue("ab").title)
+        assertEquals("Ship", rows.getValue("at").title)
+        assertEquals("ab", rows.getValue("as1").parentId)
+        assertTrue(rows.values.all { it.lineChanges == null })
+        assertEquals("bot_cloud", catalog.agent("as1")?.workspaceId)
+        // Its bot not read yet: the root agent's id stands in.
+        val orphan = catalog.withAgent(CloudWire.agentObject("ax", "rx"))
+        assertEquals("rx", orphan.agent("ax")?.workspaceId)
+        // Files are its root agent's, on the computer it is on; a sandbox has none to read.
+        assertEquals(WorkspaceFiles.At.Agent("ab", "cmp_1"), catalog.cloudFilesAt("bot_cloud"))
+        assertEquals(WorkspaceFiles.At.Agent("ab", "cmp_1"), catalog.cloudFilesAt("as1"))
+        assertEquals(null, catalog.cloudFilesAt("task_cloud"))
+    }
+
     private fun catalog(bootstrap: kotlinx.serialization.json.JsonObject) =
         AgentCatalog().withBootstrap(AgentClient.json.decodeFromJsonElement(WireDesktopBootstrap.serializer(), bootstrap))
 
@@ -56,7 +125,7 @@ class AgentFeedTest {
         val feed = AgentFeed.derive(catalog(sample))
         assertEquals(
             listOf(
-                "section-places", "artifacts", "todos",
+                "section-places", "artifacts",
                 "section-bots", "agent-ab1", "agent-as1", "agent-as2", "agent-ab2",
                 "section-tasks", "agent-at2", "agent-at1",
                 "section-projects", "folder-p1", "agent-ap1", "folder-w1", "agent-aw1",
@@ -79,16 +148,22 @@ class AgentFeedTest {
 
     @Test
     fun aConnectionWithPluginsListsThemUnderArtifacts() {
-        val places = { plugins: Boolean -> AgentFeed.derive(catalog(sample), plugins = plugins).rows.map { it.key }.take(4) }
-        assertEquals(listOf("section-places", "artifacts", "plugins", "todos"), places(true))
-        assertEquals(listOf("section-places", "artifacts", "todos", "section-bots"), places(false))
+        val places = { plugins: Boolean -> AgentFeed.derive(catalog(sample), plugins = plugins).rows.map { it.key }.take(3) }
+        assertEquals(listOf("section-places", "artifacts", "plugins"), places(true))
+        assertEquals(listOf("section-places", "artifacts", "section-bots"), places(false))
+    }
+
+    @Test
+    fun thePlacesComeInTheDrawersOrder() {
+        val keys = AgentFeed.derive(catalog(sample), feedUnread = 2, plugins = true, pipelines = true).rows.map { it.key }.take(5)
+        assertEquals(listOf("section-places", "feed", "artifacts", "plugins", "pipelines"), keys)
     }
 
     @Test
     fun aServerWithPipelinesListsThemUnderPlugins() {
-        val places = { plugins: Boolean, pipelines: Boolean -> AgentFeed.derive(catalog(sample), plugins = plugins, pipelines = pipelines).rows.map { it.key }.take(5) }
-        assertEquals(listOf("section-places", "artifacts", "plugins", "pipelines", "todos"), places(true, true))
-        assertEquals(listOf("section-places", "artifacts", "pipelines", "todos", "section-bots"), places(false, true))
+        val places = { plugins: Boolean, pipelines: Boolean -> AgentFeed.derive(catalog(sample), plugins = plugins, pipelines = pipelines).rows.map { it.key }.take(4) }
+        assertEquals(listOf("section-places", "artifacts", "plugins", "pipelines"), places(true, true))
+        assertEquals(listOf("section-places", "artifacts", "pipelines", "section-bots"), places(false, true))
     }
 
     @Test
@@ -101,7 +176,7 @@ class AgentFeedTest {
         val hidden = catalog(sample.with("userSettings", kotlinx.serialization.json.JsonArray(listOf(Wire.projectsHidden(true, "v2")))))
         assertTrue(hidden.projectsHidden)
         assertEquals(
-            listOf("section-places", "artifacts", "todos", "section-bots", "agent-ab1", "agent-as1", "agent-as2", "agent-ab2", "section-tasks", "agent-at2", "agent-at1"),
+            listOf("section-places", "artifacts", "section-bots", "agent-ab1", "agent-as1", "agent-as2", "agent-ab2", "section-tasks", "agent-at2", "agent-at1"),
             keys(hidden),
         )
 
@@ -316,43 +391,21 @@ class AgentFeedTest {
         val empty = AgentFeed.derive(catalog(Wire.bootstrap()))
         assertTrue(empty.loaded)
         // The fixed Places rows remain even before anything is created.
-        assertEquals(listOf("section-places", "artifacts", "todos"), empty.rows.map { it.key })
+        assertEquals(listOf("section-places", "artifacts"), empty.rows.map { it.key })
     }
 
+    /** Desktop c17b54ce: the first group is Activity and Artifacts; a Surface the person joined is no row. */
     @Test
-    fun theSurfacesThePersonJoinedFollowArtifactsInTheirOrder() {
+    fun theSurfacesThePersonJoinedAreNoRows() {
         val bootstrap = Wire.bootstrap(
             surfaces = listOf(
-                Wire.surface("s1", "Groceries", "todo", mapOf("u2" to "0", Wire.USER to "3")),
-                Wire.surface("s2", "Launch plan", "document", mapOf(Wire.USER to "1")),
-                Wire.surface("s3", "Week", "calendar", mapOf(Wire.USER to "2")),
-                Wire.surface("s4", "Not mine", "todo", mapOf("u2" to "1")),
-                Wire.surface("s5", "Old", "todo", archived = true),
+                Wire.surface("s1", "Ops", "system_monitor", mapOf(Wire.USER to "1")),
+                Wire.surface("s2", "Company Drive", "vault", mapOf(Wire.USER to "2")),
             ),
             bots = listOf(Wire.bot("b1", "Happy", Wire.agent("ab1"))),
         )
-        val rows = AgentFeed.derive(catalog(bootstrap)).rows
-        assertEquals(
-            listOf("section-places", "artifacts", "todos", "surface-s2", "surface-s3", "surface-s1", "section-bots", "agent-ab1"),
-            rows.map { it.key },
-        )
-        assertEquals(AgentFeedRow.Surface("s3", "Week", "calendar"), rows[4])
-    }
-
-    @Test
-    fun aComputerWithNoAccountListsItsOnePersonsSurfaces() {
-        fun local(id: String, name: String, orderKey: String) = buildJsonObject {
-            put("id", id); put("name", name); put("type", "todo"); put("status", "active"); put("archivedAt", JsonNull)
-            put("members", JsonArray(listOf(buildJsonObject { put("userId", JsonNull); put("orderKey", orderKey) })))
-        }
-        val bootstrap = JsonObject(
-            Wire.bootstrap(surfaces = listOf(local("s1", "Groceries", "2"), local("s2", "Launch", "1"))) +
-                ("profile" to buildJsonObject { put("userId", JsonNull) }),
-        )
-        assertEquals(
-            listOf("section-places", "artifacts", "todos", "surface-s2", "surface-s1"),
-            AgentFeed.derive(catalog(bootstrap)).rows.map { it.key },
-        )
+        val feed = AgentFeed.derive(catalog(bootstrap))
+        assertEquals(listOf("section-places", "artifacts", "section-bots", "agent-ab1"), feed.rows.map { it.key })
     }
 
     @Test

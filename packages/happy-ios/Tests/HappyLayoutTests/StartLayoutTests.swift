@@ -40,7 +40,7 @@ final class StartLayoutTests: XCTestCase {
         XCTAssertEqual(layout.cloud.maxY, 852 - 34 - 24)
         XCTAssertEqual(layout.bottomPadding, 92)
         XCTAssertEqual(layout.gallery, CGRect(x: 0, y: 243.5, width: 393, height: 294))
-        XCTAssertEqual(layout.gallery.minY - layout.help.maxY, layout.button.minY - layout.gallery.maxY, accuracy: 0.001)
+        XCTAssertEqual(layout.gallery.minY - layout.more.maxY, layout.button.minY - layout.gallery.maxY, accuracy: 0.001)
         XCTAssertEqual(layout.contentHeight, 759)
     }
 
@@ -69,15 +69,7 @@ final class StartLayoutTests: XCTestCase {
 
     func testHelpSitsFourInFromTheTopRightOfTheSafeArea() {
         let layout = layout(safeArea: LayoutInsets(top: 59, left: 0, bottom: 34, right: 20))
-        XCTAssertEqual(layout.help, CGRect(x: 393 - 20 - 4 - 48, y: 63, width: 48, height: 48))
-    }
-
-    func testTheLogotypeIsSmallAndCentredOnHelpsRow() {
-        let layout = layout()
-        XCTAssertEqual(layout.logo.width, 88)
-        XCTAssertEqual(layout.logo.height, 88 / (1200.0 / 319.0), accuracy: 0.001)
-        XCTAssertEqual(layout.logo.midX, 196.5)
-        XCTAssertEqual(layout.logo.midY, layout.help.midY, accuracy: 0.001)
+        XCTAssertEqual(layout.more, CGRect(x: 393 - 20 - 4 - 48, y: 63, width: 48, height: 48))
     }
 
     /// The art's square, the tallest slide's words and the dots, centred
@@ -88,7 +80,7 @@ final class StartLayoutTests: XCTestCase {
         let words: CGFloat = 68 + 8 + 48
         XCTAssertEqual(layout.pager, CGRect(x: 0, y: 0, width: 393, height: 96 + 24 + words))
         XCTAssertEqual(layout.gallery.height, layout.pager.height + 24 + 26)
-        XCTAssertEqual(layout.gallery.minY - layout.help.maxY, layout.button.minY - layout.gallery.maxY, accuracy: 0.001)
+        XCTAssertEqual(layout.gallery.minY - layout.more.maxY, layout.button.minY - layout.gallery.maxY, accuracy: 0.001)
         XCTAssertEqual(layout.gallery.minX, 0)
         XCTAssertEqual(layout.gallery.width, 393)
         XCTAssertEqual(layout.dots, CGRect(x: 136.5, y: layout.pager.maxY + 24, width: 120, height: 26))
@@ -166,5 +158,59 @@ final class StartLayoutTests: XCTestCase {
         XCTAssertEqual(layout.titles, [])
         XCTAssertEqual(layout.pager.height, 96 + 24)
         XCTAssertEqual(layout.dots.size, .zero)
+    }
+}
+
+final class StartLayoutToggleTests: XCTestCase {
+    private let phone = CGSize(width: 393, height: 852)
+    private let safe = LayoutInsets(top: 59, left: 0, bottom: 34, right: 0)
+    private let dots = CGSize(width: 120, height: 26)
+
+    private func slides(_ titleLines: Int, _ bodyLines: Int, count: Int = 4) -> [StartLayout.Slide] {
+        (0..<count).map { _ in
+            StartLayout.Slide(title: Measurable { CGSize(width: $0, height: CGFloat(titleLines) * 34) },
+                              body: Measurable { CGSize(width: $0, height: CGFloat(bodyLines) * 24) })
+        }
+    }
+
+    /// The toggle sits 16 over Start, as wide as it; Start keeps its place
+    /// and the slides centre in what is left over the toggle.
+    func testTheToggleSitsSixteenOverStartAsWideAsIt() {
+        let plain = StartLayout(size: phone, safeArea: safe, button: CGSize(width: 120, height: 56), slides: slides(1, 2), dots: dots)
+        let layout = StartLayout(size: phone, safeArea: safe, button: CGSize(width: 120, height: 56), slides: slides(1, 2), dots: dots, toggle: 48)
+        XCTAssertEqual(layout.button, plain.button)
+        XCTAssertEqual(layout.toggle, CGRect(x: 56.5, y: 650, width: 280, height: 48))
+        XCTAssertEqual(layout.button.minY - layout.toggle.maxY, 16)
+        XCTAssertEqual(layout.gallery.minY - layout.more.maxY, layout.toggle.minY - layout.gallery.maxY, accuracy: 0.001)
+        XCTAssertEqual(plain.toggle, .zero)
+    }
+
+    /// The first screen's faint "or" sits 4 under Start and 4 over Scan QR
+    /// code, centred at its own width; Scan keeps 24 above the bottom
+    /// inset, and Start and the toggle rise to make room.
+    func testTheOrSitsBetweenStartAndTheScan() {
+        let layout = StartLayout(size: phone, safeArea: safe, button: CGSize(width: 120, height: 56), cloud: CGSize(width: 140, height: 56),
+                                 separator: CGSize(width: 19.5, height: 20), slides: slides(1, 2), dots: dots, toggle: 48)
+        XCTAssertEqual(layout.button, CGRect(x: 56.5, y: 638, width: 280, height: 56))
+        XCTAssertEqual(layout.separator, CGRect(x: 186.5, y: 706, width: 20, height: 20))
+        XCTAssertEqual(layout.cloud, CGRect(x: 56.5, y: 738, width: 280, height: 56))
+        // The "or" is 12 from each, centred between the two.
+        XCTAssertEqual(layout.separator.minY - layout.button.maxY, 12)
+        XCTAssertEqual(layout.cloud.minY - layout.separator.maxY, 12)
+        XCTAssertEqual(layout.cloud.maxY, 852 - 34 - 24)
+        XCTAssertEqual(layout.bottomPadding, 124)
+        XCTAssertEqual(layout.toggle, CGRect(x: 56.5, y: 574, width: 280, height: 48))
+        XCTAssertEqual(layout.gallery.minY - layout.more.maxY, layout.toggle.minY - layout.gallery.maxY, accuracy: 0.001)
+        XCTAssertEqual(layout.contentHeight, 759)
+        // Without a second action there is nothing for the "or" to stand between.
+        let alone = StartLayout(size: phone, safeArea: safe, button: CGSize(width: 120, height: 56), separator: CGSize(width: 20, height: 20))
+        XCTAssertEqual(alone.separator, .zero)
+        XCTAssertEqual(alone.bottomPadding, 48)
+    }
+
+    func testCloseMirrorsHelpAtTheTopLeft() {
+        let layout = StartLayout(size: phone, safeArea: LayoutInsets(top: 59, left: 10, bottom: 34, right: 10), button: CGSize(width: 120, height: 56))
+        XCTAssertEqual(layout.close, CGRect(x: 14, y: 63, width: 48, height: 48))
+        XCTAssertEqual(layout.close.midY, layout.more.midY)
     }
 }

@@ -59,7 +59,11 @@ enum class WorkKind { Task, Bot }
  */
 data class WorkChoice(val kind: WorkKind = WorkKind.Task, val name: String = "")
 
-/** New work left before its first message, as it was left: compose again opens it. */
+/**
+ * New work left before its first message, as it was left: compose again
+ * opens it. Where the server keeps draft tasks it is only a draft not made
+ * yet (offline): once made, the draft task in Recent is the one kept.
+ */
 data class UnsentWork(val task: NewTask, val choice: WorkChoice, val draft: String)
 
 /**
@@ -91,13 +95,17 @@ open class ConversationApi(
      * A new chat: a task (`{task, membership}`) or a bot (`{bot}`), its folder
      * and its one agent, made together under [task]'s ids, as desktop's
      * `createTask` and `createBot` make them. A blank name is left out rather
-     * than sent, which the computer would refuse.
+     * than sent, which the computer would refuse. A [draft] task is made
+     * private and its agent unstarted (happy-cluster's `draft: true`): it is
+     * the person's alone until its first message publishes it.
      */
-    open suspend fun createWork(task: NewTask, choice: WorkChoice = WorkChoice()): JsonObject {
+    open suspend fun createWork(task: NewTask, choice: WorkChoice = WorkChoice(), draft: Boolean = false): JsonObject {
         val owner = if (choice.kind == WorkKind.Bot) "bot" else "task"
         val body = buildJsonObject {
             put("id", task.taskId)
-            put("workspaceId", task.workspaceId)
+            if (draft && owner == "task") put("draft", true)
+            // Happy Cloud has no workspaces: the bot or task is keyed by its own id.
+            if (!cloud) put("workspaceId", task.workspaceId)
             put("agentId", task.agentId)
             put("mutationId", task.mutationId)
             choice.name.trim().takeIf { it.isNotEmpty() }?.let { put("name", it) }
@@ -189,7 +197,7 @@ open class ConversationApi(
         }
         // Pictures make it a file's size: a file's client and deadline.
         val category = if (images.isEmpty()) RequestCategory.Query else RequestCategory.File
-        return Message.parse(call("POST", "/v0/agents/${escape(agentId)}/send", body, category)["message"])
+        return call("POST", "/v0/agents/${escape(agentId)}/send", body, category)["message"]?.let { Message.decode(it, id) }
     }
 
     /**
@@ -318,9 +326,9 @@ open class ConversationApi(
     }
 
     /** A failed turn run again: the failure's message, now carrying its resolution. */
-    open suspend fun retry(agentId: String, messageId: String): Message? = Message.parse(
-        call("POST", "/v0/agents/${escape(agentId)}/messages/${escape(messageId)}/retry", buildJsonObject { put("mutationId", clientId()) })["message"],
-    )
+    open suspend fun retry(agentId: String, messageId: String): Message? =
+        call("POST", "/v0/agents/${escape(agentId)}/messages/${escape(messageId)}/retry", buildJsonObject { put("mutationId", clientId()) })["message"]
+            ?.let { Message.decode(it, messageId) }
 
     /** Saves the draft (text with the mode it goes with); the answer is what is kept, maybe a newer one. */
     open suspend fun saveDraft(agentId: String, text: String, mode: Mode, updatedAt: Long): Draft? {
@@ -374,29 +382,6 @@ open class ConversationApi(
         return call("POST", "/v0/secrets", body)["secret"].obj?.get("id").str ?: throw invalid()
     }
 
-    /** A todo list's active todos, then its completed ones (API.md "Surfaces"). */
-    open suspend fun todos(surfaceId: String): List<Todo> {
-        val path = "/v0/surfaces/todo/${escape(surfaceId)}"
-        fun parse(answer: JsonObject) = answer["todos"].arr.orEmpty().mapNotNull { item ->
-            val o = item.obj ?: return@mapNotNull null
-            Todo(o["id"].str ?: return@mapNotNull null, o["text"].str.orEmpty(), o["status"].str == "completed")
-        }
-        return parse(call("GET", path)) + parse(call("GET", "$path?scope=completed"))
-    }
-
-    /** A new todo at the top of the list; [id] is its retry key. */
-    open suspend fun addTodo(surfaceId: String, id: String, text: String) {
-        call("POST", "/v0/surfaces/todo/${escape(surfaceId)}", buildJsonObject {
-            put("id", id)
-            put("text", text)
-            put("mutationId", clientId())
-        })
-    }
-
-    /** A document as Markdown, its read-only projection. */
-    open suspend fun document(surfaceId: String): String =
-        call("GET", "/v0/surfaces/document/${escape(surfaceId)}")["document"].obj?.get("text").str.orEmpty()
-
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
         private val random = SecureRandom()
@@ -410,9 +395,12 @@ open class ConversationApi(
         fun mediaPath(agentId: String, toolCallId: String, index: Int): String =
             "/v0/agents/${escape(agentId)}/tool-calls/${escape(toolCallId)}/media/$index"
 
-        /** Where [ref]'s bytes are: its attachment's, else its tool call's media item; both answer a `Range`. */
-        fun mediaPath(agentId: String, ref: MediaRef): String =
-            ref.attachment?.let { AttachmentUploads.path(agentId, it) } ?: mediaPath(agentId, ref.toolCallId, ref.index)
+        /** A message image is read whole. Attachments and tool media also support ranges. */
+        fun mediaPath(agentId: String, ref: MediaRef): String = when {
+            ref.imageBlob != null -> "/v0/agents/${escape(agentId)}/messages/${escape(ref.toolCallId)}/images/${escape(ref.imageBlob)}"
+            ref.attachment != null -> AttachmentUploads.path(agentId, ref.attachment)
+            else -> mediaPath(agentId, ref.toolCallId, ref.index)
+        }
 
         /** A CUID2-shaped id the daemon accepts from a client (`^[a-z][a-z0-9]+$`, 24 long). */
         fun clientId(): String = buildString {
@@ -438,7 +426,7 @@ open class ConversationApi(
             val providerId = defaults["providerId"].str ?: return null
             val modelId = defaults["modelId"].str ?: return null
             val effort = defaults["effort"].str ?: root["models"].obj?.get(modelId).obj?.get("defaultEffort").str ?: "medium"
-            return Mode(providerId, modelId, effort, defaults["serviceTier"].str, defaults["permissionMode"].str ?: "auto")
+            return Mode(providerId, modelId, effort, defaults["serviceTier"].str, HappyAgentPermission.read(defaults["permissionMode"].str))
         }
 
         private fun invalid() = AgentConnectionException(AgentConnectionException.Reason.InvalidResponse)

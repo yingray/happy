@@ -22,7 +22,7 @@ private actor FlightComputer: AgentTransport {
     static func text(_ text: String) -> JSONValue { .object(["type": .string("text"), "text": .string(text)]) }
 
     static func message(_ id: String, role: String, _ content: [JSONValue]) -> JSONValue {
-        .object(["id": .string(id), "role": .string(role), "createdAt": .number(1), "metadata": .object([:]), "content": .array(content)])
+        MessageSchema.withUserFields(.object(["id": .string(id), "role": .string(role), "createdAt": .number(1), "metadata": .object([:]), "content": .array(content)]))
     }
 
     static let runs: [JSONValue] = (0..<12).map { index in
@@ -488,7 +488,7 @@ final class HostedSendFlightTests: XCTestCase {
         let earlier = ChatItem(id: "a1", role: .agent, pieces: [.text("The cache test fails because the file changed under it.")], delivery: .sent)
         func plans(_ delivery: ChatItem.Delivery, words: String) -> [ChatRowPlan] {
             let item = ChatItem(id: "u1", role: .user, pieces: [.text(words)], delivery: delivery, time: 1_761_993_000_000)
-            return [earlier, item].map { ChatPlanner.plan($0, key: key, copied: false, syntax: CodeSyntaxService()) }
+            return [earlier, item].map { ChatPlanner.plan($0, key: key, copied: nil, syntax: CodeSyntaxService()) }
         }
         for (label, words) in [("inline", "Run the tests"), ("own-line", "Run the tests again with the cache cleared, then tell me what changed in the timings")] {
             var walked: [Walked] = []

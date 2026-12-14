@@ -87,14 +87,15 @@ private actor StartComputer: AgentTransport {
         .init(status: 200, body: try JSONEncoder().encode(value))
     }
 
-    /// Claude is the computer's default; Codex serves GPT Sol.
+    /// Claude is the computer's default; Codex serves GPT Sol, at three speeds.
     static let config = """
     {"config": {
         "defaults": {"providerId": "claude", "modelId": "anthropic/opus-5", "effort": "high", "permissionMode": "auto"},
         "models": {
             "anthropic/opus-5": {"name": "Opus 5", "efforts": ["low", "medium", "high", "max"], "defaultEffort": "high", "serviceTiers": [], "contextWindow": 1000000},
             "anthropic/sonnet-5": {"name": "Sonnet 5", "efforts": ["low", "medium", "high"], "defaultEffort": "high", "serviceTiers": [], "contextWindow": 200000},
-            "openai/sol": {"name": "GPT Sol", "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium", "serviceTiers": ["priority"], "contextWindow": 400000}
+            "openai/sol": {"name": "GPT Sol", "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium", "serviceTiers": ["priority", "ultrafast"], "contextWindow": 400000,
+                "serviceTierOptions": [{"id": null, "label": "Regular"}, {"id": "priority", "label": "Fast"}, {"id": "ultrafast", "label": "Ultrafast"}]}
         },
         "providers": {
             "claude": {"name": "Current CLI", "type": "claude", "enabled": true, "models": [{"id": "anthropic/opus-5", "enabled": true}, {"id": "anthropic/sonnet-5", "enabled": true}]},
@@ -170,7 +171,7 @@ final class HostedNewSessionStartTests: XCTestCase {
         try await pair()
         let (_, card) = try await newWork()
         XCTAssertEqual(card.configuration.model?.accessibilityLabel, "Model: GPT Sol")
-        XCTAssertEqual(card.configuration.effort?.accessibilityLabel, "Effort: Extra High")
+        XCTAssertEqual(card.configuration.effort?.accessibilityLabel, "Effort and speed: Extra High · Fast")
         try await keep("new-session-composer")
 
         card.setText("Tidy the release notes", selection: NSRange(location: 22, length: 0))
@@ -194,6 +195,108 @@ final class HostedNewSessionStartTests: XCTestCase {
         let held = await computer.settings
         let memory = held[ModelPreferences.Key.memory]?.arrayValue
         XCTAssertEqual(memory?.last?["modelId"], .string("openai/sol"))
+    }
+
+    /// GPT Sol's effort chip opens its efforts and, under them, the speeds
+    /// the computer names; Ultrafast picked goes with the first message as
+    /// it is and is remembered for the model. Opus has no speeds to offer.
+    func testTheEffortChipOffersTheModelsSpeeds() async throws {
+        try await pair()
+        let (chat, card) = try await newWork()
+        chat.agentInputCard(card, didPress: .effort)
+        try await wait { self.line("picker-row:speed\tultrafast") != nil }
+        XCTAssertNotNil(line("picker-heading:Speed"))
+        XCTAssertEqual(line("picker-row:speed\tpriority")?.accessibilityTraits.contains(.selected), true)
+        try await keep("speed-picker-gpt-sol")
+
+        line("picker-row:speed\tultrafast")?.sendActions(for: .touchUpInside)
+        try await wait { card.configuration.effort?.accessibilityLabel == "Effort and speed: Extra High · Ultrafast" }
+        try await Task.sleep(for: .milliseconds(400))
+        try await keep("speed-chip-ultrafast")
+
+        card.setText("Tidy the release notes", selection: NSRange(location: 22, length: 0))
+        card.delegate?.agentInputCardDidPressSend(card)
+        try await wait {
+            let held = await self.computer.settings
+            let sends = await self.computer.sends
+            return !sends.isEmpty && held[ModelPreferences.Key.memory]?.arrayValue?.last?["serviceTier"] == .string("ultrafast")
+        }
+        let sends = await computer.sends
+        XCTAssertEqual(sends.first?["mode"]?["serviceTier"], .string("ultrafast"))
+
+        chat.agentInputCard(card, didSelect: "model\tclaude\nanthropic/opus-5", in: .model)
+        try await wait { card.configuration.model?.accessibilityLabel == "Model: Opus 5" }
+        XCTAssertEqual(card.configuration.effort?.accessibilityLabel, "Effort: High")
+        chat.agentInputCard(card, didPress: .effort)
+        try await wait { self.line("picker-row:effort\tmax") != nil }
+        XCTAssertNil(line("picker-heading:Speed"))
+        XCTAssertNil(line("picker-row:speed\t"))
+        try await keep("speed-picker-opus")
+    }
+
+    /// The chips' last word is as far from the round button as the model's
+    /// is from the effort's across the separator, with a speed or without,
+    /// beside the microphone, send and stop alike.
+    func testTheChipsSitEvenlyBesideTheButton() async throws {
+        try await pair()
+        let (chat, card) = try await newWork()
+        func type(_ text: String) {
+            card.setText(text, selection: NSRange(location: (text as NSString).length, length: 0))
+        }
+        func check(_ name: String, _ action: AgentInputPrimaryAction, _ chips: String) async throws {
+            try await wait { card.configuration.primaryAction == action && card.configuration.effort?.accessibilityLabel.hasSuffix(chips) == true }
+            try await Task.sleep(for: .milliseconds(400))
+            card.layoutIfNeeded()
+            let gaps = try self.gaps(card)
+            XCTAssertEqual(gaps.button, 10, accuracy: 0.5, name)
+            XCTAssertEqual(gaps.button, gaps.separator, accuracy: 2, name)
+            print("chip gaps \(name): button \(gaps.button), across the separator \(gaps.separator)")
+            try await keep("chips-\(name)")
+        }
+        try await check("speed-mic", .record, "Extra High · Fast")
+        type("Tidy the release notes")
+        try await check("speed-send", .send, "Extra High · Fast")
+        chat.agentInputCard(card, didSelect: "speed\tultrafast", in: .effort)
+        try await check("ultrafast-send", .send, "Extra High · Ultrafast")
+        card.delegate?.agentInputCardDidPressSend(card)
+        try await check("ultrafast-stop", .stop, "Extra High · Ultrafast")
+        chat.agentInputCard(card, didSelect: "model\tclaude\nanthropic/opus-5", in: .model)
+        try await check("no-speed-stop", .stop, "Effort: High")
+
+        window?.isHidden = true
+        let (next, nextCard) = try await newWork()
+        next.agentInputCard(nextCard, didSelect: "model\tclaude\nanthropic/opus-5", in: .model)
+        try await wait { nextCard.configuration.effort?.accessibilityLabel == "Effort: High" }
+        func checkNext(_ name: String, _ action: AgentInputPrimaryAction) async throws {
+            try await wait { nextCard.configuration.primaryAction == action }
+            try await Task.sleep(for: .milliseconds(400))
+            nextCard.layoutIfNeeded()
+            let gaps = try self.gaps(nextCard)
+            XCTAssertEqual(gaps.button, 10, accuracy: 0.5, name)
+            XCTAssertEqual(gaps.button, gaps.separator, accuracy: 2, name)
+            print("chip gaps \(name): button \(gaps.button), across the separator \(gaps.separator)")
+            try await keep("chips-\(name)")
+        }
+        try await checkNext("no-speed-mic", .record)
+        nextCard.setText("Tidy", selection: NSRange(location: 4, length: 0))
+        try await checkNext("no-speed-send", .send)
+    }
+
+    /// From the model's label to the effort's, and from the effort's to
+    /// the round button, in the window.
+    private func gaps(_ card: AgentInputCardView) throws -> (separator: CGFloat, button: CGFloat) {
+        func label(_ chip: AgentInputChip) throws -> CGRect {
+            let button = try XCTUnwrap(Self.views(card).compactMap { $0 as? ComposerChipButton }.first { $0.chip == chip })
+            let label = try XCTUnwrap(button.subviews.compactMap { $0 as? UILabel }.first)
+            return label.convert(label.bounds, to: nil)
+        }
+        let model = try label(.model), effort = try label(.effort)
+        let button = card.primaryControl.convert(card.primaryControl.bounds, to: nil)
+        return (effort.minX - model.maxX, button.minX - effort.maxX)
+    }
+
+    private func line(_ id: String) -> PickerLineView? {
+        window.flatMap { Self.views($0).compactMap { $0 as? PickerLineView }.first { $0.accessibilityIdentifier == id } }
     }
 
     /// A computer's Settings has Agents after Voice, as a Happy account's
@@ -234,12 +337,12 @@ final class HostedNewSessionStartTests: XCTestCase {
         XCTAssertEqual(page.shownRow("multilingual-dictation")?.isOn, true)
         try await keep("settings-agents")
 
-        // Default Model, and read only: written to the computer, and the page follows.
-        try await session.engine.updateModelPreferences { $0.start = .defaultModel; $0.permissionMode = "read_only" }
-        try await wait { page.shownRow("agents-start")?.value == "Default Model" && page.shownRow("agents-access")?.value == "Read only" }
+        // Default Model, and full access: written to the computer, and the page follows.
+        try await session.engine.updateModelPreferences { $0.start = .defaultModel; $0.permissionMode = "full_access" }
+        try await wait { page.shownRow("agents-start")?.value == "Default Model" && page.shownRow("agents-access")?.value == "Full access" }
         try await wait {
             let held = await self.computer.settings
-            return held[ModelPreferences.Key.start] == .string("default") && held[ModelPreferences.Key.access] == .string("read_only")
+            return held[ModelPreferences.Key.start] == .string("default") && held[ModelPreferences.Key.access] == .string("full_access")
         }
         XCTAssertEqual(page.shownFooters.prefix(2), [
             "The model and effort chosen below.",

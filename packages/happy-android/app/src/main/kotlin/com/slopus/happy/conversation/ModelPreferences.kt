@@ -38,7 +38,8 @@ data class ModelPreferences(
      * defaultSelectionResolve: the default model (else the catalog's) on the
      * account picked last when it serves it, else the catalog's default
      * account, else the first that does; the default effort where the model
-     * runs it, else the model's own; the speed last used with it there. Each
+     * runs it, else the model's own; the speed last used with it there while
+     * its menu still offers it (Ultrafast included), else Regular. Each
      * falls back on its own. Null for a catalog with no default.
      */
     fun startMode(catalog: ModeCatalog): Mode? {
@@ -48,8 +49,8 @@ data class ModelPreferences(
             val serving = catalog.providers.filter { provider -> !provider.isDisabled && !provider.hidden && provider.models.any { it.modelId == modelId } }
             val provider = serving.firstOrNull { it.id == providerId } ?: serving.firstOrNull { it.id == defaults?.providerId } ?: serving.firstOrNull() ?: continue
             val model = provider.models.first { it.modelId == modelId }
-            val tier = memory.lastOrNull { it.providerId == provider.id && it.modelId == modelId }?.serviceTier?.takeIf { it in model.serviceTiers }
-            return Mode(provider.id, modelId, effortFor(model) ?: defaults?.effort ?: defaultEffort, tier, permission)
+            val tier = memory.lastOrNull { it.providerId == provider.id && it.modelId == modelId }?.serviceTier?.takeIf(model::offersTier)
+            return Mode(provider.id, modelId, effortFor(model) ?: defaults?.effort ?: DEFAULT_EFFORT, tier, permission)
         }
         defaults ?: return null
         val model = catalog.model(defaults.providerId, defaults.modelId)
@@ -125,8 +126,9 @@ data class ModelPreferences(
         const val DEFAULT_EFFORT = "medium"
         private const val MEMORY_ENTRIES = 256
         private const val MEMORY_BYTES = 48 * 1024
-        private val EFFORTS = setOf("off", "on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
-        private val ACCESS_MODES = setOf("auto", "workspace_write", "read_only", "full_access")
+        private val EFFORTS = setOf("off", "on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+        /** Any other, a retired one included, is `auto`. */
+        private val ACCESS_MODES = HappyAgentPermission.MODES.toSet()
 
         private fun JsonElement?.text(): String? = (this as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }
 

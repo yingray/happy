@@ -2,11 +2,13 @@ package com.slopus.happy.references
 
 import androidx.compose.runtime.Immutable
 import com.slopus.happy.agent.AgentCatalog
+import com.slopus.happy.agent.HappyUrl
+import com.slopus.happy.agent.isArchived
+import com.slopus.happy.artifacts.ArtifactSummary
 import com.slopus.happy.chat.num
 import com.slopus.happy.chat.obj
 import com.slopus.happy.chat.str
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -24,8 +26,8 @@ data class References(
     val agents: Map<String, Entity> = emptyMap(),
     val workspaces: Map<String, Entity> = emptyMap(),
     val artifacts: Map<String, Artifact> = emptyMap(),
-    /** The artifacts read so far that want to be shown inline, by ID. */
-    val pages: Map<String, Page> = emptyMap(),
+    /** The artifacts read so far as their lists know them, by ID: a chat's card shows its preview from this. */
+    val summaries: Map<String, ArtifactSummary> = emptyMap(),
     /** The conversation's own subagents, by ID, as titled ("" untitled): a hidden one reads as its title, and opens nothing. */
     val subagents: Map<String, String> = emptyMap(),
     /** The people a message may mention, by user ID, as named. */
@@ -47,14 +49,6 @@ data class References(
         data class Deleted(val title: String) : Artifact
         data object Missing : Artifact
     }
-
-    /**
-     * An artifact the conversation shows inline under its card, at its latest
-     * version: an HTML page that asks for it (`display` `inline_expanded`),
-     * with the entry the page loads and the colour behind it, if any; or a
-     * Gen UI view ([genUi]), drawn natively.
-     */
-    data class Page(val version: Int, val entry: String, val background: String? = null, val genUi: Boolean = false)
 
     sealed interface View {
         val label: String
@@ -107,19 +101,20 @@ data class References(
 
     /**
      * The reference a link to [url] names when this connection holds it, read
-     * from the address (a Happy URL or a share link; [here] says which
-     * installation is this connection's): an in-app link, desktop's `link`
-     * view. Null for another server's, for what isn't held (archived, a
-     * project, a person) and for any other address.
+     * from the address (a Happy URL, a share link or a Happy Cloud web app
+     * link; [here] says whether the server a locked one names is this
+     * connection): an in-app link, desktop's `link` view. Null for another
+     * server's, for what isn't held (archived, a project, a person) and for
+     * any other address.
      */
-    fun resolve(url: String, here: (String) -> Boolean): HappyReferences.Reference? {
-        val (reference, instanceId) = HappyReferences.reference(url) ?: return null
-        if (instanceId != null && !here(instanceId)) return null
+    fun resolve(url: String, here: (HappyUrl) -> Boolean): HappyReferences.Reference? {
+        val (reference, target) = HappyReferences.reference(url) ?: return null
+        if (target.locked && !here(target)) return null
         return reference.takeIf { view(it) is View.Link }
     }
 
     /** Whether a link to [url] names a conversation [resolve] finds whose work runs now, one of [busy]'s agent IDs: its label shimmers. */
-    fun busy(url: String, here: (String) -> Boolean, busy: Set<String>): Boolean {
+    fun busy(url: String, here: (HappyUrl) -> Boolean, busy: Set<String>): Boolean {
         if (busy.isEmpty()) return false
         val reference = resolve(url, here) ?: return false
         return entity(reference)?.agentId in busy
@@ -152,7 +147,7 @@ data class References(
         /** Whether [text] may hold a reference at all, a tag, a Happy link or a share link: most messages don't, and are never parsed for one. */
         fun mayHold(text: String): Boolean =
             text.contains("<happy-") || text.contains("happy:", ignoreCase = true) || text.contains("happy-file:", ignoreCase = true) ||
-                text.contains(com.slopus.happy.agent.HappyShareLinks.PREFIX)
+                text.contains(com.slopus.happy.agent.HappyShareLinks.PREFIX) || com.slopus.happy.agent.CloudWebLinks.mayHold(text)
 
         /**
          * `messageReferenceEntities`, from the bots and tasks [catalog] holds,
@@ -163,7 +158,7 @@ data class References(
          * person is in and hasn't archived (desktop's catalog names, home's list).
          */
         fun surfaces(catalog: AgentCatalog): Map<String, String> = catalog.surfaces.values
-            .filter { it["status"].str != "archived" && (it["archivedAt"] ?: JsonNull) == JsonNull }
+            .filter { !it.isArchived() }
             .filter { surface -> (surface["members"] as? JsonArray).orEmpty().any { (it as? JsonObject)?.get("userId").str == catalog.userId } }
             .mapNotNull { surface -> surface["id"].str?.let { it to surface["name"].str.orEmpty() } }
             .toMap()
@@ -172,12 +167,12 @@ data class References(
             val agents = HashMap<String, Entity>()
             val workspaces = HashMap<String, Entity>()
             val subtasks = ArrayList<JsonObject>()
-            fun active(resource: JsonObject) = (resource["archivedAt"] ?: JsonNull) == JsonNull && (resource["status"].str ?: "active") == "active"
+            fun active(resource: JsonObject) = !resource.isArchived() && (resource["status"].str ?: "active") == "active"
             fun collect(agent: JsonObject) {
                 for (child in (agent["subtasks"] as? JsonArray).orEmpty()) {
                     val embedded = child as? JsonObject ?: continue
                     val subtask = embedded["id"].str?.let(catalog.agents::get) ?: embedded
-                    if ((subtask["archivedAt"] ?: JsonNull) != JsonNull) continue
+                    if (subtask.isArchived()) continue
                     subtasks += subtask
                     collect(subtask)
                 }
@@ -206,31 +201,6 @@ data class References(
             if (artifact["status"].str == "deleted") return Artifact.Deleted(title)
             return Artifact.Active(title, artifact["type"].str.orEmpty(), artifact["latestVersion"].num?.toInt() ?: 1)
         }
-
-        /**
-         * An artifact object as a page the conversation shows inline: an
-         * active HTML artifact of files (not a live URL) whose latest version
-         * asks for `inline_expanded`, or an active Gen UI artifact unless its
-         * latest version asks to stay at its title (`inline_compact`, `side`),
-         * as desktop does. Null for anything else, which stays a card.
-         */
-        fun page(artifact: JsonObject): Page? {
-            if (artifact["status"].str == "deleted") return null
-            if (artifact["type"].str == "gen_ui") {
-                if (artifact["display"].str == "inline_compact" || artifact["display"].str == "side") return null
-                val version = artifact["latestVersion"].num?.toInt() ?: return null
-                return Page(version, artifact["entry"].obj?.get("path").str.orEmpty(), genUi = true)
-            }
-            if (artifact["type"].str != "html" || artifact["display"].str != "inline_expanded") return null
-            if (artifact["live"].let { it != null && it !is JsonNull }) return null
-            val entry = artifact["entry"].obj?.get("path").str ?: return null
-            val version = artifact["latestVersion"].num?.toInt() ?: return null
-            // `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, and nothing else.
-            val background = artifact["background"].str?.takeIf { BACKGROUND.matches(it) }?.lowercase()
-            return Page(version, entry, background)
-        }
-
-        private val BACKGROUND = Regex("^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
     }
 }
 

@@ -65,7 +65,9 @@ enum ClayIconImages {
         return image
     }
 
-    static var happy: UIImage? { UIImage.happy("clay-happy-mark") }
+    /// The Chief of Staff's own picture (happy-agent's `chief-of-staff.webp`),
+    /// for one whose computer serves none.
+    static var chiefOfStaff: UIImage? { UIImage.happy("chief-of-staff.webp") }
 }
 
 /// Desktop's icon names (`IconName`) as happy-app's icons: the glyphs a row
@@ -109,6 +111,17 @@ enum Glyphs {
 
     /// A template image to tint, `size` points as RN sizes an icon.
     static func image(_ name: String, size: CGFloat = 16) -> UIImage {
+        // Not among the generated outlines: SF Symbols' cloud, as wide as the glyph.
+        // Matched on the glyph name, before it becomes an Icon, so the icon catalog
+        // test does not read it as an Ionicons name the app needs generated.
+        if name == "cloud-outline", let cloud = UIImage(systemName: "cloud", withConfiguration: UIImage.SymbolConfiguration(pointSize: size * 0.75)) {
+            return cloud.withRenderingMode(.alwaysTemplate)
+        }
+        // A pin group's, by the name the server keeps.
+        if name.hasPrefix(SidebarRows.pinGlyphPrefix) { return PinGlyphs.image(String(name.dropFirst(SidebarRows.pinGlyphPrefix.count)), size: size) }
+        // A public channel's mark: the "#" desktop puts before its name,
+        // in the app's own face (no icon font has one).
+        if name == "hash" { return .hashGlyph(size: size) }
         let icon = icon(name)
         // Centred on its square, not on the pencil sticking out of it.
         if icon == .ionicons("create-outline") { return .composeIcon(size: size) }

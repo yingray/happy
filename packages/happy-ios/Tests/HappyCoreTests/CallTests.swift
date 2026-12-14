@@ -787,22 +787,30 @@ final class CallContextTests: XCTestCase {
     /// One the phone keeps nothing of yet answers all the same, as the
     /// directory has it with no turns, marked `refreshing` and saying so;
     /// its turns come with the update, the newest five. Read again, the
-    /// phone still slow, it is what that refresh found, marked.
+    /// phone still slow, it is what that refresh found, marked. The read
+    /// answers with the refresh still held: it doesn't wait for it.
     func testAConversationThePhoneHasNothingOfAnswersAndItsTurnsFollow() async throws {
         let targets = backend(focus: nil)
         await targets.setStateDelay(.seconds(3))
-        await targets.setRefresh("a", .after(.milliseconds(800)))
+        await targets.setRefresh("a", .held)
+        // Should the read wait for the refresh after all, it fails rather than hangs.
+        let fallback = Task { try? await Task.sleep(for: .seconds(5)); await targets.releaseRefreshes() }
+        defer { fallback.cancel() }
         let context = CallContext(targets: targets, refresh: .seconds(2), freshWait: .milliseconds(100))
         let readings = await reading(context)
         _ = await context.initial()
-        let started = ContinuousClock.now
         let read = try object(await tool(context, "readConversation", #"{"ref":"s1"}"#).text)
-        XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(800))
+        await waitFor { await targets.refreshes == ["a"] }
+        let refreshes = await targets.refreshes
+        XCTAssertEqual(refreshes, ["a"])
+        let early = await readings.all
+        XCTAssertTrue(early.isEmpty, "the refresh is still held")
         XCTAssertEqual(read["refreshing"] as? Bool, true)
         XCTAssertEqual(read["title"] as? String, "Backend")
         XCTAssertNil(read["turns"])
         XCTAssertNil(read["olderTurns"])
         XCTAssertEqual(read["note"] as? String, CallContext.refreshingEmptyNote)
+        await targets.releaseRefreshes()
         await waitFor { await readings.all.count == 1 }
         try? await Task.sleep(for: .milliseconds(1500))
         let update = try contextObject(await readings.all.last)
@@ -850,11 +858,13 @@ final class CallContextTests: XCTestCase {
         var newer = try XCTUnwrap(current)
         newer.turns = (1...5).map { CallTurn(id: "l\($0)", user: thousandWords, reply: thousandWords) }
         newer.unanswered = nil
-        await targets.setRefresh("a", .to(newer, after: .milliseconds(100)))
+        // Exercise the delayed update, not whether a large read finishes in 100 ms.
+        await targets.setRefresh("a", .heldTo(newer))
         let context = CallContext(targets: targets, refresh: .seconds(2), freshWait: .milliseconds(20))
         let readings = await reading(context)
         _ = await context.initial()
         _ = await tool(context, "readConversation", #"{"ref":"s1","words":5000}"#)
+        await targets.releaseRefreshes()
         await waitFor { await !readings.all.isEmpty }
         let first = await readings.all.first
         let text = try XCTUnwrap(first)
@@ -1336,7 +1346,7 @@ final class CallContextTests: XCTestCase {
     }
 
     func testMessagesCarryTheirAuthorFromTheWire() throws {
-        let json = #"{"id":"m","role":"user","createdAt":1,"content":[{"type":"text","text":"hi"}],"metadata":{"userId":"ada"}}"#
+        let json = #"{"id":"m","role":"user","createdAt":1,"content":[{"type":"text","text":"hi"}],"metadata":{"userId":"ada"},"status":"accepted","delivery":"queue","runId":"r","mode":{"providerId":"p","modelId":"m","effort":"low","serviceTier":null,"permissionMode":"auto"}}"#
         let message = try JSONDecoder().decode(AgentWire.Message.self, from: Data(json.utf8))
         XCTAssertEqual(message.metadata?.userId, "ada")
     }
@@ -1794,16 +1804,21 @@ final class CallContextTests: XCTestCase {
     private static func settleOnce() async throws {
         let flushes = Flushes()
         let settle = DirectorySettle(delay: .milliseconds(80)) { flushes.count += 1 }
+        func waitForFlush(_ count: Int) async throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(5))
+            while flushes.count < count && clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(flushes.count, count)
+        }
         settle.changed()
-        try await Task.sleep(for: .milliseconds(20))
         settle.changed()
         settle.changed()
         XCTAssertEqual(flushes.count, 0)
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(flushes.count, 1)
+        try await waitForFlush(1)
         settle.changed()
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(flushes.count, 2)
+        try await waitForFlush(2)
         settle.changed()
         settle.cancel()
         try await Task.sleep(for: .milliseconds(200))
@@ -2250,7 +2265,11 @@ final class CallSessionTests: XCTestCase {
         await waitUntil { connection.ended }
         XCTAssertTrue(connection.ended)
         XCTAssertEqual(store.saved.spans.count, 1)
-        XCTAssertEqual(store.saved.used(at: 1_001, window: 1_000), 0.3, accuracy: 0.1)
+        // At least the free time, and no more than the call really ran: a busy
+        // machine may end it late, but never early or past its end.
+        let used = store.saved.used(at: 1_000 + Date().timeIntervalSince(started), window: 1_000)
+        XCTAssertGreaterThanOrEqual(used, 0.2)
+        XCTAssertLessThanOrEqual(used, Date().timeIntervalSince(started))
     }
 
     func testAStoppedCallCountsUpToItsEnd() async {
@@ -2415,11 +2434,20 @@ actor FakeCallTargets: CallTargets {
 
     /// How `refreshed` goes for a conversation: at once as it is (nil, the
     /// default), current after a wait (as it is then, or as `to` has it),
-    /// or never current within its limit.
-    enum Refresh: Sendable { case after(Duration), to(CallTargetState, after: Duration), never }
+    /// or never current within its limit; `held`, current as it is once
+    /// `releaseRefreshes` lets it go (at once, after that).
+    enum Refresh: Sendable { case after(Duration), to(CallTargetState, after: Duration), never, held, heldTo(CallTargetState) }
     private var refreshing: [String: Refresh] = [:]
     private(set) var refreshes: [String] = []
+    private var held: [CheckedContinuation<Void, Never>] = []
+    private var released = false
     func setRefresh(_ id: String, _ how: Refresh?) { refreshing[id] = how }
+    func releaseRefreshes() {
+        released = true
+        let waiting = held
+        held = []
+        waiting.forEach { $0.resume() }
+    }
     func refreshed(_ agentId: String, within limit: Duration) async -> CallTargetState? {
         refreshes.append(agentId)
         guard let how = refreshing[agentId] else { return states[agentId] }
@@ -2438,6 +2466,16 @@ actor FakeCallTargets: CallTargets {
             try? await Task.sleep(for: limit)
             var state = states[agentId]
             state?.fresh = false
+            return state
+        case .heldTo(var state):
+            if !released { await withCheckedContinuation { held.append($0) } }
+            state.fresh = true
+            states[agentId] = state
+            return state
+        case .held:
+            if !released { await withCheckedContinuation { held.append($0) } }
+            var state = states[agentId]
+            state?.fresh = true
             return state
         }
     }

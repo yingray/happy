@@ -192,6 +192,8 @@ final class CardListRowView: ListRowView, UIContextMenuInteractionDelegate, UIGe
     private let tap = UITapGestureRecognizer()
     private var menuInteraction: UIContextMenuInteraction?
     private var pressed = false
+    /// Where the press began; a finger that travels from it is scrolling.
+    private var pressOrigin: CGPoint?
     var identity: String { row.identity }
     override var isDisplayReady: Bool { drawingView.isDisplayReady }
 
@@ -224,6 +226,8 @@ final class CardListRowView: ListRowView, UIContextMenuInteractionDelegate, UIGe
 
     func apply(_ next: CardListRow, transition: ListTransition) {
         let previous = shown
+        // A view the list hands to another row leaves its press behind.
+        if next.identity != row.identity { pressOrigin = nil; setPressed(false, animated: false) }
         row = next
         next.node.apply(to: drawingView, transition: transition)
         show(next.item, replacing: previous)
@@ -334,22 +338,28 @@ final class CardListRowView: ListRowView, UIContextMenuInteractionDelegate, UIGe
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
-        if shown.opens { setPressed(true, animated: true) }
+        guard shown.opens else { return }
+        pressOrigin = touches.first?.location(in: self)
+        setPressed(true, animated: true)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesMoved(touches, with: event)
-        if pressed, let touch = touches.first, !bounds.insetBy(dx: -10, dy: -10).contains(touch.location(in: self)) { setPressed(false, animated: true) }
+        // As a table cell's: the press lifts once the finger starts a scroll.
+        guard pressed, let origin = pressOrigin, let point = touches.first?.location(in: self) else { return }
+        if !bounds.insetBy(dx: -10, dy: -10).contains(point) || hypot(point.x - origin.x, point.y - origin.y) > 10 {
+            pressOrigin = nil; setPressed(false, animated: true)
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
-        setPressed(false, animated: true)
+        pressOrigin = nil; setPressed(false, animated: true)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
-        setPressed(false, animated: true)
+        pressOrigin = nil; setPressed(false, animated: true)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -481,8 +491,10 @@ final class CardListView: UIView {
 
     /// Shows `next`, worked out off the main thread at this list's width.
     /// Rows whose revision didn't move are kept as they are. `replan` makes
-    /// the same items at another width, off the main thread.
-    func apply(_ next: [CardItem], animated: Bool, replan: (@Sendable (CGFloat) -> [CardItem])? = nil) {
+    /// the same items at another width, off the main thread. `scrollTo`
+    /// brings that row to the top in the same change, so a list that waits
+    /// for its rows to draw lands there rather than where it would open.
+    func apply(_ next: [CardItem], animated: Bool, replan: (@Sendable (CGFloat) -> [CardItem])? = nil, scrollTo id: String? = nil) {
         self.replan = replan.map { replan in
             ListReplan { width in Dictionary(replan(width).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
         }
@@ -505,7 +517,8 @@ final class CardListView: UIView {
         let moves = animated && structural && !previousIDs.isEmpty && window != nil && !UIAccessibility.isReduceMotionEnabled
         resizeList()
         ApplyPerf.measure(.screen) {
-            list.applyChanges(items: shown, newSize: listSize, anchorMode: .automatic, transition: moves ? .easeInOut(0.25) : .none)
+            let target = id.flatMap { id in next.firstIndex { $0.id == id }.map { ListScrollTarget(index: $0, identity: id) } }
+            list.applyChanges(items: shown, newSize: listSize, scrollTo: target, anchorMode: .automatic, transition: moves ? .easeInOut(0.25) : .none)
             return touched
         }
         edge.contentSize = CGSize(width: contentWidth, height: y)
@@ -526,19 +539,25 @@ final class CardListView: UIView {
     // MARK: Place
 
     /// Room under the bar and above the bottom; the indicator's the same.
-    func setInsets(_ insets: UIEdgeInsets) {
-        guard insets != contentInsets else { return }
+    func setInsets(_ insets: UIEdgeInsets, keyboard: ChatUltraKeyboard.Change? = nil) {
+        guard insets != contentInsets else {
+            if keyboard?.finishes == true { list.finishViewportTransition() }
+            return
+        }
         let atTop = isAtTop
+        let atFoot = (list.distanceFromBottom ?? .infinity) <= 24
         contentInsets = insets
         edge.verticalScrollIndicatorInsets = insets
-        applyInsets(keepsTop: atTop)
+        applyInsets(keepsTop: atTop, followsFoot: keyboard != nil && atFoot, keyboard: keyboard)
     }
 
-    private func applyInsets(keepsTop: Bool) {
+    private func applyInsets(keepsTop: Bool, followsFoot: Bool = false, keyboard: ChatUltraKeyboard.Change? = nil) {
         let top = contentInsets.top
         edge.contentInset = UIEdgeInsets(top: top, left: 0, bottom: contentInsets.bottom, right: 0)
         resizeList()
-        list.applyChanges(newSize: listSize, newInsets: .init(top: top, bottom: contentInsets.bottom), anchorMode: keepsTop ? .automatic : .preserveVisibleContent, compensatesInsetChange: keepsTop, transition: .none)
+        list.applyChanges(newSize: listSize, newInsets: .init(top: top, bottom: contentInsets.bottom),
+                          anchorMode: keepsTop || followsFoot ? .automatic : .preserveVisibleContent,
+                          compensatesInsetChange: keyboard?.compensates ?? (keepsTop || followsFoot), transition: keyboard?.transition ?? .none)
         mirror()
     }
 

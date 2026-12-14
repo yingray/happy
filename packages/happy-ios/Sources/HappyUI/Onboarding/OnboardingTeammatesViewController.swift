@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import HappyLayout
 import UIKit
@@ -9,17 +10,13 @@ import UIKit
 /// can't send email (`email_not_configured`) makes a link instead, shared
 /// from the share sheet. The first invite completes the gate, but the step
 /// stays (`holds`) for more until Continue. A server without the route
-/// sends the person to the web. Skip for Now while optional and nothing
+/// sends the person to the web. Skip for now while optional and nothing
 /// is sent. The invites sent scroll under the title while the actions
 /// stay put (`pinsActions`).
 final class OnboardingTeammatesViewController: CloudStageViewController, UITextFieldDelegate, OnboardingStepScreen {
     private let session: Session
     private let web: URL?
     let emailField = CloudField(prefix: nil, placeholder: Strings.CloudOnboarding.emailPlaceholder)
-    let status = CloudStageViewController.bodyLabel("")
-    /// Lets the flow go on to the next step (Continue).
-    var released: (() -> Void)?
-    private var letGo = false
 
     struct Sent {
         var email: String?
@@ -31,7 +28,7 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
     private var linksOnly = false
     /// No invite route on this server: the web.
     private var unsupported = false
-    /// The status line says what went wrong, gone once the address changes.
+    /// The toast says what went wrong, gone once the address changes.
     private var saysProblem = false
 
     init(context: AppContext, session: Session, handle: String, optional: Bool, web: URL?) {
@@ -41,9 +38,18 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
                    primary: Strings.CloudOnboarding.sendInvite, secondary: optional ? Strings.CloudOnboarding.skip : nil)
         // However many are sent, Send Invite and Continue stay in place.
         pinsActions = true
+        raisesHeader = true
     }
 
-    var holds: Bool { !sent.isEmpty && !letGo }
+    /// The gate was done when the step came, or turned done on it.
+    private var gateDone = false
+
+    /// Continue once the field is empty, as after a send; more can still
+    /// be sent.
+    func showDone(_ leave: @escaping @MainActor () -> Void) {
+        gateDone = true
+        update()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -59,7 +65,7 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
         field.accessibilityLabel = Strings.CloudOnboarding.emailLabel
         field.delegate = self
         field.addTarget(self, action: #selector(edited), for: .editingChanged)
-        for subview in [emailField, status] { content.addSubview(subview) }
+        content.addSubview(emailField)
         update()
     }
 
@@ -90,16 +96,16 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
             primary.title = Text.openWeb
             primary.isEnabled = web != nil
         } else if linksOnly {
-            primary.title = sent.isEmpty ? Text.shareInviteLink : Strings.CloudConnect.continueAction
+            primary.title = sent.isEmpty && !gateDone ? Text.shareInviteLink : Strings.CloudConnect.continueAction
             primary.isEnabled = true
-        } else if email.isEmpty, !sent.isEmpty {
+        } else if email.isEmpty, !sent.isEmpty || gateDone {
             primary.title = Strings.CloudConnect.continueAction
             primary.isEnabled = true
         } else {
             primary.title = Text.sendInvite
             primary.isEnabled = EmailAddress.looksValid(email)
         }
-        secondary?.isHidden = !sent.isEmpty
+        if !sent.isEmpty || gateDone { secondary?.isHidden = true }
         relayout()
     }
 
@@ -107,17 +113,12 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
         if unsupported {
             if let web { await UIApplication.shared.open(web) }
         } else if linksOnly {
-            if sent.isEmpty { await invite(email: nil) } else { release() }
-        } else if email.isEmpty, !sent.isEmpty {
-            release()
+            if sent.isEmpty && !gateDone { await invite(email: nil) } else { session.onboarding.send(.leave("teammates")) }
+        } else if email.isEmpty, !sent.isEmpty || gateDone {
+            session.onboarding.send(.leave("teammates"))
         } else {
             await invite(email: email)
         }
-    }
-
-    private func release() {
-        letGo = true
-        released?()
     }
 
     func invite(email: String?) async {
@@ -127,17 +128,18 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
         defer { emailField.text.isEnabled = true; secondary?.isEnabled = true; update() }
         do {
             let invite = try await session.client.invite(email: email)
+            Analytics.shared.inviteCreated(email: email != nil, owner: false, onboarding: true, connection: session.accountID)
             add(Sent(email: email, invite: invite))
             if email == nil { share(invite, from: rows.last?.join) }
             else { emailField.text.text = "" }
             // The gate is done now; the step holds until Continue.
-            _ = try? await session.readOnboarding()
+            try? await session.onboarding.read()
         } catch TeamInviteRefusal.emailNotConfigured {
             linksOnly = true
-            say(Strings.CloudOnboarding.noEmail, problem: false)
+            say(Strings.CloudOnboarding.noEmail)
         } catch TeamInviteRefusal.unsupported {
             unsupported = true
-            say(Strings.CloudOnboarding.invitesOnWeb, problem: false)
+            say(Strings.CloudOnboarding.invitesOnWeb)
         } catch TeamInviteRefusal.refused(let message) {
             say(message ?? Strings.CloudOnboarding.inviteFailed)
         } catch {
@@ -160,7 +162,8 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
                 }
             }
             row.title.string = email
-            row.subtitle.string = sent.invite.emailFailed ? Text.emailFailed : Text.inviteSent
+            // As desktop's: the address alone, Invited at the end; one not mailed says so under it.
+            row.subtitle.string = sent.invite.emailFailed ? Text.emailFailed : ""
             row.state = sent.invite.emailFailed && sent.invite.link != nil ? .join : .joined
             row.picture.image = AvatarPlaceholderImages.cached(seed: email, side: side) ?? AvatarPlaceholderImages.pending(side: side)
             Task { [weak row] in
@@ -201,23 +204,18 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
         }
     }()
 
-    func say(_ problem: String?) { say(problem, problem: true) }
-
-    private func say(_ text: String?, problem: Bool) {
-        status.string = text ?? ""
-        saysProblem = problem && text != nil
-        status.textColor = UIColor(problem ? Palette.textDestructive : Palette.startTextSecondary)
-        relayout()
+    func say(_ problem: String?) {
+        saysProblem = problem != nil
+        warn(problem)
     }
 
     // MARK: Layout
 
-    /// The field, the invites sent under it, then the status line in room
-    /// kept for it.
+    /// The field and the invites sent under it.
     private func items(width: CGFloat, steady: Bool = false) -> [CloudColumnLayout.Item] {
         let field = CloudColumnLayout.Item(height: emailField.isHidden ? 0 : CloudField.height)
         let sent = steady ? [] : rows.map { CloudColumnLayout.Item(height: $0.height, gap: 12) }
-        return [field] + sent + [.init(height: steady ? Self.statusRoom : Self.statusHeight(status, width: width), gap: 12)]
+        return [field] + sent
     }
 
     override func contentHeight(width: CGFloat) -> CGFloat { CloudColumnLayout.stack(items(width: width), width: width).height }
@@ -227,7 +225,6 @@ final class OnboardingTeammatesViewController: CloudStageViewController, UITextF
         let frames = CloudColumnLayout.stack(items(width: content.bounds.width), width: content.bounds.width).frames
         emailField.setLayoutFrame(frames[0])
         for (index, row) in rows.enumerated() { row.setLayoutFrame(frames[index + 1]) }
-        status.setLayoutFrame(frames[frames.count - 1])
     }
 }
 #endif

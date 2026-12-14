@@ -19,6 +19,7 @@ extension Strings {
         static let codePlaceholder = "6-digit code"
         static let verify = "Verify"
         static let resend = "Resend code"
+        /// Told to VoiceOver; on screen Resend code's countdown starting again says it.
         static let resent = "We sent a new code."
         static let changeEmail = "Change email"
 

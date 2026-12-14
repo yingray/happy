@@ -4,6 +4,12 @@ import Foundation
 /// links: a bad direct code must never authorize a relay terminal.
 public struct PairingLink: Equatable, Sendable {
     public static let prefix = "happy://direct?"
+    /// Happy Desktop's one QR code: an app link that opens the app when it
+    /// is installed and the store when it isn't. What follows the prefix is
+    /// exactly a `happy://direct?` code's bundle, kept in the fragment so it
+    /// never reaches link.happy.page's server. Matched exactly: any other
+    /// scheme, host, path or fragment is not a pairing code.
+    public static let appLinkPrefix = "https://link.happy.page/#1/direct?"
     public let address: String
     public let publicUrl: String?
     public let port: UInt16
@@ -11,8 +17,15 @@ public struct PairingLink: Equatable, Sendable {
     public let name: String
     public let expiresAt: Date
 
+    /// `text` with an app link's bundle written as the `happy://direct?`
+    /// code it carries; anything else unchanged.
+    public static func directCode(_ text: String) -> String {
+        guard text.hasPrefix(appLinkPrefix), text.count > appLinkPrefix.count else { return text }
+        return prefix + text.dropFirst(appLinkPrefix.count)
+    }
+
     public static func isAgentConnection(_ text: String) -> Bool {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = directCode(text.trimmingCharacters(in: .whitespacesAndNewlines))
         return URLComponents(string: text).map { $0.scheme?.lowercased() == "happy" && $0.host?.lowercased() == "direct" } ?? text.lowercased().hasPrefix("happy://direct")
     }
 
@@ -33,7 +46,7 @@ public struct PairingLink: Equatable, Sendable {
                 hasA = values.contains(.a); hasP = values.contains(.p); hasU = values.contains(.u)
             }
         }
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = Self.directCode(text.trimmingCharacters(in: .whitespacesAndNewlines))
         guard text.hasPrefix(Self.prefix), text.utf8.count <= 16384,
               let data = CanonicalBase64URL.decode(String(text.dropFirst(Self.prefix.count))),
               let bundle = try? JSONDecoder().decode(Bundle.self, from: data) else { throw PairingError.invalidCode }
@@ -63,14 +76,18 @@ public struct PairingLink: Equatable, Sendable {
 
 public enum PairingError: Error, Equatable, Sendable, LocalizedError {
     case invalidCode, updateRequired, expired, rejected, invalidProof, invalidResponse, unavailable, revoked
+    /// The code's one pairing has been started already: refused while it
+    /// had yet to run out, so used (or replaced by a newer code).
+    case used
     /// The server's `happy.toml` turned phone pairing off.
     case turnedOff
 
     public var errorDescription: String? {
         switch self {
-        case .invalidCode: "This pairing code is invalid. Show a new code in Happy Agent and scan it."
+        case .invalidCode: "This pairing code is invalid. Show a new code in Happy on your computer and scan it."
         case .updateRequired: "Update Happy to use this pairing code."
-        case .expired: "This pairing has expired. Show a new code in Happy Agent."
+        case .expired: "This pairing code has expired. Show a new code in Happy on your computer."
+        case .used: "This pairing code was already used. Show a new code in Happy on your computer."
         case .rejected: "Pairing was rejected. Generate a new code and compare the emoji again."
         case .invalidProof: "The agent could not be verified. Show a new pairing code."
         case .invalidResponse: "The agent returned an invalid response."

@@ -10,6 +10,8 @@
 	</array>
 	<key>com.apple.developer.associated-domains</key>
 	<array>
+		<string>applinks:happybases.com</string>
+		<string>applinks:*.happybases.com</string>
 		<string>applinks:join.happy.engineering</string>
 	</array>
 </dict>

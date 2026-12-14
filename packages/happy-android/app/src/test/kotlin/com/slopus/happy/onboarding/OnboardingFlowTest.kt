@@ -1,0 +1,232 @@
+package com.slopus.happy.onboarding
+
+import com.slopus.happy.onboarding.OnboardingGate.Kind
+import com.slopus.happy.onboarding.OnboardingGate.Requirement
+import com.slopus.happy.onboarding.OnboardingGate.Scope
+import com.slopus.happy.onboarding.OnboardingGate.Status
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+/** The onboarding flow's transitions: what the server answers and the person does, and where each goes. */
+class OnboardingFlowTest {
+    private fun gate(id: String, kind: Kind, status: Status = Status.Open, requirement: Requirement = Requirement.Optional) =
+        OnboardingGate(id, Scope.Member, requirement, status, kind = kind)
+
+    private val profile = gate("profile", Kind.Profile)
+    private val inference = gate("inference", Kind.Inference(emptyList(), freeModel = false))
+    private val walk = CloudOnboarding(false, gates = listOf(profile, inference))
+    private val nothingLeft = CloudOnboarding(false, gates = listOf(profile.copy(status = Status.Done)))
+    private val finished = CloudOnboarding(true, gates = listOf(profile.copy(status = Status.Done), inference.copy(status = Status.Done)))
+
+    private fun run(flow: OnboardingFlow, vararg events: Event): Next = events.fold(Next(flow)) { next, event -> step(next.flow, event).let { Next(it.flow, it.complete ?: next.complete) } }
+
+    @Test
+    fun aStepKeptOnThePhoneCoversHomeThenOpensOverItAndTheCoverGoesOnceItIsInPlace() {
+        val opened = step(OnboardingFlow(onboarding = walk), Event.Opened()).flow
+        assertTrue(opened.covered)
+        // Not over another screen: only over home.
+        assertEquals(Screen.Away, opened.screen)
+        val walking = step(opened, Event.Shown(Top.Home)).flow
+        assertEquals(Screen.Walking, walking.screen)
+        assertEquals("profile", walking.plan?.current?.id)
+        val shown = run(walking, Event.Shown(Top.Walk), Event.Settled).flow
+        assertFalse(shown.covered)
+        assertEquals(Screen.Walking, shown.screen)
+    }
+
+    @Test
+    fun nothingKeptMeansNoCoverAndTheWalkOpensOnceRead() {
+        val opened = run(OnboardingFlow(), Event.Opened(), Event.Shown(Top.Home)).flow
+        assertFalse(opened.covered)
+        assertEquals(Screen.Away, opened.screen)
+        assertEquals(Screen.Walking, step(opened, Event.Read(walk)).flow.screen)
+    }
+
+    @Test
+    fun walkingToTheEndCompletesAndAJoinLandsInTheChiefOfStaff() {
+        val walking = run(OnboardingFlow(onboarding = walk), Event.Opened(joined = true), Event.Shown(Top.Home), Event.Shown(Top.Walk)).flow
+        val second = step(walking, Event.Leave("profile")).flow
+        assertEquals("inference", second.plan?.current?.id)
+        val finishing = step(second, Event.Leave("inference"))
+        val screen = finishing.flow.screen as Screen.Finishing
+        assertEquals(Complete(screen.ticket), finishing.complete)
+        assertTrue(finishing.flow.walking)
+        // The last step stays on screen while the server answers.
+        assertEquals("inference", finishing.flow.plan?.current?.id)
+        // Nothing moves it meanwhile.
+        assertEquals(finishing.flow, run(finishing.flow, Event.Exit, Event.Leave("inference")).flow)
+        val landing = step(finishing.flow, Event.Completed(screen.ticket, "chief")).flow
+        assertEquals(Screen.Landing("chief"), landing.screen)
+        assertFalse(landing.joined)
+        val landed = run(landing, Event.Landed, Event.Read(finished), Event.Shown(Top.Other)).flow
+        assertEquals(Screen.Away, landed.screen)
+    }
+
+    @Test
+    fun anAnswerNobodyWaitsForChangesNothing() {
+        val finishing = run(OnboardingFlow(onboarding = walk), Event.Opened(), Event.Shown(Top.Home), Event.Leave("profile"), Event.Leave("inference")).flow
+        val ticket = (finishing.screen as Screen.Finishing).ticket
+        assertEquals(finishing, step(finishing, Event.Completed(ticket - 1, "chief")).flow)
+        assertEquals(finishing, step(finishing, Event.Landed).flow)
+        // Answered: the next answer to the same ticket is late.
+        val done = step(finishing, Event.Completed(ticket, null)).flow
+        assertEquals(Screen.Away, done.screen)
+        assertEquals(done, step(done, Event.Completed(ticket, "chief")).flow)
+    }
+
+    @Test
+    fun aWalkThatLeftAStepLandsButAQuietCompletionNeverDoes() {
+        val walked = run(OnboardingFlow(onboarding = CloudOnboarding(false, gates = listOf(profile))), Event.Opened(), Event.Shown(Top.Home), Event.Leave("profile"))
+        assertTrue(walked.flow.screen is Screen.Finishing)
+        val quiet = run(OnboardingFlow(onboarding = nothingLeft), Event.Opened(), Event.Shown(Top.Home))
+        val ticket = quiet.complete!!.ticket
+        assertEquals(Screen.Away, step(quiet.flow, Event.Completed(ticket, "chief")).flow.screen)
+    }
+
+    @Test
+    fun saveAndExitPutsTheWalkAwayUntilAStepBlocks() {
+        val walking = run(OnboardingFlow(onboarding = walk), Event.Opened(), Event.Shown(Top.Home), Event.Shown(Top.Walk)).flow
+        val away = step(walking, Event.Exit).flow
+        assertEquals(Screen.Away, away.screen)
+        assertTrue(away.later)
+        assertEquals(Screen.Away, run(away, Event.Shown(Top.Home), Event.Read(walk)).flow.screen)
+        val blocking = walk.copy(gates = listOf(profile, inference.copy(requirement = Requirement.Required, blocking = true)))
+        val resumed = run(away, Event.Shown(Top.Home), Event.Read(blocking)).flow
+        assertEquals(Screen.Walking, resumed.screen)
+        // ✕ while a step blocks closes the walk onto home too, and home stays until the server is opened again.
+        val closed = step(resumed, Event.Exit).flow
+        assertEquals(Screen.Away, closed.screen)
+        assertTrue(closed.closed)
+        assertEquals(Screen.Away, run(closed, Event.Shown(Top.Home), Event.Read(blocking), Event.Settled).flow.screen)
+        assertEquals(Screen.Walking, run(closed, Event.Opened(), Event.Shown(Top.Home)).flow.screen)
+    }
+
+    @Test
+    fun aLateContinueCannotPassAnotherStep() {
+        val first = run(OnboardingFlow(onboarding = walk), Event.Shown(Top.Home)).flow
+        assertEquals(first, step(first, Event.Leave("inference")).flow)
+    }
+
+    /** Steve's report: ✕ on a required Connect your AI, then the server again, must show that step, not a finished onboarding. */
+    @Test
+    fun reenteringAServerWhoseRequiredStepIsStillOpenShowsThatStep() {
+        val required = inference.copy(requirement = Requirement.Required, blocking = true)
+        val blocked = walk.copy(gates = listOf(profile, required))
+        val walking = run(OnboardingFlow(onboarding = blocked), Event.Opened(joined = true), Event.Shown(Top.Home), Event.Shown(Top.Walk), Event.Settled, Event.Leave("profile")).flow
+        assertEquals("inference", walking.pinned)
+        val closed = run(walking, Event.Exit, Event.Shown(Top.Home), Event.Read(blocked))
+        assertEquals(Screen.Away, closed.flow.screen)
+        assertFalse(closed.flow.covered)
+        assertEquals(null, closed.complete)
+        val reentered = run(closed.flow, Event.Shown(Top.Other), Event.Opened(), Event.Shown(Top.Home))
+        assertEquals(Screen.Walking, reentered.flow.screen)
+        assertEquals("inference", reentered.flow.pinned)
+        assertTrue(reentered.flow.covered)
+        assertEquals(null, reentered.complete)
+    }
+
+    @Test
+    fun saveAndExitDoesNotLandLaterOrPinTheOldStepInFrontOfANewBlocker() {
+        val saved = run(OnboardingFlow(onboarding = walk), Event.Opened(joined = true), Event.Shown(Top.Home), Event.Exit).flow
+        assertFalse(saved.covered)
+        assertEquals(Screen.Away, step(saved, Event.Read(finished)).flow.screen)
+        val blocker = inference.copy(blocking = true)
+        val blocked = walk.copy(gates = listOf(profile.copy(status = Status.Done), blocker))
+        assertEquals("inference", step(saved, Event.Read(blocked)).flow.pinned)
+    }
+
+    @Test
+    fun aBlockerResolvedWhileAwayDoesNotReopenAsAPinnedStep() {
+        val blocking = walk.copy(gates = listOf(profile.copy(blocking = true)))
+        val left = run(OnboardingFlow(onboarding = blocking), Event.Shown(Top.Home), Event.Exit).flow
+        assertEquals(Screen.Away, left.screen)
+        assertTrue(left.closed)
+        val reopened = run(left, Event.Shown(Top.Other), Event.Read(finished), Event.Opened(), Event.Shown(Top.Home)).flow
+        assertEquals(Screen.Away, reopened.screen)
+        assertFalse(reopened.walking)
+        assertFalse(reopened.covered)
+    }
+
+    @Test
+    fun aJoinWithNothingToWalkLandsUnderTheCover() {
+        val landing = run(OnboardingFlow(onboarding = nothingLeft), Event.Opened(joined = true), Event.Shown(Top.Home))
+        val screen = landing.flow.screen as Screen.Finishing
+        assertFalse(landing.flow.walking)
+        assertTrue(landing.flow.covered)
+        // The cover waits for the landing, which always answers.
+        assertTrue(step(landing.flow, Event.Settled).flow.covered)
+        val home = step(landing.flow, Event.Completed(screen.ticket, null)).flow
+        assertEquals(Screen.Away, home.screen)
+        assertFalse(home.covered)
+        val chief = step(landing.flow, Event.Completed(screen.ticket, "chief")).flow
+        assertTrue(chief.covered)
+        // Covered until the conversation is in place.
+        assertTrue(run(chief, Event.Landed, Event.Shown(Top.Other)).flow.covered)
+        assertFalse(run(chief, Event.Landed, Event.Shown(Top.Other), Event.Settled).flow.covered)
+    }
+
+    @Test
+    fun withNothingAPhoneShowsLeftItIsCompletedOnceQuietly() {
+        val quiet = run(OnboardingFlow(onboarding = nothingLeft), Event.Opened(), Event.Shown(Top.Home))
+        assertEquals(Screen.Away, quiet.flow.screen)
+        assertEquals(Complete(1), quiet.complete)
+        val again = run(quiet.flow, Event.Read(nothingLeft), Event.Shown(Top.Other), Event.Shown(Top.Home), Event.Opened())
+        assertTrue(again.complete == null)
+        // Finished, or a server without gates: nothing to complete.
+        assertTrue(run(OnboardingFlow(onboarding = finished), Event.Opened(), Event.Shown(Top.Home)).complete == null)
+        assertTrue(run(OnboardingFlow(onboarding = CloudOnboarding(true, legacy = true)), Event.Opened(joined = true), Event.Shown(Top.Home)).complete == null)
+    }
+
+    @Test
+    fun theStackFollowsTheScreen() {
+        val walking = run(OnboardingFlow(onboarding = walk), Event.Opened(), Event.Shown(Top.Home), Event.Shown(Top.Walk)).flow
+        // The walk gone from under the person (another screen replaced it): still walking, put back over home.
+        assertEquals(Screen.Walking, run(walking, Event.Shown(Top.Other), Event.Shown(Top.Home)).flow.screen)
+        // A walk restored on top with a step to show is the walk; with none, it is taken down.
+        assertEquals(Screen.Walking, run(OnboardingFlow(onboarding = walk), Event.Shown(Top.Walk)).flow.screen)
+        assertEquals(Screen.Away, run(OnboardingFlow(onboarding = finished), Event.Shown(Top.Walk)).flow.screen)
+    }
+
+    /**
+     * Any order of answers and taps: a wait is always one ticket, a late
+     * answer never moves anything, every Complete is answered by leaving
+     * Finishing, and there is never a walk without an answer to walk.
+     */
+    @Test
+    fun randomWalksKeepTheRules() {
+        val answers = listOf(walk, nothingLeft, finished, walk.copy(gates = listOf(inference.copy(requirement = Requirement.Required, blocking = true))))
+        repeat(500) { seed ->
+            val random = Random(seed)
+            var flow = OnboardingFlow(onboarding = answers.random(random).takeIf { random.nextBoolean() })
+            val pending = mutableListOf<Int>()
+            repeat(60) {
+                val event = when (random.nextInt(9)) {
+                    0 -> Event.Opened(random.nextBoolean(), random.nextBoolean())
+                    1 -> Event.Read(answers.random(random))
+                    2 -> Event.Shown(Top.entries.random(random))
+                    3 -> Event.Leave(flow.plan?.current?.id ?: "profile")
+                    4 -> Event.Exit
+                    5 -> Event.Completed(pending.randomOrNull(random) ?: random.nextInt(5), if (random.nextBoolean()) "chief" else null)
+                    6 -> Event.Landed
+                    else -> Event.Settled
+                }
+                val next = step(flow, event)
+                val waiting = (flow.screen as? Screen.Finishing)?.ticket
+                if (event is Event.Completed) {
+                    if (event.ticket == waiting) assertTrue(next.flow.screen !is Screen.Finishing)
+                    else assertEquals(flow, next.flow)
+                }
+                next.complete?.let { effect ->
+                    assertTrue(effect.ticket !in pending)
+                    pending += effect.ticket
+                }
+                if (next.flow.screen == Screen.Walking) assertNotEquals(null, next.flow.plan?.current)
+                flow = next.flow
+            }
+        }
+    }
+}

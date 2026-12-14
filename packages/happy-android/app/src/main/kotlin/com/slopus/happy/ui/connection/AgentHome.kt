@@ -1,5 +1,7 @@
 package com.slopus.happy.ui.connection
 
+import com.slopus.happy.ui.home.HomeAnnouncementArea
+
 import com.slopus.happy.ui.conversation.refusalText
 import androidx.compose.ui.platform.LocalResources
 import com.slopus.happy.ui.call.voiceTouch
@@ -8,8 +10,9 @@ import com.slopus.happy.call.CallControl
 import androidx.compose.material3.FloatingActionButtonDefaults
 import com.slopus.happy.BuildConfig
 import androidx.compose.ui.platform.LocalContext
-import com.slopus.happy.ui.voice.rememberMicrophonePermission
+import com.slopus.happy.ui.call.rememberMicrophonePermission
 import com.slopus.happy.ui.call.CallFixtures
+import com.slopus.happy.ui.call.activity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -63,9 +66,9 @@ import com.slopus.happy.search.SearchClient
 import com.slopus.happy.search.SearchHit
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.RememberObserver
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -77,10 +80,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.slopus.happy.AppGraph
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,10 +94,9 @@ import androidx.navigation.NavHostController
 import androidx.navigation.NavDestination.Companion.hasRoute
 import com.slopus.happy.connection.AgentConnection
 import com.slopus.happy.ui.HomeRoute
-import java.util.WeakHashMap
-import java.util.concurrent.ConcurrentHashMap
 import com.slopus.happy.R
 import com.slopus.happy.artifacts.ArtifactRef
+import com.slopus.happy.artifacts.CollaborativeType
 import com.slopus.happy.conversation.HeldConversations
 import com.slopus.happy.ui.conversation.makeConversation
 import com.slopus.happy.ui.conversation.Typesetter
@@ -108,17 +113,17 @@ import com.slopus.happy.ui.chat.MessageLiftSpec
 import androidx.compose.ui.platform.LocalDensity
 import com.slopus.happy.agent.AgentFeed
 import com.slopus.happy.agent.AgentFeedRow
+import com.slopus.happy.agent.homePage
+import com.slopus.happy.ui.tablet.DrawerButton
+import com.slopus.happy.ui.tablet.LocalMainPanel
 import com.slopus.happy.agent.AgentLinkStatus
 import com.slopus.happy.agent.TeamUser
 import com.slopus.happy.connection.LinkState
 import com.slopus.happy.ui.chat.rememberShownLinkState
 import com.slopus.happy.ui.conversation.linkState
-import com.slopus.happy.ui.components.Alert
-import com.slopus.happy.ui.components.AlertButton
 import com.slopus.happy.ui.components.TopBar
 import com.slopus.happy.ui.components.GlassBarLayout
 import com.slopus.happy.ui.components.GlassSpec
-import com.slopus.happy.ui.components.HappyAlert
 import com.slopus.happy.ui.components.HomeCardSpec
 import com.slopus.happy.ui.components.Icon
 import com.slopus.happy.ui.components.LoadingIndicator
@@ -137,9 +142,10 @@ import com.slopus.happy.ui.theme.HappyTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import com.slopus.happy.agent.PinChange
 
 /** Everything an agent connection's home asks of the app. */
 @Immutable
@@ -154,23 +160,19 @@ class AgentHomeActions(
     val onSwitchAccount: (String) -> Unit,
     /** Scans a code and adds the Happy account or agent connection it is for. */
     val onAdd: () -> Unit,
+    /** The account menu's Connect: Happy Cloud or Local Happy ([com.slopus.happy.ui.connection.LocalConnect]). */
+    val onConnect: () -> Unit = onAdd,
     /** Opens the agent's artifacts, one Surface, and one artifact. */
     val onOpenArtifacts: () -> Unit = {},
+    val onOpenSpace: (String, Boolean) -> Unit = { _, _ -> },
     val onOpenSurface: (AgentFeedRow.Surface) -> Unit = {},
     val onOpenArtifact: (ArtifactRef) -> Unit = {},
     /** Opens the person's Feed on this computer. */
     val onOpenFeed: () -> Unit = {},
-    /**
-     * Leaves a Surface ([com.slopus.happy.agent.AgentSession.leaveSurface]):
-     * null once left, else the agent's words for its refusal, empty where
-     * it gave none. Null here offers no Leave.
-     */
-    val onLeaveSurface: (suspend (AgentFeedRow.Surface) -> String?)? = null,
     /** Signs a team server in again, once its sign-in expired (edge SSO). */
     val onSignIn: () -> Unit = {},
     /** Opens new work with "+"'s sheet up, for its first message's picture. */
     val onComposeWithPicture: () -> Unit = onCompose,
-    val onOpenTodos: () -> Unit = {},
     val onOpenPlugins: () -> Unit = {},
     val onOpenPipelines: () -> Unit = {},
     /** Starts a voice call on this connection ([com.slopus.happy.call.CallController]); null shows no voice button. */
@@ -184,8 +186,19 @@ class AgentHomeActions(
     /** Projects belong to self-hosted connections, never Cloud. */
     val projectsAvailable: Boolean = true,
     val notificationsAvailable: Boolean = false,
+    /** The agent signs provider accounts in (health's `capabilities.providerSignIn`), so search finds Inference. */
+    val providerAccountsAvailable: Boolean = false,
+    val cloudSettingsAvailable: Boolean = false,
+    /** `GET /v0/payments` answers ([com.slopus.happy.agent.AgentSession.billingAvailable]), so search finds Billing. */
+    val billingAvailable: Boolean = false,
     /** Opens a team member's profile; null where there are none (any server but Happy Cloud's), and search finds no people. */
     val onOpenPerson: ((userId: String) -> Unit)? = null,
+    /** Changes the person's pins ([com.slopus.happy.agent.AgentSession.changePins]); null offers no Pin. */
+    val onPinChange: ((PinChange) -> Unit)? = null,
+    /** What the Channels and Direct messages rows do; null on a server without Happy Messaging. */
+    val messaging: com.slopus.happy.ui.messaging.MessagingRowActions? = null,
+    /** Discards a draft task (archives it): its held row's Discard draft. */
+    val onDiscardDraft: ((taskId: String) -> Unit)? = null,
 )
 
 /** A Material icon button around one of the app's glyphs, at Material's 24. */
@@ -231,7 +244,8 @@ internal fun AgentTopBar(
  * Home while an agent connection is open: a top bar ([AgentTopBar]) with the
  * account menu (the agent's own picture) as its navigation, the agent's
  * name as its title (the link's status in its place while on its way, [BarTitle]),
- * and search and settings as its actions. No composer. Then the
+ * and search and settings as its actions; on a phone with the drawer the
+ * drawer's ☰ comes first and settings is the drawer's. No composer. Then the
  * conversations ([AgentHomeList]), with new chat as a floating button at
  * the bottom end, or a state page while there are none to show. Search swaps the bar for a
  * search bar of the same height, and the results fade in over home on its
@@ -269,13 +283,13 @@ fun AgentHomeScreen(
     // As the tablet's sidebar, home wears its chrome (iOS f3ac778cb): search is a field at the top of the list,
     // settings and compose a bar at its foot, and the bar holds the account and its name alone.
     val sidebar = LocalSidebarHome.current
+    // On a phone with the drawer (an agent connection's), Settings and home's places are the drawer's: home is its
+    // bots, tasks and projects, and its bar starts with the drawer's ☰, then the account menu.
+    val drawer = sidebar == null && LocalMainPanel.current?.drawer == true
+    val shownFeed = remember(feed, drawer) { if (drawer) feed.withoutPlaces() else feed }
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val focus = LocalFocusManager.current
-    val scope = rememberCoroutineScope()
-    // The Surface whose Leave waits on the confirm, and a refused one's name and the agent's reason.
-    var confirmingLeave by remember { mutableStateOf<AgentFeedRow.Surface?>(null) }
-    var leaveRefused by remember { mutableStateOf<Pair<String, String>?>(null) }
     val closeSearch = {
         focus.clearFocus()
         searching = false
@@ -292,7 +306,7 @@ fun AgentHomeScreen(
         if (atStart) listState.scrollToItem(0)
     }
 
-    val items = remember(feed) { agentHomeItems(feed) }
+    val items = remember(shownFeed) { agentHomeItems(shownFeed) }
     // New work takes the screen, so the search gives it back first (iOS); everything else leaves it for coming back.
     val compose = {
         closeSearch()
@@ -302,7 +316,6 @@ fun AgentHomeScreen(
     val untitled = stringResource(R.string.session_new_chat)
     val artifacts = stringResource(R.string.artifacts_title)
     val feedTitle = stringResource(R.string.feed_title)
-    val todos = stringResource(R.string.agent_search_todos)
     val plugins = stringResource(R.string.plugins_title)
     val pipelines = stringResource(R.string.pipelines_title)
     val words = rememberAgentSearchWords()
@@ -337,16 +350,20 @@ fun AgentHomeScreen(
                 is AgentFeedRow.Folder -> row.name
                 is AgentFeedRow.Surface -> row.name
                 AgentFeedRow.Artifacts -> artifacts
+                is AgentFeedRow.OpenSpace -> null
                 AgentFeedRow.Plugins -> plugins
                 AgentFeedRow.Pipelines -> pipelines
                 is AgentFeedRow.Feed -> feedTitle
-                AgentFeedRow.Todos -> todos
-                is AgentFeedRow.Section -> null
+                is AgentFeedRow.Channel -> "#${row.name}"
+                is AgentFeedRow.DirectMessage -> row.people.joinToString(", ") { it.name }.ifBlank { null }
+                is AgentFeedRow.MessagingAdd, is AgentFeedRow.Section, is AgentFeedRow.PinGroupHeader, AgentFeedRow.RecentHeading -> null
             }
         }
         // Only the answer to what is typed now joins in; an earlier query's would bring in what no longer answers.
-        val answer = remote?.takeIf { it.query == query.trim().take(SearchClient.MAX_QUERY) }
-        agentSearchResults(feed, query, label, words, searchEntries.first, searchEntries.second, sources, answer, people = actions.onOpenPerson != null)
+        val answer = remote?.takeIf { it.query == query.trim().take(SearchClient.MAX_QUERY) }?.let { found ->
+            if (feed.spaces) found else found.copy(hits = found.hits.filterNot { it is SearchHit.Space })
+        }
+        agentSearchResults(feed, query, label, words, searchEntries.first, searchEntries.second, sources, answer, people = actions.onOpenPerson != null, cloud = actions.cloudSettingsAvailable)
     }
 
     // One ground under the bar and the page, the chat's own (surface), light and dark; the cards sit on it, as on iOS.
@@ -358,10 +375,12 @@ fun AgentHomeScreen(
         !feed.loaded && !status.needsAction -> HomePhase.Loading
         !feed.loaded -> HomePhase.Unavailable
         // Fixed places alone are no home yet: the first chat is.
-        feed.rows.all { it is AgentFeedRow.Section || it == AgentFeedRow.Artifacts || it == AgentFeedRow.Plugins || it == AgentFeedRow.Pipelines || it is AgentFeedRow.Feed || it == AgentFeedRow.Todos } -> HomePhase.Empty
+        shownFeed.rows.all { it is AgentFeedRow.Section || it.homePage } -> HomePhase.Empty
         else -> HomePhase.List
     }
     val chatPreview = remember { ChatPreview() }
+    // Pinning, where the server keeps pins and the person may start work.
+    val pins = rememberPinControls(feed, actions.onPinChange.takeIf { actions.canCompose }, actions.onDiscardDraft)
     val previewBlur = with(LocalDensity.current) { MessageLiftSpec.blur.toPx() }
     Box(Modifier.fillMaxSize()) {
         GlassBarLayout(
@@ -387,19 +406,19 @@ fun AgentHomeScreen(
                     AgentTopBar(
                         tag = AgentHomeTags.BAR,
                         container = ground,
-                        navigationIcon = { AccountMenuButton(accounts, actions.onSwitchAccount, actions.onAdd) },
+                        navigationIcon = { AgentHomeLeading(drawer, accounts, actions.onSwitchAccount, actions.onConnect) },
                         title = { BarTitle(name, link, AgentHomeTags.TITLE, AgentHomeTags.STATUS) },
                         actions = {
                             if (sidebar == null) {
                                 BarIconButton(Ionicon.SearchOutline, stringResource(R.string.tools_names_search), { searching = true }, Modifier.testTag(AgentHomeTags.SEARCH))
-                                BarIconButton(Ionicon.SettingsOutline, stringResource(R.string.settings_title), actions.onSettings, Modifier.testTag(AgentHomeTags.SETTINGS))
+                                if (!drawer) BarIconButton(Ionicon.SettingsOutline, stringResource(R.string.settings_title), actions.onSettings, Modifier.testTag(AgentHomeTags.SETTINGS))
                             }
                         },
                         inset = HomeCardSpec.inset,
                     )
                 }
             },
-        ) { top ->
+        ) { barTop -> HomeAnnouncementArea(barTop, enabled = !searching) { top ->
             Box(modifier = Modifier.fillMaxSize()) {
                 val barFoot = top - GlassSpec.feather
                 // The sidebar's results start under its search field's rest; the list fades from under them.
@@ -435,13 +454,14 @@ fun AgentHomeScreen(
                             selected = sidebar?.selected,
                             onOpen = actions.onOpenConversation,
                             onOpenArtifacts = actions.onOpenArtifacts,
+                            onOpenSpace = actions.onOpenSpace,
                             onOpenFeed = actions.onOpenFeed,
-                            onOpenTodos = actions.onOpenTodos,
                             onOpenPlugins = actions.onOpenPlugins,
                             onOpenPipelines = actions.onOpenPipelines,
+                            messaging = actions.messaging,
                             onOpenSurface = actions.onOpenSurface,
-                            onLeaveSurface = actions.onLeaveSurface?.let { { surface: AgentFeedRow.Surface -> confirmingLeave = surface } },
                             onHold = preview?.let { { row, source -> chatPreview.open(row, source) } },
+                            pins = pins,
                             // The list starts under the glass bar and scrolls on beneath it.
                             contentPadding = PaddingValues(top = top),
                             // The notice is the list's first row (iOS ba0d7da0e): it comes and goes as a row does, the rows it
@@ -514,10 +534,6 @@ fun AgentHomeScreen(
                             focus.clearFocus()
                             actions.onOpenFeed()
                         },
-                        onOpenTodos = {
-                            focus.clearFocus()
-                            actions.onOpenTodos()
-                        },
                         onOpenPlugins = {
                             focus.clearFocus()
                             actions.onOpenPlugins()
@@ -551,63 +567,10 @@ fun AgentHomeScreen(
                     SidebarFootBar(if (feed.loaded && actions.canCompose) stringResource(R.string.agent_search_new_task) else null, actions.onSettings, compose, onVoice = actions.onVoice)
                 }
             }
-        }
+        } }
         // Over the bar too: the whole screen blurs under a held row's preview.
-        if (preview != null) ChatPreviewOverlay(chatPreview, actions.onOpenConversation, preview)
-    }
-    val refusals = LocalResources.current
-    LeaveSurfaceDialogs(
-        confirming = confirmingLeave,
-        refused = leaveRefused,
-        onConfirm = { surface ->
-            actions.onLeaveSurface?.let { leave ->
-                scope.launch { leave(surface)?.let { reason -> leaveRefused = surface.name to refusals.refusalText(reason) } }
-            }
-        },
-        onDismissConfirm = { confirmingLeave = null },
-        onDismissRefused = { leaveRefused = null },
-    )
-}
-
-/**
- * Leaving a Surface, after its row's Leave: first "Leave “name”?" with what
- * that does, Cancel or Leave; the row then goes at once. If the agent
- * refuses, the row is back and "Couldn't leave “name”" says why, in the
- * agent's words or, where it gave none, that it didn't answer (iOS shows
- * the same words in home's notice).
- */
-@Composable
-private fun LeaveSurfaceDialogs(
-    confirming: AgentFeedRow.Surface?,
-    refused: Pair<String, String>?,
-    onConfirm: (AgentFeedRow.Surface) -> Unit,
-    onDismissConfirm: () -> Unit,
-    onDismissRefused: () -> Unit,
-) {
-    if (confirming != null) {
-        HappyAlert(
-            Alert(
-                title = stringResource(R.string.surface_leave_title, confirming.name),
-                message = stringResource(R.string.surface_leave_message),
-                buttons = listOf(
-                    AlertButton(stringResource(R.string.common_cancel)),
-                    AlertButton(stringResource(R.string.surface_leave)) { onConfirm(confirming) },
-                ),
-                cancelable = false,
-            ),
-            onDismiss = onDismissConfirm,
-        )
-    }
-    if (refused != null) {
-        val (name, reason) = refused
-        HappyAlert(
-            Alert(
-                title = stringResource(R.string.surface_leave_failed, name),
-                message = reason.ifEmpty { stringResource(R.string.surface_leave_no_answer) },
-                buttons = listOf(AlertButton(stringResource(R.string.common_ok))),
-            ),
-            onDismiss = onDismissRefused,
-        )
+        if (preview != null) ChatPreviewOverlay(chatPreview, actions.onOpenConversation, menu = { row -> pins?.taskActions(row).orEmpty() }, content = preview)
+        pins?.Dialogs()
     }
 }
 
@@ -619,17 +582,19 @@ private const val SEARCH_DEBOUNCE_MS = 120L
 
 /**
  * What a result the daemon found opens, as the phone's own row of the
- * same thing would: its conversation (a message's too), Surface, todo's
- * list, event's calendar, artifact or vault item. A project or worktree opens nothing,
+ * same thing would: its conversation (a message's too), Surface, the
+ * artifact (a document's, a todo's list, an event's calendar) or vault
+ * item. A project or worktree opens nothing,
  * as on home.
  */
 private fun openHit(hit: SearchHit, actions: AgentHomeActions): (() -> Unit)? = when (hit) {
     is SearchHit.Agent -> { { actions.onOpenConversation(hit.agentId) } }
     is SearchHit.Message -> { { actions.onOpenConversation(hit.agentId) } }
-    is SearchHit.Document -> { { actions.onOpenSurface(AgentFeedRow.Surface(hit.surfaceId, hit.name, SurfaceReader.DOCUMENT)) } }
+    is SearchHit.Document -> { { actions.onOpenArtifact(ArtifactRef(hit.surfaceId, 1, CollaborativeType.DOCUMENT, hit.name, followsLatest = true)) } }
     is SearchHit.Surface -> { { actions.onOpenSurface(AgentFeedRow.Surface(hit.surfaceId, hit.name, hit.surfaceType)) } }
-    is SearchHit.Todo -> { { actions.onOpenSurface(AgentFeedRow.Surface(hit.surfaceId, "", SurfaceReader.TODO)) } }
-    is SearchHit.CalendarEvent -> { { actions.onOpenSurface(AgentFeedRow.Surface(hit.surfaceId, "", "calendar")) } }
+    is SearchHit.Todo -> { { actions.onOpenArtifact(ArtifactRef(hit.surfaceId, 1, CollaborativeType.TODO, "", followsLatest = true)) } }
+    is SearchHit.CalendarEvent -> { { actions.onOpenArtifact(ArtifactRef(hit.surfaceId, 1, CollaborativeType.CALENDAR, "", followsLatest = true)) } }
+    is SearchHit.Space -> { { actions.onOpenSpace(hit.spaceId, hit.publishedVersion == null) } }
     is SearchHit.Artifact -> { { actions.onOpenArtifact(ArtifactRef(hit.artifactId, 1, hit.artifactType, hit.title, followsLatest = true)) } }
     is SearchHit.VaultFile -> { { actions.onOpenVaultItem(hit.surfaceId, hit.fileId, false, hit.name) } }
     is SearchHit.VaultFolder -> { { actions.onOpenVaultItem(hit.surfaceId, hit.folderId, true, hit.name) } }
@@ -645,6 +610,7 @@ private fun rememberAgentSearchWords(): AgentSearchWords {
     return remember(resources, configuration) {
         AgentSearchWords(
             actions = resources.getString(R.string.agent_search_actions),
+            space = resources.getString(R.string.spaces_space),
             settings = resources.getString(R.string.settings_title),
             surfaceType = { type -> resources.getString(surfaceTypeName(type)) },
             artifactType = { type -> resources.getString(artifactTypeName(type)) },
@@ -658,19 +624,16 @@ private fun rememberAgentSearchWords(): AgentSearchWords {
             people = resources.getString(R.string.agent_search_people),
             notJoined = resources.getString(R.string.agent_search_not_joined),
             taskNotJoined = resources.getString(R.string.agent_search_task_not_joined),
-            openTodos = { count -> resources.getQuantityString(R.plurals.agent_search_open_todos, count, count) },
         )
     }
 }
 
 /** A Surface kind's name (desktop's `surfaceTypeLabel`), which a query finds it by too. */
 private fun surfaceTypeName(type: String): Int = when (type) {
-    SurfaceReader.TODO -> R.string.agent_search_kind_todo
-    "calendar" -> R.string.agent_search_kind_calendar
     "system_monitor" -> R.string.agent_search_kind_system_monitor
     "vault" -> R.string.vaults_kind
     "chat" -> R.string.agent_search_kind_chat
-    else -> R.string.agent_search_kind_document
+    else -> R.string.agent_search_kind_shared
 }
 
 /** An artifact type's name (desktop's `happyAgentArtifactTypeLabel`). */
@@ -680,7 +643,10 @@ private fun artifactTypeName(type: String): Int = when (type) {
     "image" -> R.string.agent_search_kind_image
     "image_series" -> R.string.agent_search_kind_image_series
     "video" -> R.string.agent_search_kind_video
-    "document" -> R.string.agent_search_kind_document
+    "document" -> R.string.artifact_kind_document
+    CollaborativeType.DOCUMENT -> R.string.agent_search_kind_document
+    CollaborativeType.TODO -> R.string.agent_search_kind_todo
+    CollaborativeType.CALENDAR -> R.string.agent_search_kind_calendar
     "gen_ui" -> R.string.artifact_kind_gen_ui
     else -> R.string.agent_search_kind_artifact
 }
@@ -698,7 +664,7 @@ private fun rememberSearchEntries(actions: AgentHomeActions, endSearch: () -> Un
     val connect = stringResource(R.string.agent_search_connect_agent)
     val scan = stringResource(R.string.onboarding_scan_button)
     val openSettings = stringResource(R.string.agent_search_open_settings)
-    val index = agentSettingsIndex(projectsAvailable = actions.projectsAvailable, notificationsAvailable = actions.notificationsAvailable)
+    val index = agentSettingsIndex(projectsAvailable = actions.projectsAvailable, notificationsAvailable = actions.notificationsAvailable, providerAccountsAvailable = actions.providerAccountsAvailable, cloud = actions.cloudSettingsAvailable, billingAvailable = actions.billingAvailable)
     return remember(actions, newTask, newTaskPicture, connect, scan, openSettings, index) {
         // happy-ios HomeViewController.quickActions (7a605f6ce). Connect and Scan both open the
         // scanner here: Android's one Add scanner takes a computer's, a terminal's or an agent's code.
@@ -820,33 +786,96 @@ fun AgentHome(
     onSettingsRow: (AgentSettingsRow) -> Unit,
     onComposeWithPicture: () -> Unit = onCompose,
     onOpenArtifacts: () -> Unit = {},
+    onOpenSpace: (String, Boolean) -> Unit = { _, _ -> },
     onOpenSurface: (AgentFeedRow.Surface) -> Unit = {},
     onOpenArtifact: (ArtifactRef) -> Unit = {},
     onOpenFeed: () -> Unit = {},
     /** Signs the team server at [server] in again ([AgentConnection.server]). */
     onSignIn: (server: String) -> Unit = {},
-    onOpenTodos: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
     onOpenPipelines: () -> Unit = {},
     onOpenVaultItem: (surfaceId: String, itemId: String, folder: Boolean, name: String) -> Unit = { _, _, _, _ -> },
     /** Opens a team member's profile, which only a Happy Cloud server has. */
     onOpenPerson: (userId: String) -> Unit = {},
+    /** Where home's Channels and Direct messages go, on a server with Happy Messaging. */
+    messaging: com.slopus.happy.ui.messaging.MessagingHomeNavigation? = null,
 ) {
     val agents by graph.agentConnections.accounts.collectAsStateWithLifecycle()
     val connection = agents.firstOrNull { it.id == id } ?: return
     // A team server whose session ended shows its Sign in and nothing else; signed in again, a new session opens.
-    if (connection.sessionEnded) {
-        val add = LocalAddFlow.current
+    if (connection.sessionEnded || connection.needsKeptCloudProfile) {
         AgentSignedOutHome(
             name = connection.name.takeIf { it.isNotBlank() } ?: stringResource(R.string.account_kind_agent),
             accounts = rememberAccountMenu(graph),
             onSwitchAccount = rememberHomeAccountSwitch(graph),
-            onAdd = { add?.scan() },
+            onAdd = com.slopus.happy.ui.home.rememberConnectAction(),
             onSignIn = { connection.server?.let(onSignIn) },
+            needsProfile = connection.needsKeptCloudProfile,
         )
         return
     }
-    SignedInAgentHome(graph, id, agents, onOpenConversation, onCompose, onSettings, onSettingsRow, onComposeWithPicture, onOpenArtifacts, onOpenSurface, onOpenArtifact, onOpenFeed, onSignIn, onOpenTodos, onOpenPlugins, onOpenPipelines, onOpenVaultItem, onOpenPerson)
+    // A Happy Cloud server that bans its member: that, still signed in. A waitlisted one is never open (its waitlist page shows it).
+    if (connection.access == com.slopus.happy.connection.ServerAccess.Banned) {
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
+        AgentRestrictedHome(
+            name = connection.name.takeIf { it.isNotBlank() } ?: stringResource(R.string.account_kind_agent),
+            access = connection.access,
+            accounts = rememberAccountMenu(graph),
+            onSwitchAccount = rememberHomeAccountSwitch(graph),
+            onAdd = com.slopus.happy.ui.home.rememberConnectAction(),
+            onCheck = { scope.launch { graph.agentConnections.recheckAccess(id) } },
+        )
+        return
+    }
+    // Paired just now with a computer still being set up, or a Happy Cloud server whose setup was handed to a computer:
+    // its home waits for that, and opens by itself once it is done.
+    if (connection.awaitsSetup) {
+        val session = remember(id) { graph.agentSessions.session(id) }
+        val status = session?.status?.collectAsStateWithLifecycle()?.value
+        // Removed, too new or signed out comes first: home says that itself.
+        if (session != null && status != null && !status.needsAction) {
+            val said by session.setupCompleted.collectAsStateWithLifecycle()
+            val updating by session.homeUpdating.collectAsStateWithLifecycle()
+            val draining by session.draining.collectAsStateWithLifecycle()
+            val scope = androidx.compose.runtime.rememberCoroutineScope()
+            AgentSetupWaitHome(
+                name = connection.name.takeIf { it.isNotBlank() } ?: stringResource(R.string.account_kind_agent),
+                link = rememberShownLinkState(status.linkState(updating, rememberNetworkPath(), draining)),
+                waiting = said == false,
+                accounts = rememberAccountMenu(graph),
+                onSwitchAccount = rememberHomeAccountSwitch(graph),
+                onAdd = com.slopus.happy.ui.home.rememberConnectAction(),
+                // Asked only of a computer that is answering; one being reached says so in the bar.
+                onCheck = { if (session.status.value == AgentLinkStatus.Connected) session.checkSetup() },
+                onOpen = { scope.launch { session.openWithoutSetup() } },
+                cloud = session.onboarding != null,
+            )
+            return
+        }
+    }
+    SignedInAgentHome(graph, id, agents, onOpenConversation, onCompose, onSettings, onSettingsRow, onComposeWithPicture, onOpenArtifacts, onOpenSpace, onOpenSurface, onOpenArtifact, onOpenFeed, onSignIn, onOpenPlugins, onOpenPipelines, onOpenVaultItem, onOpenPerson, messaging)
+}
+
+/**
+ * Home's bar start: with the drawer (Steve) its ☰ first, then the
+ * account's picture, which still switches; without, the picture alone.
+ * Every home of an agent connection wears it, signed in or not.
+ */
+@Composable
+internal fun AgentHomeLeading(
+    drawer: Boolean,
+    accounts: AccountMenu,
+    onSwitchAccount: (String) -> Unit,
+    onAdd: () -> Unit,
+) {
+    if (drawer) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            DrawerButton()
+            AccountMenuButton(accounts, onSwitchAccount, onAdd)
+        }
+    } else {
+        AccountMenuButton(accounts, onSwitchAccount, onAdd)
+    }
 }
 
 /**
@@ -861,6 +890,7 @@ fun AgentSignedOutHome(
     onSwitchAccount: (String) -> Unit,
     onAdd: () -> Unit,
     onSignIn: () -> Unit,
+    needsProfile: Boolean = false,
 ) {
     val ground = HappyTheme.colors.surface
     GlassBarLayout(
@@ -871,34 +901,36 @@ fun AgentSignedOutHome(
             AgentTopBar(
                 tag = AgentHomeTags.BAR,
                 container = ground,
-                navigationIcon = { AccountMenuButton(accounts, onSwitchAccount, onAdd) },
+                navigationIcon = { AgentHomeLeading(LocalMainPanel.current?.drawer == true, accounts, onSwitchAccount, onAdd) },
                 title = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag(AgentHomeTags.TITLE)) },
                 inset = HomeCardSpec.inset,
             )
         },
-    ) { top ->
+    ) { barTop -> HomeAnnouncementArea(barTop) { top ->
         StatePage(
             tag = AgentHomeTags.SIGNED_OUT,
             icon = Ionicon.LogIn,
             title = null,
-            body = stringResource(R.string.team_server_error_sign_in_required),
-            action = stringResource(R.string.team_server_sign_in_again) to onSignIn,
+            body = stringResource(if (needsProfile) R.string.team_server_profile_required else R.string.team_server_error_sign_in_required),
+            action = stringResource(if (needsProfile) R.string.team_server_add_name else R.string.team_server_sign_in_again) to onSignIn,
             modifier = Modifier.padding(top = top - GlassSpec.feather),
         )
-    }
+    } }
 }
 
 /**
  * Back to home when the open connection [connectionId]'s team server
  * session ends with a page of it over home: none stays up, as nothing of
- * it is kept. Only on the change, so a sign-in under way stays.
+ * it is kept. Only on the change, so a sign-in under way stays. So too
+ * when its Happy Cloud server refuses its member ([AgentConnection.access]):
+ * home says why.
  */
 @Composable
 internal fun SessionEndedEffect(graph: AppGraph, nav: NavHostController, connectionId: String?) {
     if (connectionId == null) return
     LaunchedEffect(graph, nav, connectionId) {
         graph.agentConnections.accounts
-            .map { list -> list.firstOrNull { it.id == connectionId }?.sessionEnded == true }
+            .map { list -> list.firstOrNull { it.id == connectionId }?.let { it.sessionEnded || it.access != com.slopus.happy.connection.ServerAccess.Active } == true }
             .distinctUntilChanged()
             .drop(1)
             .collect { ended ->
@@ -918,24 +950,28 @@ private fun SignedInAgentHome(
     onSettingsRow: (AgentSettingsRow) -> Unit,
     onComposeWithPicture: () -> Unit,
     onOpenArtifacts: () -> Unit,
+    onOpenSpace: (String, Boolean) -> Unit,
     onOpenSurface: (AgentFeedRow.Surface) -> Unit,
     onOpenArtifact: (ArtifactRef) -> Unit,
     onOpenFeed: () -> Unit,
     onSignIn: (server: String) -> Unit,
-    onOpenTodos: () -> Unit,
     onOpenPlugins: () -> Unit,
     onOpenPipelines: () -> Unit,
     onOpenVaultItem: (surfaceId: String, itemId: String, folder: Boolean, name: String) -> Unit,
     onOpenPerson: (userId: String) -> Unit,
+    messagingNavigation: com.slopus.happy.ui.messaging.MessagingHomeNavigation?,
 ) {
+    val scope = rememberCoroutineScope()
     val session = remember(id) { graph.agentSessions.session(id) } ?: return
     val people by session.team.users.collectAsStateWithLifecycle()
-    val feed by session.feed.collectAsStateWithLifecycle()
+    val home by session.feed.collectAsStateWithLifecycle()
+    val feed = com.slopus.happy.ui.spaces.withOpenedSpaces(home, id)
     val status by session.status.collectAsStateWithLifecycle()
     val updating by session.homeUpdating.collectAsStateWithLifecycle()
+    val draining by session.draining.collectAsStateWithLifecycle()
     val notice by session.notice.collectAsStateWithLifecycle()
     val settings by graph.settings.settings.collectAsStateWithLifecycle()
-    val link = rememberShownLinkState(status.linkState(updating, rememberNetworkPath()))
+    val link = rememberShownLinkState(status.linkState(updating, rememberNetworkPath(), draining))
     // Fully drawn (cold start's timeToFullDisplay, research/cold-start.md): home past its loader.
     ReportDrawnWhen { feed.loaded || status != AgentLinkStatus.Connecting }
     com.slopus.happy.diagnostics.TimingMark("home.rows", feed.loaded)
@@ -949,7 +985,12 @@ private fun SignedInAgentHome(
     val permissions by session.permissions.collectAsStateWithLifecycle()
     val canCompose = permissions.canWrite
     val canAskChief = permissions.allows(com.slopus.happy.agent.Permission.BOTS_MANAGE)
-    val actions = remember(graph, session, onOpenConversation, onCompose, onComposeWithPicture, onSettings, onSettingsRow, onOpenArtifacts, onOpenSurface, onOpenArtifact, onOpenFeed, add, switchAccount, onSignIn, onOpenTodos, onOpenPlugins, onOpenPipelines, voice, onOpenVaultItem, onOpenPerson, canCompose, canAskChief) {
+    val providerSignIn by session.providerSignInAvailable.collectAsStateWithLifecycle()
+    val billing by session.billingAvailable.collectAsStateWithLifecycle()
+    val connect = com.slopus.happy.ui.home.rememberConnectAction()
+    val push = servesPush(graph, id)
+    val (messaging, messagingNotice) = com.slopus.happy.ui.messaging.rememberMessagingRowActions(session, permissions, messagingNavigation)
+    val actions = remember(messaging, graph, session, push, onOpenConversation, onCompose, onComposeWithPicture, onSettings, onSettingsRow, onOpenArtifacts, onOpenSpace, onOpenSurface, onOpenArtifact, onOpenFeed, add, connect, switchAccount, onSignIn, onOpenPlugins, onOpenPipelines, voice, onOpenVaultItem, onOpenPerson, canCompose, canAskChief, providerSignIn, billing) {
         AgentHomeActions(
             onOpenConversation = onOpenConversation,
             onCompose = onCompose,
@@ -958,22 +999,28 @@ private fun SignedInAgentHome(
             onSettingsRow = onSettingsRow,
             onSwitchAccount = switchAccount,
             onAdd = { add?.scan() },
+            onConnect = connect,
             onOpenArtifacts = onOpenArtifacts,
-            onOpenTodos = onOpenTodos,
+            onOpenSpace = onOpenSpace,
             onOpenPlugins = onOpenPlugins,
             onOpenPipelines = onOpenPipelines,
             onOpenSurface = onOpenSurface,
             onOpenArtifact = onOpenArtifact,
             onOpenFeed = onOpenFeed,
-            onLeaveSurface = { session.leaveSurface(it.id) },
             onSignIn = { graph.agentConnections.accounts.value.firstOrNull { it.id == id }?.server?.let(onSignIn) },
             onVoice = voice.takeIf { canCompose },
             onOpenVaultItem = onOpenVaultItem,
             canCompose = canCompose,
             canAskChief = canAskChief,
             projectsAvailable = !session.client.cloud,
-            notificationsAvailable = session.client.cloud,
+            notificationsAvailable = push,
+            providerAccountsAvailable = providerSignIn && !session.client.cloud,
+            cloudSettingsAvailable = session.client.cloud,
+            billingAvailable = billing,
             onOpenPerson = onOpenPerson.takeIf { session.client.cloud },
+            onPinChange = session::changePins,
+            messaging = messaging,
+            onDiscardDraft = { taskId -> scope.launch { session.archive("task", taskId) } },
         )
     }
     CompositionLocalProvider(LocalAgentPictures provides session.pictures) {
@@ -985,14 +1032,14 @@ private fun SignedInAgentHome(
             actions = actions,
             profileRequired = agents.firstOrNull { it.id == id }?.profileRequired == true,
             link = link,
-            notice = notice,
+            notice = notice ?: messagingNotice,
             preview = { row -> ConversationPreview(session, row, settings.userMessageBubbleColor) },
             listState = rememberAgentHomeListState(graph, id),
             searchSources = remember(session) {
-                { read -> withContext(Dispatchers.IO) { AgentSearchSources.read(session.catalog.value, session.feed.value, { key -> session.cachedResource(key) ?: read[key] }, session.intents.pending.value) } }
+                { read -> withContext(Dispatchers.IO) { AgentSearchSources.read(session.catalog.value, { key -> session.cachedResource(key) ?: read[key] }) } }
             },
             searchReads = remember(session) {
-                { withContext(Dispatchers.IO) { AgentSearchSources.reads(session.feed.value, session::cachedResource) { path -> session.client.decode<JsonObject>("GET", path) } } }
+                { withContext(Dispatchers.IO) { AgentSearchSources.reads(session::cachedResource) { path -> session.client.decode<JsonObject>("GET", path) } } }
             },
             search = remember(session) { { query -> session.search(query) } },
             people = people,
@@ -1031,33 +1078,40 @@ internal class PreviewHold(val hold: HeldConversations.Hold) : RememberObserver 
 }
 
 /**
- * Where each agent connection's home list sits (first item, offset), out
- * here because the tablet shell swaps the phone's home for the sidebar's at
- * the breakpoint, and the sidebar leaves while hidden, which throws the list
- * away (iOS 50f34ed9f keeps its rows in place). Keyed by connection, so one
- * never opens on another's place; as legacy home's
- * [com.slopus.happy.ui.home.HomeServices.homeListOffsets].
+ * Home's list for connection [id], rebuilt where it last was ([AgentHomePlaces]) and recording where it goes.
+ * Rows that moved meanwhile (a relaunch, new activity) are checked by key once laid out: the row is put back
+ * where it was if it is on screen, else the list opens at its top.
  */
-private val agentHomePlaces = WeakHashMap<AppGraph, ConcurrentHashMap<String, Pair<Int, Int>>>()
-
-internal fun agentHomePlaces(graph: AppGraph): ConcurrentHashMap<String, Pair<Int, Int>> =
-    synchronized(agentHomePlaces) { agentHomePlaces.getOrPut(graph) { ConcurrentHashMap() } }
-
-/** Home's list for connection [id], rebuilt where it last was and recording where it goes. */
 @Composable
 internal fun rememberAgentHomeListState(graph: AppGraph, id: String): LazyListState {
-    val places = remember(graph) { agentHomePlaces(graph) }
-    val state = remember(id) {
-        val saved = places[id]
-        LazyListState(saved?.first ?: 0, saved?.second ?: 0)
-    }
+    val places = graph.agentHomePlaces
+    val saved = remember(id) { places[id] }
+    val state = remember(id) { LazyListState(saved?.index ?: 0, saved?.offset ?: 0) }
     LaunchedEffect(state, id) {
-        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }
-            .distinctUntilChanged()
-            .collect { places[id] = it }
+        if (saved?.key != null) {
+            val shown = snapshotFlow { state.layoutInfo.visibleItemsInfo }.first { it.isNotEmpty() }
+            if (shown.firstOrNull { it.index == state.firstVisibleItemIndex }?.key != saved.key) {
+                val moved = shown.firstOrNull { it.key == saved.key }
+                state.requestScrollToItem(moved?.index ?: 0, if (moved != null) saved.offset else 0)
+            }
+        }
+        try {
+            snapshotFlow { state.place() }.distinctUntilChanged().collect { places.showing(id, it) }
+        } finally {
+            places.left(id, state.place())
+        }
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { places.left(id, state.place(), showing = true) }
     return state
 }
+
+/** Where the list is; at its very top no key, so a notice that came meanwhile shows above the rows. */
+private fun LazyListState.place() = AgentHomePlaces.Place(
+    firstVisibleItemIndex,
+    firstVisibleItemScrollOffset,
+    if (firstVisibleItemIndex == 0 && firstVisibleItemScrollOffset == 0) null
+    else layoutInfo.visibleItemsInfo.firstOrNull { it.index == firstVisibleItemIndex }?.key as? String,
+)
 
 /**
  * Debug builds only, for screenshots and test runs: an intent's
@@ -1072,7 +1126,8 @@ internal fun rememberAgentHomeListState(graph: AppGraph, id: String): LazyListSt
  */
 @Composable
 private fun CallLaunchHooks(graph: AppGraph, voice: () -> Unit) {
-    val intent = (LocalContext.current as? android.app.Activity)?.intent ?: return
+    // The context is LocalizedContent's wrapper of the activity.
+    val intent = LocalContext.current.activity()?.intent ?: return
     LaunchedEffect(intent) {
         val delayMillis = intent.getLongExtra("happy.call.delay", 0L)
         val fixture = intent.getStringExtra("happy.call.fixture")

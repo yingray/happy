@@ -124,6 +124,10 @@ public final class AccountController {
         self.agentConnections.onChange = { [weak self] in
             guard let self else { return }
             self.notifyAccounts()
+            // The one open put on the waitlist: it closes, as if it were gone.
+            if case .agentConnection = self.state, let account = self.agentConnections.active, account.waitlisted == true {
+                return self.closeWaitlisted(account.id)
+            }
             if case .agentConnection = self.state, let account = self.agentConnections.active { self.state = .agentConnection(account) }
         }
     }
@@ -164,7 +168,8 @@ public final class AccountController {
             return summary
         }
         guard showsAgentConnections else { return legacy }
-        return legacy + agentConnections.accounts.sorted { $0.addedAt < $1.addedAt }.map { account in
+        // A waitlisted server isn't one to switch to (`agentConnections.waitlisted`).
+        return legacy + agentConnections.usable.sorted { $0.addedAt < $1.addedAt }.map { account in
             var value = AccountSummary(id: account.id, serverURL: URL(string: "http://server.tailcat")!, name: account.name, avatarThumbhash: account.thumbhash, isActive: agentConnections.activeID == account.id, usesSharedItem: false)
             value.isAgentConnection = true; value.connectionStatus = account.status.title
             return value
@@ -311,7 +316,7 @@ public final class AccountController {
         guard !busy else { throw AccountSwitchError.operationInProgress }
         busy = true
         defer { finishOperation() }
-        if showsAgentConnections, agentConnections.accounts.contains(where: { $0.id == id }) {
+        if showsAgentConnections, agentConnections.usable.contains(where: { $0.id == id }) {
             try await activateAgentConnection(id)
             return
         }
@@ -374,7 +379,7 @@ public final class AccountController {
         do {
             try await agentConnections.restore()
             if openingAgentConnection, showsAgentConnections, agentConnections.active == nil {
-                let computers = agentConnections.accounts.filter { !$0.revoked }
+                let computers = agentConnections.usable.filter { !$0.revoked }
                 if let computer = computers.first(where: { $0.id == preferred }) ?? computers.first { try await agentConnections.select(computer.id) }
             }
             if showsAgentConnections, let active = agentConnections.active {
@@ -388,8 +393,9 @@ public final class AccountController {
         // A Happy account opens, not the connection the launch's tunnel was for.
         agentConnections.startup?.keep(nil)
         await restoreLegacy()
-        // Nothing chosen opens: a paired computer does.
-        if fallsBackToAgentConnection, showsAgentConnections, case .signedOut = state, pendingServerConfirmation == nil, let computer = agentConnections.accounts.first(where: { !$0.revoked }) ?? agentConnections.accounts.first {
+        // Nothing chosen opens: a paired computer does, unless the person
+        // left them all.
+        if fallsBackToAgentConnection, showsAgentConnections, !agentConnections.left, case .signedOut = state, pendingServerConfirmation == nil, let computer = agentConnections.usable.first(where: { !$0.revoked }) ?? agentConnections.usable.first {
             try? await activateAgentConnection(computer.id)
         }
     }
@@ -596,7 +602,7 @@ public final class AccountController {
         let teardown = agentConnections.forget(id)
         var handOff: Task<AccountSession?, Never>?
         if wasActive, case .agentConnection = state {
-            if let next = agentConnections.accounts.first {
+            if let next = agentConnections.usable.first {
                 agentConnections.open(next.id)
                 localSettings = settings(for: next.id)
                 state = .agentConnection(next)
@@ -671,13 +677,31 @@ public final class AccountController {
         }
     }
 
+    /// The open server's account was put on the waitlist: another
+    /// connection opens in its place, else what launch would open (a Happy
+    /// account, or the first screen). It stays kept, waitlisted.
+    private func closeWaitlisted(_ id: String) {
+        if let next = agentConnections.usable.first(where: { !$0.revoked }) ?? agentConnections.usable.first {
+            agentConnections.open(next.id)
+            localSettings = settings(for: next.id)
+            state = .agentConnection(next)
+            notifyAccounts()
+            return
+        }
+        agentConnections.open(nil)
+        localSettings = LocalSettings(storage: InMemoryKeyValueStore())
+        state = .signedOut
+        notifyAccounts()
+        Task { await self.restore() }
+    }
+
     /// No Happy account to open in place of the one gone: with none left,
     /// an agent where computers are a home of their own (no first screen
     /// between); otherwise nothing, or the next waiting for its server to be
     /// confirmed (`pendingServerConfirmation`).
     private func showWithoutHappyAccount() {
         if registry.entries.isEmpty, fallsBackToAgentConnection, showsAgentConnections,
-           let computer = agentConnections.accounts.first(where: { !$0.revoked }) ?? agentConnections.accounts.first {
+           let computer = agentConnections.usable.first(where: { !$0.revoked }) ?? agentConnections.usable.first {
             agentConnections.open(computer.id)
             localSettings = settings(for: computer.id)
             state = .agentConnection(computer)
@@ -1066,11 +1090,12 @@ public final class AccountController {
         scheduleProfilePersistence()
     }
 
-    public func addAgentConnection(_ credentials: AgentConnectionCredentials, name: String) async throws {
+    /// `awaitsSetup`: a pairing made just now (`AgentConnections.add`).
+    public func addAgentConnection(_ credentials: AgentConnectionCredentials, name: String, awaitsSetup: Bool = false) async throws {
         guard !busy else { throw AccountSwitchError.operationInProgress }
         busy = true; defer { finishOperation() }
         _ = await prepareStorageDirectory()
-        let account = try await agentConnections.add(credentials, name: name)
+        let account = try await agentConnections.add(credentials, name: name, awaitsSetup: awaitsSetup)
         isAddingAccount = false
         try await activateAgentConnection(account.id)
     }
@@ -1078,18 +1103,24 @@ public final class AccountController {
     /// Keeps a team server signed in to (`ServerSignInFlow`), or signs an
     /// account already there in again, and opens it.
     /// `open` false only keeps it: Happy Cloud's list joins several servers,
-    /// then opens one with `switchAccount(to:)`. Returns its id.
+    /// then opens one with `switchAccount(to:)`. Returns its id, and
+    /// whether it is new here (`added`) rather than one signed in again.
     @discardableResult
-    public func addServer(_ signedIn: ServerSignInFlow.SignedIn, open: Bool = true) async throws -> String {
+    /// `waitlisted` keeps a server whose account is on Happy Cloud's
+    /// waitlist, never opened (`AgentConnections.addServer`).
+    public func addServer(_ signedIn: ServerSignInFlow.SignedIn, open: Bool = true, waitlisted: Bool = false) async throws -> (id: String, added: Bool) {
         guard !busy else { throw AccountSwitchError.operationInProgress }
         busy = true; defer { finishOperation() }
         _ = await prepareStorageDirectory()
         let name = HappyCloud.serverName(signedIn.origin.value) ?? URLComponents(string: signedIn.origin.value)?.host ?? signedIn.origin.value
-        let account = try await agentConnections.addServer(signedIn.origin, signIn: signedIn.record, access: signedIn.access, name: name, instanceId: signedIn.instanceId, select: open)
-        guard open else { return account.id }
+        let known = Set(agentConnections.accounts.map(\.id))
+        let account = try await agentConnections.addServer(signedIn.origin, signIn: signedIn.record, access: signedIn.access, name: name, instanceId: signedIn.instanceId, select: open,
+                                                           waitlisted: waitlisted)
+        let added = !known.contains(account.id)
+        guard open, !waitlisted else { return (account.id, added) }
         isAddingAccount = false
         try await activateAgentConnection(account.id)
-        return account.id
+        return (account.id, added)
     }
 
     /// Shows or hides the paired computers. Hidden while one is open, the
@@ -1106,7 +1137,7 @@ public final class AccountController {
         defer { finishOperation() }
         if showsAgentConnections {
             guard fallsBackToAgentConnection, case .signedOut = state, pendingServerConfirmation == nil,
-                  let computer = agentConnections.accounts.first(where: { !$0.revoked }) ?? agentConnections.accounts.first else { return }
+                  let computer = agentConnections.usable.first(where: { !$0.revoked }) ?? agentConnections.usable.first else { return }
             try? await activateAgentConnection(computer.id)
             return
         }

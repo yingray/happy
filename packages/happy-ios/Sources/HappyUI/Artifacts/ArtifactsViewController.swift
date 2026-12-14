@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import HappyLayout
 import UIKit
@@ -6,19 +7,26 @@ import UltraView
 
 /// Desktop's fixed Artifacts row: every artifact of the computer in home's
 /// inset grouped cards, grouped by when it last changed (Today, Yesterday,
-/// the previous seven and thirty days, then by month), newest first. It
+/// the previous seven and thirty days, then by month), newest first, with
+/// "New" in the bar for a todo list or a document. It
 /// opens on the list it last showed, kept on the phone by the account's
 /// catalog (`SyncEngine.artifacts`, which follows its events and reads it
-/// whole after a gap), read again as it opens. The bar's search filters by title and kind. A row opens the artifact viewer on the latest version.
+/// whole after a gap), read again as it opens. The bar's search filters by title and kind. A row opens the artifact where it is
+/// edited, or the artifact viewer on the latest version (`ArtifactScreens`).
 final class ArtifactsViewController: UIViewController, UISearchResultsUpdating {
     private let session: Session
     private let feed: ArtifactCatalogFeed
     private let thumbnails: ArtifactThumbnails
     let list = CardListView()
     private lazy var searchController = UISearchController(searchResultsController: nil)
+    private let sections = UISegmentedControl(items: [Strings.Artifacts.title, Strings.Spaces.title])
+    private var spaceAccess: Watch?
+    private var spaces: SpacesViewController?
     private var pipeline: ApplyPipeline<ArtifactListInput, Applied, Output>?
     private var headerWatch: Watch?
     private var following: Task<Void, Never>?
+    private lazy var actions = ArtifactActions(session: session, controller: self)
+    private var accessWatch: Watch?
     /// What the rows on screen show, by ID.
     private(set) var artifacts: [String: ArtifactSummary] = [:]
 
@@ -91,6 +99,70 @@ final class ArtifactsViewController: UIViewController, UISearchResultsUpdating {
         headerWatch = session.watchHeader { [weak self] state in
             self?.navigationItem.title = Strings.HeaderStatus.title(state) ?? Strings.Artifacts.title
         }
+        accessWatch = session.watchAccess { [weak self] in self?.showNew() }
+        sections.accessibilityIdentifier = "artifacts-sections"
+        sections.selectedSegmentIndex = 0
+        sections.addAction(UIAction { [weak self] _ in self?.showSection() }, for: .valueChanged)
+        spaceAccess = session.watch { [weak self] snapshot in
+            guard let self else { return }
+            let available = snapshot.references.servesSpaces
+            guard (navigationItem.titleView === sections) != available else { return }
+            navigationItem.titleView = available ? sections : nil
+            if !available {
+                sections.selectedSegmentIndex = 0
+                showSection()
+            }
+        }
+        showNew()
+    }
+
+    /// Both catalogs share the bar, search field, and navigation stack. Only
+    /// keep a live Spaces subscription while that section is on screen.
+    private func showSection() {
+        let showSpaces = sections.selectedSegmentIndex == 1 && session.snapshot.references.servesSpaces
+        guard showSpaces != (spaces != nil) else { return }
+        list.isHidden = showSpaces
+        if showSpaces {
+            let panel = SpacesViewController(session: session)
+            spaces = panel
+            addChild(panel)
+            panel.view.frame = view.bounds
+            view.addSubview(panel.view)
+            panel.didMove(toParent: self)
+            HeaderBar.edge(panel.list.edge, in: self)
+            navigationItem.rightBarButtonItem = panel.reloadItem
+            searchController.searchBar.placeholder = Strings.Spaces.search
+            searchController.searchBar.searchTextField.accessibilityIdentifier = "spaces-search-field"
+            searchController.searchResultsUpdater = panel
+            panel.updateSearchResults(for: searchController)
+        } else {
+            spaces?.willMove(toParent: nil)
+            spaces?.view.removeFromSuperview()
+            spaces?.removeFromParent()
+            spaces = nil
+            navigationItem.rightBarButtonItem = nil
+            setUpBar()
+            updateInput()
+            showNew()
+        }
+    }
+
+    /// "New", where the computer makes todo lists and documents and the
+    /// person's role may write.
+    private func showNew() {
+        Task { [weak self] in
+            guard let self else { return }
+            let menu = await actions.newMenu { [weak self] artifact in self?.open(artifact) }
+            guard spaces == nil else { return }
+            guard let menu else {
+                navigationItem.rightBarButtonItem = nil
+                return
+            }
+            let item = UIBarButtonItem(image: UIImage(systemName: "plus"), menu: menu)
+            item.accessibilityLabel = Strings.Artifacts.new
+            item.accessibilityIdentifier = "artifacts-new"
+            navigationItem.rightBarButtonItem = item
+        }
     }
 
     /// The bar's own search, growing into a field in it, as Settings'.
@@ -107,6 +179,11 @@ final class ArtifactsViewController: UIViewController, UISearchResultsUpdating {
         definesPresentationContext = true
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        Analytics.shared.screenViewed(.artifacts)
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         // Today may be yesterday by now.
@@ -115,6 +192,7 @@ final class ArtifactsViewController: UIViewController, UISearchResultsUpdating {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        spaces?.view.frame = view.bounds
         list.maxWidth = ContentWidth.maxWidth
         list.frame = view.bounds
         let safe = view.safeAreaInsets
@@ -183,17 +261,21 @@ final class ArtifactsViewController: UIViewController, UISearchResultsUpdating {
 
     private func open(_ id: String) {
         guard let artifact = artifacts[id] else { return }
+        open(artifact)
+    }
+
+    private func open(_ artifact: ArtifactSummary) {
         openArtifact(artifact.artifact, session: session)
     }
 
     private func menu(_ id: String) -> UIMenu? {
         guard let artifact = artifacts[id] else { return nil }
         let title = artifact.title.isEmpty ? Strings.untitledArtifact : artifact.title
-        let link = CopyLinkItem.action(.reference(.init(kind: .artifact, id: id)), instanceId: session.instanceId, identifier: "artifact-copy-link")
+        let link = CopyLinkItem.action(.reference(.init(kind: .artifact, id: id)), in: session, identifier: "artifact-copy-link")
         return UIMenu(children: [
             UIAction(title: Strings.Artifacts.open, image: Glyphs.image("chevron-forward", size: 20)) { [weak self] _ in self?.open(id) },
             UIAction(title: Strings.Artifacts.copyTitle, image: Glyphs.image("copy-outline", size: 20)) { _ in UIPasteboard.general.string = title },
-        ] + [link].compactMap { $0 })
+        ] + [link].compactMap { $0 } + [UIMenu(options: .displayInline, children: [actions.menu(id)])])
     }
 
     /// A row's picture, still: the daemon's preview of its cover, else of
@@ -204,6 +286,10 @@ final class ArtifactsViewController: UIViewController, UISearchResultsUpdating {
     private func makeOverlay(_ overlay: CardOverlay, id: String) -> UIView? {
         guard let artifact = artifacts[id] else { return nil }
         let scale = traitCollection.displayScale
+        if overlay.kind == ArtifactListItems.pictureKind, let path = artifact.imagePath {
+            return FeedCoverView(image: path, width: 0, height: 0, thumbhash: artifact.imageThumbhash,
+                                 frame: overlay.frame, radius: overlay.radius, displayScale: scale, images: session.images)
+        }
         if overlay.kind == ArtifactListItems.thumbnailKind {
             if let path = artifact.entryPreviewPath, let entry = artifact.entry, let preview = entry.preview {
                 return FeedCoverView(image: path, width: preview.width, height: preview.height, thumbhash: entry.thumbhash,

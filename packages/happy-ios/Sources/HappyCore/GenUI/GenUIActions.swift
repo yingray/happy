@@ -16,6 +16,8 @@ public enum GenUIAction: Equatable, Sendable {
     case clusterSecret(GenUIClusterSecretPrefill)
     /// Open a plugin's page; the tap installs nothing.
     case plugin(id: String)
+    /// Open the connection's Billing page; the tap changes nothing.
+    case billing
     /// A type this client doesn't know, or one that breaks its schema, such
     /// as a secret carrying a value: drawn, never run.
     case unsupported
@@ -42,6 +44,7 @@ public enum GenUIAction: Equatable, Sendable {
             guard json.closed("type", "plugin"), let plugin = json["plugin"], plugin.closed("id"),
                   let id = plugin["id"]?.stringValue, !id.isEmpty else { return nil }
             return .plugin(id: id)
+        case "billing": return json.closed("type") ? .billing : nil
         default: return nil
         }
     }
@@ -182,25 +185,38 @@ public struct GenUIHost: Equatable, Sendable {
     public var secretActions: Bool
     /// Health's `capabilities.plugins`.
     public var plugins: Bool
+    /// Health's `capabilities.artifactActionResults`.
+    public var actionResults: Bool
 
-    public init(server: Server, origin: Bool, secretActions: Bool, plugins: Bool) {
+    /// Health's `secretActions` for this card: `artifactSecretActions` for an
+    /// artifact version, `inlineSecretActions` for an inline card a tool call
+    /// showed and the server recorded.
+    public init(server: Server, origin: Bool, secretActions: Bool, plugins: Bool, actionResults: Bool = false) {
         self.server = server
         self.origin = origin
         self.secretActions = secretActions
         self.plugins = plugins
+        self.actionResults = actionResults
     }
 
     public init(server: Server, origin: Bool, served: GenUIServed) {
-        self.init(server: server, origin: origin, secretActions: served.secretActions, plugins: served.plugins)
+        self.init(server: server, origin: origin, secretActions: served.secretActions, plugins: served.plugins, actionResults: served.actionResults)
     }
+
+    /// Whether a `plugin` element of this version is submitted once its
+    /// plugin is set up (`GenUIActionSubmission`): only an artifact
+    /// version's, with a live origin, on a server that keeps results.
+    public var submitsPlugins: Bool { origin && plugins && actionResults }
 
     public func enables(_ action: GenUIAction) -> Bool {
         switch action {
         case .message: origin
-        // The model wrote the address: only https opens.
-        case .open(let url): URL(string: url)?.scheme?.lowercased() == "https"
+        // The model wrote the address: only https or a Happy link opens.
+        case .open(let url): GenUIMessage.opens(url)
         case .copy: true
         case .plugin: plugins
+        // Only navigates; where Billing isn't offered it opens Settings.
+        case .billing: true
         case .secret: origin && server == .happyAgent && secretActions
         case .clusterSecret: origin && server == .cluster && secretActions
         case .tool, .unsupported: false
@@ -213,14 +229,21 @@ public struct GenUIHost: Equatable, Sendable {
 public struct GenUIServed: Equatable, Sendable {
     public var secretActions: Bool
     public var plugins: Bool
+    /// Keeps Gen UI action results (`GenUIActionResult`).
+    public var actionResults: Bool
+    /// Saves a recorded inline card's secret action through its tool call.
+    public var inlineSecretActions: Bool
 
-    public init(secretActions: Bool = false, plugins: Bool = false) {
+    public init(secretActions: Bool = false, plugins: Bool = false, actionResults: Bool = false, inlineSecretActions: Bool = false) {
         self.secretActions = secretActions
         self.plugins = plugins
+        self.actionResults = actionResults
+        self.inlineSecretActions = inlineSecretActions
     }
 
     public init(_ capabilities: AgentWire.Health.Capabilities?) {
-        self.init(secretActions: capabilities?.artifactSecretActions == true, plugins: capabilities?.plugins == true)
+        self.init(secretActions: capabilities?.artifactSecretActions == true, plugins: capabilities?.plugins == true,
+                  actionResults: capabilities?.artifactActionResults == true, inlineSecretActions: capabilities?.inlineSecretActions == true)
     }
 }
 

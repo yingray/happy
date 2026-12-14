@@ -30,6 +30,8 @@ final class WarmChats {
         fileprivate var intent: Int?
         /// The agents its items link, and what that was read from.
         fileprivate var linked: (items: [ChatItem], agents: [String: References.Entity], linked: Set<String>)?
+        /// Show thinking as its conversation was last told it.
+        fileprivate var thinking = false
 
         fileprivate init(agentId: String, conversation: Conversation, planner: ChatPlanner) {
             self.agentId = agentId
@@ -68,6 +70,8 @@ final class WarmChats {
     private var layout: (width: CGFloat, environment: TextEnvironment?)?
     /// Settings › Appearance › Group tool calls, as a screen opening now reads it.
     var groupsToolCalls: @Sendable () -> Bool = { true }
+    /// Settings › Appearance › Show thinking, as a conversation kept or begun now reads it.
+    var showsThinking: @Sendable () -> Bool = { false }
     private var references = References()
     /// The server and installation the conversations are on, which their
     /// screens plan with too (`ChatPlanner.Key`), so what is planned here is taken.
@@ -151,6 +155,12 @@ final class WarmChats {
     /// conversations held, and whether the path monitor can still call in.
     var watchedCount: Int { observers.count }
     var warmedCount: Int { chats.count }
+
+    /// `agentId`'s conversation, when it is read and kept here: where a Gen
+    /// UI action's optimistic message is drawn.
+    func loaded(_ agentId: String) -> Conversation? {
+        chats[agentId].flatMap { $0.snapshot.loaded ? $0.conversation : nil }
+    }
     var listensToPath: Bool { path.pathUpdateHandler != nil }
 
     /// Low Data Mode, Low Power Mode, a hot phone or a memory warning.
@@ -304,16 +314,25 @@ final class WarmChats {
         chat.following = Task { [weak self, weak chat] in
             for await snapshot in updates {
                 guard let self, let chat else { return }
+                // Its cards' elements, wherever they show, joined from its messages.
+                if snapshot.actionResults != chat.snapshot.actionResults {
+                    GenUIAnswers.join(self.client, agentId: chat.agentId, snapshot.actionResults)
+                }
                 chat.snapshot = snapshot
                 for watcher in chat.watchers.values { watcher(snapshot) }
                 if chat.watchers.isEmpty { self.replan(chat) }
             }
         }
-        Task { await conversation.start() }
+        chat.thinking = showsThinking()
+        Task { [thinking = chat.thinking] in
+            await conversation.showThinking(thinking)
+            await conversation.start()
+        }
         return chat
     }
 
     private func stop(_ chat: Chat) {
+        if !chat.snapshot.actionResults.isEmpty { GenUIAnswers.join(client, agentId: chat.agentId, []) }
         chat.following?.cancel()
         chat.planning?.cancel()
         let conversation = chat.conversation
@@ -344,12 +363,20 @@ final class WarmChats {
             return
         }
         guard let layout, chat.snapshot.loaded, chat.watchers.isEmpty else { return }
+        // Show thinking flipped since: its rows come again, planned again then.
+        let thinking = showsThinking()
+        if chat.thinking != thinking {
+            chat.thinking = thinking
+            let conversation = chat.conversation
+            Task { await conversation.showThinking(thinking) }
+        }
         var references = references
         references.subagents = chat.snapshot.subagentTitles
         references.instanceId = instanceId
+        references.server = HappyCloud.serverName(server)
         // As its screen opens it: runs of calls grouped, every finished turn folded.
         var memory = ToolSections.Memory()
-        let items = TurnFold.shown(chat.snapshot.items, working: chat.snapshot.working, queued: chat.snapshot.queued, grouped: groupsToolCalls(), expanded: [], memory: &memory)
+        let items = TurnFold.shown(chat.snapshot.items, working: chat.snapshot.working, queued: chat.snapshot.queued, grouped: groupsToolCalls(), expanded: [], memory: &memory, spaces: references.servesSpaces)
         // Only the work of what its messages link, as its screen narrows it.
         if chat.linked?.items != items || chat.linked?.agents != references.agents {
             chat.linked = (items, references.agents, items.reduce(into: Set<String>()) { $0.formUnion(references.agents(in: $1.text)) })

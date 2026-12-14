@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import HappyLayout
 import HappyStore
@@ -528,6 +529,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        Analytics.shared.sessionViewed()
         #if DEBUG
         composeTrace?.appeared()
         #endif
@@ -779,6 +781,10 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if isMovingFromParent, let facts, let home = account.homeFeed.latest,
+           ReviewRequests.isComplete(facts, session: session, settings: AccountSettings(home.settings)) {
+            ReviewRequests.shared.leaving(self)
+        }
         MessageLiftOverlay.putBack(from: self)
         if contentInstalled { keepStripOffset() }
         if ultraKeyboard?.isDriving == true { ultraKeyboard?.dismissImmediately() }
@@ -2203,7 +2209,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         case .copyMenu, .selectable, .markdownSelectable:
             // Long presses; see `chatList(_:hold:frame:at:)`.
             break
-        case .openMedia, .openArtifact, .openPipelineRun, .toggleTurn, .openURL, .linkButton:
+        case .openMedia, .openArtifact, .openPipelineRun, .toggleTurn, .openURL, .linkButton, .openPerson:
             // Only V2 conversations show media, artifacts, turns and tool screens.
             break
         case .toggleDownload(let ref):

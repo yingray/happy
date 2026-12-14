@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.hasTestTag
@@ -34,6 +36,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.slopus.happy.chat.ChatMessage
 import com.slopus.happy.chat.ChatRow
 import com.slopus.happy.chat.markdown.parseMarkdown
+import com.slopus.happy.chat.markdown.parseMessageMarkdown
 import com.slopus.happy.conversation.AgentInfo
 import com.slopus.happy.conversation.Block
 import com.slopus.happy.conversation.ConversationRow
@@ -45,6 +48,7 @@ import com.slopus.happy.ui.PHONE
 import com.slopus.happy.ui.browser.LinkOpener
 import com.slopus.happy.ui.browser.ProvideLinks
 import com.slopus.happy.ui.chat.AgentMessage
+import com.slopus.happy.ui.chat.LocalChatMathLayout
 import com.slopus.happy.ui.chat.MarkdownTags
 import com.slopus.happy.ui.chat.MessageCallbacks
 import com.slopus.happy.ui.chat.MessageTags
@@ -55,6 +59,9 @@ import com.slopus.happy.ui.layout.LocalWindowLayout
 import com.slopus.happy.ui.layout.contentMaxWidth
 import com.slopus.happy.ui.node
 import com.slopus.happy.ui.setHappyContent
+import io.ratex.DisplayItem
+import io.ratex.DisplayList
+import io.ratex.RaTeXColor
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -112,6 +119,36 @@ class ProseRowsTest {
     @After fun relax() {
         ProseThread.strict = false
         ProseSelection.selected = null
+    }
+
+    @Test fun `chat rows and relay Markdown place inline and display equations and keep invalid source`() {
+        val invalid = "\$\\doesNotExist{abc}\$"
+        val source = "Before \\(x^2\\) after\n\$\$\n\\frac{1}{2}\n\$\$\n$invalid"
+        val blocks = parseMessageMarkdown(source)
+        var relay by mutableStateOf(false)
+        rule.setHappyContent {
+            CompositionLocalProvider(LocalChatMathLayout provides { _, formula, _ ->
+                if (formula.latex.startsWith("\\doesNotExist")) null
+                else DisplayList(2.0, 1.0, 0.5, listOf(DisplayItem.Line(0.0, 0.75, 2.0, 0.05, RaTeXColor.Black)))
+            }) {
+                if (relay) {
+                    AgentMessage(ChatRow.AgentText(ChatMessage.AgentText("math", 0, source), blocks), MessageCallbacks())
+                } else {
+                    ConversationRowView(ConversationRow.Text("math:0", source, blocks), bubble, actions)
+                }
+            }
+        }
+        repeat(2) {
+            val inline = rule.onNodeWithTag(MarkdownTags.INLINE_MATH, useUnmergedTree = true)
+            val display = rule.onNodeWithTag(MarkdownTags.DISPLAY_MATH, useUnmergedTree = true)
+            inline.assertIsDisplayed()
+            display.assertIsDisplayed()
+            rule.onNodeWithText(invalid, useUnmergedTree = true).assertIsDisplayed()
+            val inlineBounds = inline.fetchSemanticsNode().boundsInRoot
+            val displayBounds = display.fetchSemanticsNode().boundsInRoot
+            assertTrue("the display occupies a separate centered line", displayBounds.top > inlineBounds.bottom && displayBounds.left > inlineBounds.left)
+            rule.runOnIdle { relay = true }
+        }
     }
 
     /** Lays [rows] out as a conversation's lane does: off the main thread, before they are shown. */
@@ -252,15 +289,8 @@ class ProseRowsTest {
             if (drawn) {
                 ConversationRowView(user, bubble, actions)
             } else {
-                Box(Modifier.fillMaxWidth().testTag(ConversationRowTags.ROW)) {
-                    UserMessage(
-                        ChatRow.User(
-                            ChatMessage.UserText(id = user.key, localId = user.messageId, createdAt = 0, text = text), UserDisplay.Text(text, user.blocks),
-                            delivery = com.slopus.happy.chat.MessageDelivery.Accepted, time = 0,
-                        ),
-                        bubble, MessageCallbacks(), Modifier.contentMaxWidth(LocalWindowLayout.current).fillMaxWidth(), statusLine = false,
-                    )
-                }
+                // A person's message nobody placed in a run is the reader's own, alone, as it stands between people.
+                ConversationRowView(user.copy(person = ConversationRow.Person("", "", own = true, startsGroup = true)), bubble, actions)
             }
         }
         val bubbleOurs = rule.node(MessageTags.USER_BUBBLE).captureToImage().asAndroidBitmap()
@@ -272,7 +302,7 @@ class ProseRowsTest {
         assertEquals(bubbleToday.height, bubbleOurs.height)
         var different = 0
         for (y in 0 until bubbleOurs.height) for (x in 0 until bubbleOurs.width) if (bubbleOurs.getPixel(x, y) != bubbleToday.getPixel(x, y)) different++
-        assertEquals("pixels that differ from the bubble's MarkdownView", 0, different)
+        assertEquals("pixels that differ from the bubble between people", 0, different)
     }
 
     @Test fun `the words are in semantics, a row's paragraphs found by their text`() {

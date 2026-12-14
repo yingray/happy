@@ -69,7 +69,7 @@ final class AccountSettingsViewController: SettingsPageViewController {
         let optOut = AccountSettings(snapshot).analyticsOptOut
         let privacy = [Row(id: "analytics", title: Text.analytics, icon: ("analytics-outline", .blue), accessory: .toggle, isOn: !optOut, toggled: { [weak self] on in
             self?.session.updateSettings(["analyticsOptOut": .bool(!on)])
-        }, footer: Text.privacyDescription)]
+        }, footer: Text.analyticsFooter)]
         return [info, privacy] + pushCards()
     }
 
@@ -124,7 +124,9 @@ final class AccountSettingsViewController: SettingsPageViewController {
         }
     }
 
-    nonisolated private static func systemPermission() async -> PushPermission {
+    /// The notification permission as iOS has it now; a server's push
+    /// settings (`CloudPushSettingsViewController`) read it too.
+    nonisolated static func systemPermission() async -> PushPermission {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         switch settings.authorizationStatus {
         case .denied: return PushPermission(system: .denied)

@@ -339,12 +339,19 @@ final class LayoutTests: XCTestCase {
         XCTAssertFalse(flies(400), "reading history: it arrives with the scroll")
     }
 
-    /// An inline page sits under its artifact's card, across the column at its measured height.
-    func testAnInlinePageSitsUnderItsCard() {
-        let layout = MessageLayout.agent(width: 390, parts: [.card, .page(height: 132)])
-        let card = ResultCardLayout.height
-        XCTAssertEqual(layout.parts, [.card(rect(16, 8, 358, card)), .page(rect(16, 8 + card + 8, 358, 132))])
-        XCTAssertEqual(layout.size, CGSize(width: 390, height: 8 + card + 8 + 132 + 8))
+    /// An artifact's card: a 16:9 slot across its top inside its border,
+    /// its title and kind under it; its height follows from its width.
+    func testAnArtifactsCardIsItsSlotOverItsTitle() {
+        let layout = MessageLayout.agent(width: 390, parts: [.artifactCard])
+        // 356 wide inside the border: a 200 slot, then 12 + 22 + 2 + 18 + 12.
+        XCTAssertEqual(ArtifactCardLayout.height(width: 358), 1 + 200 + 66)
+        XCTAssertEqual(layout.parts, [.card(rect(16, 8, 358, 267))])
+        XCTAssertEqual(layout.size, CGSize(width: 390, height: 8 + 267 + 8))
+        let card = ArtifactCardLayout(frame: rect(16, 8, 358, 267))
+        XCTAssertEqual(card.slot, rect(17, 9, 356, 200))
+        XCTAssertEqual(card.glyph, rect(177, 91, 36, 36))
+        XCTAssertEqual(card.title, rect(28, 221, 334, 22))
+        XCTAssertEqual(card.detail, rect(28, 245, 334, 18))
     }
 
     func testAgentParagraphsSitOneGapApart() {

@@ -2,6 +2,12 @@
   "code": "ru",
   "rule": "ru",
   "entries": {
+    "cloudSettings.secrets": "Секреты",
+    "cloudSettings.noSecrets": "Нет секретов для отображения",
+    "cloudSettings.loadFailed": "Не удалось загрузить список",
+    "cloudSettings.ownerTeam": "Сервер",
+    "cloudSettings.ownerMine": "Мои секреты",
+    "cloudSettings.ownerAgent": "Агент",
     "voiceStatusBar.tapToEnd": "нажмите, чтобы завершить",
     "voiceStatusBar.connecting": "Подключение…",
     "voiceStatusBar.error": "Ошибка соединения",
@@ -1176,6 +1182,12 @@
     "imageUpload.fileTooLargeTitle": "Файл слишком большой",
     "imageUpload.fileTooLargeMessage": {
       "t": "\"${name}\" превышает лимит ${maxMb}МБ и не был добавлен."
+    },
+    "imageUpload.filesAtMost": {
+      "t": "Файлы могут быть не больше ${maxMb} МБ."
+    },
+    "imageUpload.photosAtMost": {
+      "t": "Фотографии могут быть не больше ${maxMb} МБ."
     },
     "imageUpload.uploadFailedTitle": "Ошибка загрузки",
     "imageUpload.uploadFailedMessage": {

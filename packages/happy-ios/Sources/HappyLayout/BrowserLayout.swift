@@ -3,18 +3,26 @@ import Foundation
 /// The browser screen. The page runs under the header and down to the
 /// screen's bottom edge, under the home indicator: WebKit insets its
 /// content by the safe area itself, so the frame never depends on the
-/// header and nothing moves when it appears. The loading bar sits on the
-/// header's bottom edge, and the error page covers the page whole.
+/// header and nothing moves when it appears. The page is told the header
+/// covers its top (`obscured`), so its fixed and sticky bars sit under the
+/// header even when it asks for the whole screen (`viewport-fit=cover`);
+/// the home indicator covers nothing and stays the page's safe area. The
+/// loading bar sits on the header's bottom edge, and the error page covers
+/// the page whole.
 public struct BrowserLayout: Equatable, Sendable {
     public let web: CGRect
     public let progress: CGRect
     public let failure: CGRect
+    /// What of the page the header covers (`WKWebView.obscuredContentInsets`).
+    public let obscured: LayoutInsets
 
     public init(size: CGSize, top: CGFloat) {
         let bounds = CGRect(origin: .zero, size: CGSize(width: max(0, size.width), height: max(0, size.height)))
+        let top = min(max(0, top), bounds.height)
         web = bounds
         failure = bounds
-        progress = CGRect(x: 0, y: min(max(0, top), bounds.height), width: bounds.width, height: BrowserMetrics.progressHeight)
+        progress = CGRect(x: 0, y: top, width: bounds.width, height: BrowserMetrics.progressHeight)
+        obscured = LayoutInsets(top: top)
     }
 
     /// The filled part of a loading bar of `bar`'s size at `value`, from
@@ -22,6 +30,22 @@ public struct BrowserLayout: Equatable, Sendable {
     public static func progressFill(bar: CGSize, value: Double) -> CGRect {
         let value = value.isFinite ? min(max(value, 0), 1) : 0
         return CGRect(x: 0, y: 0, width: max(0, bar.width) * CGFloat(value), height: max(0, bar.height))
+    }
+}
+
+/// Spaces fill the whole window. The page can paint beneath the host's
+/// Back button, with an inset for content that needs to stay clear of it.
+public struct SpacePageLayout: Equatable, Sendable {
+    public let back: CGRect
+    public let insets: LayoutInsets
+
+    public init(width: CGFloat, safe: LayoutInsets, rightToLeft: Bool) {
+        func positive(_ n: CGFloat) -> CGFloat { n.isFinite ? max(0, n) : 0 }
+        let left = positive(safe.left), right = positive(safe.right)
+        let size: CGFloat = 44, margin: CGFloat = 8, side: CGFloat = 16
+        let x = rightToLeft ? width - right - side - size : left + side
+        back = CGRect(x: positive(x), y: positive(safe.top) + margin, width: size, height: size)
+        insets = LayoutInsets(top: back.maxY + margin, left: left, bottom: positive(safe.bottom), right: right)
     }
 }
 

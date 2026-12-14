@@ -24,6 +24,25 @@ final class AccountSwitcherLayoutTests: XCTestCase {
         XCTAssertEqual(layout.chevron.maxX, room - 10)
     }
 
+    /// Filter, voice and settings: the third button takes 64, so the bar
+    /// never folds them into a ⋯ menu beside a status.
+    func testAThirdTrailingButtonTakesItsWholeSpace() {
+        XCTAssertEqual(AccountSwitcherLayout.availableWidth(barWidth: 402, safeArea: .zero, trailingItems: 2), 266)
+        XCTAssertEqual(AccountSwitcherLayout.availableWidth(barWidth: 402, safeArea: .zero, trailingItems: 3), 202)
+    }
+
+    /// The phone's agent home: ☰ before the switcher takes 64, its glass,
+    /// the gap to the switcher's and the room the bar keeps clear of the
+    /// call's glass. On an iPhone 12 the switcher starts at 76, not 20.
+    func testTheMenuButtonBeforeTheSwitcherTakesItsGlassAndGaps() {
+        let room = AccountSwitcherLayout.availableWidth(barWidth: 390, safeArea: .zero, leadingItems: 1, trailingItems: 1)
+        XCTAssertEqual(room, 238)
+        XCTAssertEqual(room, AccountSwitcherLayout.availableWidth(barWidth: 390, safeArea: .zero, trailingItems: 1) - 64)
+        let layout = AccountSwitcherLayout(title: CGSize(width: 400, height: 20), chevron: CGSize(width: 10, height: 6), maxWidth: room)
+        XCTAssertEqual(layout.size, CGSize(width: 238, height: 36))
+        XCTAssertEqual(layout.chevron, CGRect(x: 218, y: 15, width: 10, height: 6))
+    }
+
     func testFloatingSearchHasRoomForTheWholeLastRowAndGlass() {
         let layout = HomeBottomBarLayout(height: 874, safeBottom: 83, control: CGRect(x: 20, y: 800, width: 300, height: 38))
         XCTAssertEqual(layout.bottomInset, 86)
@@ -93,5 +112,15 @@ final class AccountSwitcherLayoutTests: XCTestCase {
         XCTAssertTrue(HomeSearchPresentationLayout.shouldDismiss(distance: 110, velocity: 0))
         XCTAssertTrue(HomeSearchPresentationLayout.shouldDismiss(distance: 30, velocity: 800))
         XCTAssertFalse(HomeSearchPresentationLayout.shouldDismiss(distance: 10, velocity: 800))
+    }
+
+    /// Centred as the bar's title: the wider side decides the room on both.
+    func testTheCentredSwitcherKeepsClearOfTheWiderSide() {
+        // ☰ at the left, the call at the right, on an iPhone 17 Pro.
+        XCTAssertEqual(AccountSwitcherLayout.centredWidth(barWidth: 402, safeArea: .zero, leadingItems: 1, trailingItems: 1), 402 - 2 * 80 - 8)
+        // No call (a reader): ☰ alone still holds the left.
+        XCTAssertEqual(AccountSwitcherLayout.centredWidth(barWidth: 402, safeArea: .zero, leadingItems: 1, trailingItems: 0), 402 - 2 * 80 - 8)
+        XCTAssertEqual(AccountSwitcherLayout.centredWidth(barWidth: 390, safeArea: .zero, leadingItems: 1, trailingItems: 2), 390 - 2 * 128 - 8)
+        XCTAssertEqual(AccountSwitcherLayout.centredWidth(barWidth: 100, safeArea: .zero, leadingItems: 1, trailingItems: 1), 0)
     }
 }

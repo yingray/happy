@@ -1,5 +1,9 @@
 import Foundation
 import HappyWire
+import Tailcat
+#if canImport(Network)
+import Network
+#endif
 
 /// Something the core did that a part of the app outside it may want to
 /// hear of: today only product analytics, which lives in its own target.
@@ -51,8 +55,11 @@ public enum Happening: Sendable, Equatable {
     /// A message went into a Happy CLI session's outbox.
     case relayMessageQueued(source: OutgoingMessage.Source, attachments: Int)
     /// New work a first message makes on a Happy Agent; `agentId` is its
-    /// conversation as the phone named it (`NewTask.agentId`).
-    case newWorkMade(NewTask.Kind, agentId: String, Outcome)
+    /// conversation as the phone named it (`NewTask.agentId`); `byVoice`
+    /// when a call started it, not compose.
+    case newWorkMade(NewTask.Kind, agentId: String, byVoice: Bool, Outcome)
+    /// That new work began to be made (each try), before it is made.
+    case newWorkStarted(agentId: String)
     /// A start from a composer: a session, a bot or a task.
     case sessionStartEnded(Start, Outcome)
     /// A paired computer's connection, by its id (never sent): down while
@@ -110,7 +117,41 @@ public enum Problem: Sendable, Equatable {
             default: .unknown
             }
         case is POSIXError: self = .offline
-        default: self = .unknown
+        // A direct connection's: the tunnel to the computer, or the socket under it.
+        case let error as TailcatError:
+            self = switch error {
+            case .timedOut: .timeout
+            case .noRelay, .peerRejected: .unreachable
+            case .closed: .offline
+            default: .unknown
+            }
+        case let error as TransportError:
+            self = switch error {
+            case .timeout: .timeout
+            case .connectionFailed, .invalidEndpoint: .unreachable
+            case .closed: .offline
+            default: .unknown
+            }
+        case let error as TailcatTransportError:
+            self = switch error {
+            case .timedOut: .timeout
+            case .connectionRefused: .unreachable
+            case .closed, .connectionReset: .offline
+            default: .unknown
+            }
+        default:
+            #if canImport(Network)
+            if let error = error as? NWError {
+                self = switch error {
+                case .posix(.ETIMEDOUT): .timeout
+                case .posix(.ECONNREFUSED), .posix(.EHOSTUNREACH), .posix(.ENETUNREACH), .dns: .unreachable
+                case .posix: .offline
+                default: .network
+                }
+                return
+            }
+            #endif
+            self = .unknown
         }
     }
 }

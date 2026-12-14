@@ -143,7 +143,7 @@ final class HostedSettingsUnifiedTests: XCTestCase {
         XCTAssertEqual(settings.shownRowIDs, [
             ["account:\(id)", SettingsIndex.connectAgent.id],
             ["account", "backup-restore"],
-            ["appearance", "language", "agents", "data-storage"],
+            ["appearance", "language", "agent-voice", "agents", "data-storage"],
             ["scan-terminal", "enter-terminal"],
             ["support-us"],
             [SettingsIndex.privacySettings.id],
@@ -185,7 +185,7 @@ final class HostedSettingsUnifiedTests: XCTestCase {
             ["account:\(computer)", "account:\(happy)", SettingsIndex.connectAgent.id],
             ["appearance", "profile", "agent-voice", "data-storage"],
             ["support-boba"],
-            ["agents", "usage"],
+            ["agents", "usage", "system-monitor"],
             [SettingsIndex.privacySettings.id],
             SettingsIndex.aboutRows.map(\.id),
             ["disconnect"],

@@ -2,7 +2,6 @@ package com.slopus.happy.feed
 
 import androidx.compose.runtime.Immutable
 import com.slopus.happy.agent.AgentApiException
-import com.slopus.happy.agent.AgentClient
 import com.slopus.happy.agent.AgentEvent
 import com.slopus.happy.agent.Intent
 import com.slopus.happy.agent.IntentOutbox
@@ -28,17 +27,26 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
 /**
- * One paired computer's Feed for its person (API.md "Feed", iOS
- * `FeedLibrary`), kept on the phone: read from disk first, then the newest
- * page from the computer, then kept current by the `feed.*` events. Entries
+ * One paired computer's Feed for its person (API.md "Feed", desktop
+ * dbc3d4a), kept on the phone: read from disk first, then the newest page
+ * from the computer, then kept current by the `feed.*` events. Entries
  * merge by `id`, the greater `version` winning, newest `cursor` first, so a
  * replayed or late event never moves anything back.
  *
- * Seeing is an intent ([FEED_SEEN] per subject, [FEED_READ_ALL]) in the
- * connection's [outbox]: an entry reads as seen at once, kept through a
- * kill and sent once the computer is reachable; its answer then closes the
- * held copy. The unread count is the computer's, newest by event cursor,
- * less the open entries seen here and not yet sent.
+ * Activity shows everything on the team (All) or the person's Highlights
+ * ([FeedFilter]): the rich previews made in the tasks they follow, which a
+ * computer whose health says `feedHighlights` pages on its own
+ * (`highlights=true`), placing live entries by their `highlight`. Its
+ * count, `highlightsUnread`, is the badge; nothing else is ever counted.
+ * Without `feedHighlights` (a local Happy Agent) Activity is All alone,
+ * with no badge. On `feed.highlights.updated` Highlights is read anew.
+ *
+ * Being on Activity reads it ([enter]): every entry closes at once
+ * (`POST /v0/feed/read-all`, through the connection's [outbox], kept
+ * through a kill), and the entries that were open when they reached the
+ * screen stay marked new ([State.isUnread]) until the person leaves
+ * ([leave]). Opening a subject elsewhere still closes its entry
+ * ([FEED_SEEN]).
  *
  * Only a computer whose health says `capabilities.feed` and whose
  * bootstrap carries `feedUnread` has one; older daemons show none.
@@ -46,12 +54,6 @@ import kotlinx.serialization.json.put
  * It holds references only (iOS 434228fa1): what an entry is about, who
  * did it and what the change was. Its rows are joined with what the
  * connection syncs ([FeedRows]).
- *
- * It shows all entries or only Highlights ([FeedFilter]), as the person
- * last chose on this connection. A daemon whose health says
- * `feedSubjectFilter` pages Highlights as a list of its own; until that
- * list is read, and on older daemons always, Highlights is everything held,
- * filtered here, and the screen pages on while its end shows.
  */
 class FeedLibrary(
     private val scope: CoroutineScope,
@@ -66,11 +68,13 @@ class FeedLibrary(
     data class State(
         /** Whether this computer keeps a feed for this person; null until it has said, on this phone ever. */
         val available: Boolean? = null,
+        /** Whether it keeps Highlights (`feedHighlights`), which is what offers the switch and the badge. */
+        val highlights: Boolean = false,
         /** What [filter] shows, newest cursor first. */
         val items: List<FeedItem> = emptyList(),
-        /** Entries seen here that the computer still calls open. */
-        val seenHere: Set<String> = emptySet(),
-        /** How many entries are open, as this phone shows it: all of them, whatever [filter] shows. */
+        /** Entries that were open when they reached Activity on this visit: new to the person until they leave. */
+        val fresh: Set<String> = emptySet(),
+        /** The person's open highlights, as this phone shows it: the badge. Always 0 without [highlights]. */
         val unread: Int = 0,
         /** Older entries of what [filter] shows wait on the computer. */
         val hasMore: Boolean = false,
@@ -80,43 +84,55 @@ class FeedLibrary(
         val loadingMore: Boolean = false,
         /** The last read failed. */
         val failed: Boolean = false,
+        /** What Activity shows: Highlights by default where the computer keeps them, else All. */
         val filter: FeedFilter = FeedFilter.All,
     ) {
-        fun isUnread(item: FeedItem): Boolean = item.open && item.id !in seenHere
+        fun isUnread(item: FeedItem): Boolean = item.id in fresh
     }
 
     private val lock = Mutex()
     private val stateFlow = MutableStateFlow(State())
     val state: StateFlow<State> = stateFlow.asStateFlow()
 
-    /** One list as the computer pages it, before this phone's seeing is laid over it. */
-    private class Lane(val subjects: Set<String>?) {
+    /** One list as the computer pages it. */
+    private class Lane(val highlights: Boolean) {
         var held: List<FeedItem> = emptyList()
         var hasMore = false
         /** Its newest page was read from the computer. */
         var loaded = false
+        /** What it holds may no longer be its list: the next read replaces it whole. */
+        var anew = false
 
         fun clear() {
             held = emptyList()
             hasMore = false
             loaded = false
+            anew = false
         }
     }
 
-    /** Every entry: what is kept, and what Highlights filters here when the daemon doesn't. */
-    private val everything = Lane(null)
-    /** Highlights as the daemon filters them; read only where it does. */
-    private val highlights = Lane(FeedFilter.Highlights.subjects)
+    /** Everything on the team. */
+    private val everything = Lane(false)
+    /** The person's highlights, as the computer filters them; read only where it keeps them. */
+    private val highlights = Lane(true)
+    /** Every open entry, as the computer last said. */
     private var serverUnread = 0
-    /** The event cursor [serverUnread] is as of; an older one is ignored. */
+    /** The open highlights, as the computer last said. */
+    private var serverHighlights = 0
+    /** The event cursor [serverHighlights] is as of; an older one is ignored. */
     private var unreadCursor: String? = null
     private var capable: Boolean? = null
-    /** `capabilities.feedSubjectFilter`: null until health has said, on this run. */
-    private var filtering: Boolean? = null
+    /** `capabilities.feedHighlights`: as last kept until health says, on this run. */
+    private var keepsHighlights = false
+    /** The person's own pick of All or Highlights; null for the default. */
+    private var chosen: FeedFilter? = null
     private var counted: Boolean? = null
     private var pending: List<Intent> = emptyList()
     private var live = false
     private var started = false
+    /** The person is on Activity. */
+    private var visiting = false
+    private val fresh = HashSet<String>()
     private var connecting: Job? = null
     private var reading: Job? = null
     private var again = false
@@ -135,13 +151,14 @@ class FeedLibrary(
                     lastKept = kept
                     everything.held = FeedItem.list(kept["items"])
                     everything.hasMore = (kept["hasMore"] as? JsonPrimitive)?.booleanOrNull ?: false
+                    highlights.held = FeedItem.list(kept["highlightItems"])
+                    highlights.hasMore = (kept["highlightsHasMore"] as? JsonPrimitive)?.booleanOrNull ?: false
                     serverUnread = (kept["unread"].num?.toInt() ?: 0).coerceAtLeast(0)
+                    serverHighlights = (kept["highlightsUnread"].num?.toInt() ?: 0).coerceAtLeast(0)
+                    keepsHighlights = (kept["keepsHighlights"] as? JsonPrimitive)?.booleanOrNull ?: false
                     unreadCursor = kept["unreadCursor"].str
-                    restored = restored.copy(
-                        available = (kept["available"] as? JsonPrimitive)?.booleanOrNull,
-                        loaded = true,
-                        filter = FeedFilter.of(kept["filter"].str),
-                    )
+                    chosen = FeedFilter.of(kept["filter"].str)
+                    restored = restored.copy(available = (kept["available"] as? JsonPrimitive)?.booleanOrNull, loaded = true)
                 }
                 commit(restored)
             }
@@ -157,26 +174,31 @@ class FeedLibrary(
         }
     }
 
-    /** The bootstrap was read: its `feedUnread` (null from a daemon without a feed), as of its event [cursor]. */
+    /**
+     * The bootstrap was read: its `feedUnread` (null from a daemon without a
+     * feed). It counts every entry, never the highlights, so it only says
+     * there is a feed; the badge comes from the feed's own reads.
+     */
     fun bootstrap(unread: Int?, cursor: String?, capabilities: FeedCapabilities? = null): Job =
         scope.launch {
             lock.withLock {
-                if (capabilities != null) {
-                    capable = capabilities.feed
-                    filtering = capabilities.subjectFilter
-                    if (!capabilities.subjectFilter) highlights.clear()
-                }
+                if (capabilities != null) adopt(capabilities)
                 counted = unread != null
-                if (unread != null) setUnread(unread, cursor)
+                if (unread != null) setUnread(FeedUnread(unread), cursor)
                 settle()
                 commit()
                 readInitialLocked()
             }
         }
 
-    /** The stream's hello allows screen reads; later connects' automatic refresh stays in [connected]. */
-    fun hello(): Job = scope.launch {
+    /**
+     * The stream's hello. Cursors compare only within one unbroken stream: a fresh one or a gap
+     * ([continues] false) forgets the cursor the count was as of, so the snapshot read next is
+     * taken even when its cursor sorts lower (after the cluster's cutover, below every earlier one).
+     */
+    fun hello(continues: Boolean = true): Job = scope.launch {
         lock.withLock {
+            if (!continues) unreadCursor = null
             live = true
             readInitialLocked()
         }
@@ -188,7 +210,7 @@ class FeedLibrary(
         if (live && stateFlow.value.available == true && !stateFlow.value.loaded && reading?.isActive != true) refresh()
     }
 
-    /** The event stream opened: health says whether there is a feed and whether it filters, and the newest page is read. */
+    /** The event stream opened: health says whether there is a feed and whether it keeps Highlights, and the newest page is read. */
     fun connected(): Job {
         live = true
         connecting?.cancel()
@@ -201,11 +223,7 @@ class FeedLibrary(
                 null
             }
             lock.withLock {
-                if (capabilities != null) {
-                    capable = capabilities.feed
-                    filtering = capabilities.subjectFilter
-                    if (!capabilities.subjectFilter) highlights.clear()
-                }
+                if (capabilities != null) adopt(capabilities)
                 settle()
                 commit()
             }
@@ -220,6 +238,16 @@ class FeedLibrary(
         reading?.cancel()
         again = false
         stateFlow.value = stateFlow.value.copy(refreshing = false, loadingMore = false)
+    }
+
+    /** What health says of the Feed; one without Highlights shows All alone. Under [lock]. */
+    private fun adopt(capabilities: FeedCapabilities) {
+        capable = capabilities.feed
+        keepsHighlights = capabilities.highlights
+        if (!capabilities.highlights) {
+            highlights.clear()
+            serverHighlights = 0
+        }
     }
 
     /**
@@ -239,32 +267,79 @@ class FeedLibrary(
             everything.clear()
             highlights.clear()
             serverUnread = 0
+            serverHighlights = 0
             unreadCursor = null
             stateFlow.value = stateFlow.value.copy(failed = false)
         }
     }
 
-    /**
-     * Shows all entries or only Highlights, and keeps the choice. Where the
-     * daemon filters, Highlights' own newest page is read; meanwhile it is
-     * everything held, filtered here.
-     */
+    /** What Activity shows: the person's pick where the computer keeps Highlights, Highlights without one; All elsewhere. */
+    private fun shownFilter(): FeedFilter = if (keepsHighlights) chosen ?: FeedFilter.Highlights else FeedFilter.All
+
+    private fun lane(filter: FeedFilter = shownFilter()): Lane = if (filter == FeedFilter.Highlights) highlights else everything
+
+    /** Shows Highlights or All, and keeps the choice; the list picked reads its newest page. */
     fun show(filter: FeedFilter) {
         scope.launch {
             lock.withLock {
-                if (stateFlow.value.filter == filter) return@launch
-                commit(stateFlow.value.copy(filter = filter))
+                if (!keepsHighlights || shownFilter() == filter) return@launch
+                chosen = filter
+                commit()
             }
-            if (live && filter == FeedFilter.Highlights && filtering == true) refresh()
+            if (live) refresh()
         }
     }
 
     /**
-     * Reads the newest page and lays it over what is held: entries newer
-     * than its last one are exactly the page, older ones already read stay,
-     * so a person scrolled down keeps their place. Highlights shown from a
-     * daemon that filters read their own page too. One under way is
-     * followed by one more.
+     * The person came to Activity: everything reads at once, and what was
+     * open as it showed stays marked new until they [leave]. While they
+     * stay, entries that arrive open are read too.
+     */
+    fun enter() {
+        scope.launch {
+            lock.withLock {
+                visiting = true
+                fresh.clear()
+                (everything.held.asSequence() + highlights.held).filter { it.open }.forEach { fresh += it.id }
+                commit()
+            }
+            readAllHere()
+            refresh()
+        }
+    }
+
+    /** The person left Activity: nothing is marked new any more, and nothing more is read for them. */
+    fun leave() {
+        scope.launch {
+            lock.withLock {
+                visiting = false
+                fresh.clear()
+                commit()
+            }
+        }
+    }
+
+    /** While on Activity, [items] that arrived open are new to the person; true when any is, which a read-all then closes. Under [lock]. */
+    private fun arrived(items: List<FeedItem>): Boolean {
+        if (!visiting) return false
+        var any = false
+        for (item in items) if (item.open) {
+            fresh += item.id
+            any = true
+        }
+        return any
+    }
+
+    private suspend fun readAllHere() {
+        if (stateFlow.value.available != true) return
+        outbox.enqueue(FEED_READ_ALL, "all")
+    }
+
+    /**
+     * Reads the newest page of what Activity shows and lays it over what is
+     * held: entries newer than its last one are exactly the page, older
+     * ones already read stay, so a person scrolled down keeps their place.
+     * One under way is followed by one more.
      */
     fun refresh(): Job? {
         if (stateFlow.value.available != true) return null
@@ -276,22 +351,22 @@ class FeedLibrary(
             do {
                 again = false
                 stateFlow.value = stateFlow.value.copy(refreshing = true)
-                if (readFirst(everything) && stateFlow.value.filter == FeedFilter.Highlights && filtering == true) readFirst(highlights)
+                readFirst(lane())
                 stateFlow.value = stateFlow.value.copy(refreshing = false)
             } while (again)
         }.also { reading = it; it.start() }
     }
 
-    /** [lane]'s newest page, laid over what it holds; false when it couldn't be read. */
-    private suspend fun readFirst(lane: Lane): Boolean {
+    /** [lane]'s newest page, laid over what it holds. */
+    private suspend fun readFirst(lane: Lane) {
         val page = try {
-            routes.page(null, PAGE, lane.subjects)
+            routes.page(null, PAGE, lane.highlights)
         } catch (e: CancellationException) {
             stateFlow.value = stateFlow.value.copy(refreshing = false)
             throw e
         } catch (e: AgentApiException) {
             lock.withLock {
-                if (e.status == 404 && lane === everything) {
+                if (e.status == 404 && !lane.highlights) {
                     // No feed for this person after all (a guest, an older daemon).
                     capable = false
                     settle()
@@ -300,13 +375,13 @@ class FeedLibrary(
                 }
                 commit()
             }
-            return false
+            return
         } catch (_: Exception) {
             stateFlow.value = stateFlow.value.copy(failed = true)
-            return false
+            return
         }
-        lock.withLock {
-            val held = lane.held
+        val read = lock.withLock {
+            val held = if (lane.anew) emptyList() else lane.held
             val floor = page.items.lastOrNull()?.cursor
             val ids = page.items.mapTo(HashSet()) { it.id }
             val older = if (floor == null || !page.hasMore) emptyList() else held.filter { it.cursor < floor && it.id !in ids }
@@ -314,35 +389,36 @@ class FeedLibrary(
             lane.held = upsert(held.filter { it.id in ids || it.id in olderIds }, page.items, hasMore = false)
             if (older.isEmpty()) lane.hasMore = page.hasMore
             lane.loaded = true
+            lane.anew = false
             stateFlow.value = stateFlow.value.copy(failed = false, loaded = true)
-            setUnread(page.unread, page.cursor)
+            setUnread(page.counts, page.cursor)
+            val read = arrived(page.items)
             commit()
+            read
         }
-        return true
+        if (read) readAllHere()
     }
 
-    /**
-     * Reads the page older than the last entry shown: of Highlights' own
-     * list where the daemon filters, else of everything (which Highlights
-     * filters here).
-     */
+    /** Reads the page older than the last entry shown. */
     fun loadMore() {
         val now = stateFlow.value
-        val lane = if (now.filter == FeedFilter.Highlights && filtering == true && highlights.loaded) highlights else everything
-        if (lane === everything && now.filter == FeedFilter.Highlights && filtering == true) return
+        val lane = lane()
         val last = lane.held.lastOrNull() ?: return
         if (!live || now.available != true || !lane.hasMore || now.loadingMore) return
         stateFlow.value = now.copy(loadingMore = true)
         scope.launch {
             try {
-                val page = routes.page(last.cursor, PAGE, lane.subjects)
-                lock.withLock {
+                val page = routes.page(last.cursor, PAGE, lane.highlights)
+                val read = lock.withLock {
                     val ids = lane.held.mapTo(HashSet()) { it.id }
                     lane.held = upsert((lane.held + page.items.filter { it.id !in ids }).sortedWith(FeedItem.newestFirst), page.items, hasMore = false)
                     lane.hasMore = page.hasMore
                     stateFlow.value = stateFlow.value.copy(failed = false)
+                    val read = arrived(page.items)
                     commit()
+                    read
                 }
+                if (read) readAllHere()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -355,47 +431,54 @@ class FeedLibrary(
 
     /** One `feed.*` event, in stream order. */
     suspend fun receive(event: AgentEvent) {
+        var read = false
+        var reread = false
         lock.withLock {
             when (event.type) {
                 "feed.item.created", "feed.item.updated" -> {
                     if (stateFlow.value.available == false) return
                     val item = FeedItem.parse(event.data["item"]) ?: return
-                    everything.held = upsert(everything.held, listOf(item), everything.hasMore)
-                    // Highlights' own list takes only what it is about.
-                    if (highlights.loaded && FeedFilter.Highlights.admits(item)) highlights.held = upsert(highlights.held, listOf(item), highlights.hasMore)
+                    take(listOf(item), live = true)
+                    read = arrived(listOf(item))
                 }
                 "feed.item.removed" -> {
                     val id = event.data["itemId"].str ?: return
                     everything.held = everything.held.filter { it.id != id }
                     highlights.held = highlights.held.filter { it.id != id }
                 }
-                "feed.unread.updated" -> {
-                    val unread = event.data["unread"].num ?: return
-                    setUnread(unread.toInt().coerceAtLeast(0), event.cursor)
+                "feed.unread.updated" -> setUnread(FeedUnread.of(event.data) ?: return, event.cursor)
+                "feed.highlights.updated" -> {
+                    if (!keepsHighlights) return
+                    event.data["highlightsUnread"].num?.toInt()?.let { setUnread(FeedUnread(serverUnread, it), event.cursor) }
+                    // Tasks followed changed: what is held may no longer be the person's highlights.
+                    highlights.anew = true
+                    reread = live && shownFilter() == FeedFilter.Highlights
                 }
                 else -> return
             }
             commit()
         }
+        if (read) readAllHere()
+        if (reread) refresh()
     }
 
     /** The person opened [item] from the feed: its subject is seen through the change it showed, so a newer one keeps it open. */
     suspend fun open(item: FeedItem) {
         val now = stateFlow.value
-        if (now.available != true || !now.isUnread(item) || item.version.isEmpty()) return
+        if (now.available != true || !item.open || item.version.isEmpty() || covered(item)) return
         enqueueSeen(item.subject, item.cursor)
     }
 
     /**
      * The person opened [subject] elsewhere (an artifact, a Surface): its
      * open entry closes, whatever it holds. Nothing is sent to a computer
-     * without a feed, nor while nothing is unread or its entry is already seen.
+     * without a feed, nor while nothing is open or its entry is already seen.
      */
     suspend fun seen(subject: FeedSubject) {
         val now = stateFlow.value
-        if (now.available != true || now.unread <= 0) return
-        val entry = now.items.firstOrNull { it.subject == subject }
-        if (entry != null && !now.isUnread(entry)) return
+        if (now.available != true || serverUnread <= 0) return
+        val entry = (everything.held.asSequence() + highlights.held).firstOrNull { it.subject == subject }
+        if (entry != null && (!entry.open || covered(entry))) return
         enqueueSeen(subject, null)
     }
 
@@ -405,27 +488,6 @@ class FeedLibrary(
             put("id", subject.id)
             through?.let { put("through", it) }
         })
-    }
-
-    /**
-     * Every entry shown read, up to the newest one: entries that arrive
-     * meanwhile stay open. In Highlights only those close: through the
-     * daemon's filter where it has one, else each unread entry shown is
-     * seen on its own, since an older daemon would close everything.
-     */
-    suspend fun readAll() {
-        val now = stateFlow.value
-        val newest = now.items.firstOrNull() ?: return
-        if (now.available != true || (now.unread <= 0 && now.items.none(now::isUnread))) return
-        val subjects = now.filter.subjects
-        when {
-            subjects == null -> outbox.enqueue(FEED_READ_ALL, "all", buildJsonObject { put("through", newest.cursor) })
-            filtering == true -> outbox.enqueue(FEED_READ_ALL, subjects.sorted().joinToString(","), buildJsonObject {
-                put("through", newest.cursor)
-                put("subjects", JsonArray(subjects.sorted().map(::JsonPrimitive)))
-            })
-            else -> now.items.filter(now::isUnread).forEach { enqueueSeen(it.subject, it.cursor) }
-        }
     }
 
     /**
@@ -442,22 +504,17 @@ class FeedLibrary(
                     val id = value("id") ?: return
                     val (items, unread) = routes.seen(FeedSubject(type, id), value("through"), intent.id)
                     lock.withLock {
-                        everything.held = upsert(everything.held, items, hasMore = false)
-                        if (highlights.loaded) highlights.held = upsert(highlights.held, items.filter(FeedFilter.Highlights::admits), hasMore = false)
+                        take(items, live = false)
                         setUnread(unread, null)
                         commit()
                     }
                 }
                 FEED_READ_ALL -> {
-                    val through = value("through")
-                    val subjects = subjects(intent)
-                    val unread = routes.readAll(through, intent.id, subjects)
+                    val unread = routes.readAll()
                     lock.withLock {
-                        // Every entry open at or before `through` is now closed, whether or not its own event has come.
+                        // Every entry held is now closed, whether or not its own event has come.
                         val at = now()
-                        fun close(list: List<FeedItem>) = list.map {
-                            if (it.open && (through == null || it.cursor <= through) && (subjects == null || it.subject.type in subjects)) it.copy(seenAt = at) else it
-                        }
+                        fun close(list: List<FeedItem>) = list.map { if (it.open) it.copy(seenAt = at) else it }
                         everything.held = close(everything.held)
                         highlights.held = close(highlights.held)
                         setUnread(unread, null)
@@ -472,27 +529,36 @@ class FeedLibrary(
         }
     }
 
-    /** The places the feed gathers from, read whole each time. */
-    suspend fun clusters(): List<FeedCluster> = routes.clusters()
-
-    /** [cluster]'s newest entries, read whole each time. */
-    suspend fun peek(cluster: String): List<FeedItem> = routes.peek(cluster, PEEK)
-
-    /** Follows [cluster], or mutes it; what the computer says it is now. */
-    suspend fun follow(cluster: String, following: Boolean): FeedCluster = routes.follow(cluster, following, AgentClient.newId())
-
-    private fun setUnread(value: Int, cursor: String?) {
+    /** What the computer counts open, newest by event cursor; a count without highlights leaves theirs as it was. */
+    private fun setUnread(value: FeedUnread, cursor: String?) {
+        val counted = value.highlights
+        if (counted == null) {
+            serverUnread = value.all.coerceAtLeast(0)
+            return
+        }
         if (cursor != null) {
             val heldCursor = unreadCursor
             if (heldCursor != null && cursor < heldCursor) return
             unreadCursor = cursor
         }
-        serverUnread = value.coerceAtLeast(0)
+        serverUnread = value.all.coerceAtLeast(0)
+        serverHighlights = counted.coerceAtLeast(0)
     }
 
-    /** The subject types a Mark All Read closes; null for all of them. */
-    private fun subjects(intent: Intent): Set<String>? =
-        (intent.value["subjects"] as? JsonArray)?.mapNotNullTo(HashSet()) { (it as? JsonPrimitive)?.contentOrNull }
+    /**
+     * Entries the computer sent, as a greater version of what is held;
+     * Highlights takes those its `highlight` names and lets go of those it
+     * no longer does. A [live] event leaves an entry older than a list's
+     * end for paging to bring. Under [lock].
+     */
+    private fun take(items: List<FeedItem>, live: Boolean) {
+        everything.held = upsert(everything.held, items, live && everything.hasMore)
+        if (!keepsHighlights) return
+        val (theirs, not) = items.partition { it.highlight }
+        val gone = not.mapTo(HashSet()) { it.id }
+        if (gone.isNotEmpty() && highlights.held.any { it.id in gone }) highlights.held = highlights.held.filter { it.id !in gone }
+        highlights.held = upsert(highlights.held, theirs, live && highlights.hasMore)
+    }
 
     /** Whether this phone's seeing, still on its way, covers [item]. */
     private fun covered(item: FeedItem): Boolean {
@@ -500,7 +566,7 @@ class FeedLibrary(
         return pending.any { intent ->
             val through = (intent.value["through"] as? JsonPrimitive)?.contentOrNull
             val applies = when (intent.kind) {
-                FEED_READ_ALL -> subjects(intent)?.contains(item.subject.type) ?: true
+                FEED_READ_ALL -> true
                 FEED_SEEN -> intent.target == item.subject.key
                 else -> false
             }
@@ -508,33 +574,37 @@ class FeedLibrary(
         }
     }
 
-    /** What [filter] shows, and whether older entries of it wait on the computer. */
-    private fun shown(filter: FeedFilter): Pair<List<FeedItem>, Boolean> = when {
-        filter == FeedFilter.All -> everything.held to everything.hasMore
-        filtering == true && highlights.loaded -> highlights.held to highlights.hasMore
-        else -> everything.held.filter(filter::admits) to everything.hasMore
-    }
-
-    /** Lays this phone's seeing over what is held, publishes [next] with its matching rows, and keeps it. Under [lock]. */
+    /** Lays this phone's seeing over what is held, publishes [next] with what it shows, and keeps it. Under [lock]. */
     private suspend fun commit(next: State = stateFlow.value) {
         val available = next.available == true
-        val filter = next.filter
-        val (items, hasMore) = if (available) shown(filter) else emptyList<FeedItem>() to false
-        val seen = if (available) (everything.held.asSequence() + highlights.held).filter(::covered).mapTo(HashSet()) { it.id } else emptySet()
+        val filter = shownFilter()
+        val lane = lane(filter)
+        // The badge less this phone's seeing still on its way: a Mark read covers every highlight.
+        val coveredHighlights = if (available && keepsHighlights) {
+            if (pending.any { it.kind == FEED_READ_ALL }) serverHighlights
+            else (everything.held.asSequence() + highlights.held).filter { it.highlight && covered(it) }.distinctBy { it.id }.count()
+        } else 0
         stateFlow.value = next.copy(
-            items = items,
-            seenHere = seen,
-            unread = if (available) (serverUnread - seen.size).coerceAtLeast(0) else 0,
-            hasMore = hasMore,
+            highlights = keepsHighlights,
+            filter = filter,
+            items = if (available) lane.held else emptyList(),
+            fresh = if (visiting) fresh.toSet() else emptySet(),
+            unread = if (available && keepsHighlights) (serverHighlights - coveredHighlights).coerceAtLeast(0) else 0,
+            hasMore = available && lane.hasMore,
         )
-        val held = everything.held
         val value = buildJsonObject {
-            put("items", JsonArray(held.take(KEPT).map { it.json() }))
+            put("items", JsonArray(everything.held.take(KEPT).map { it.json() }))
+            put("hasMore", everything.hasMore || everything.held.size > KEPT)
+            if (keepsHighlights) {
+                put("highlightItems", JsonArray(highlights.held.take(KEPT).map { it.json() }))
+                put("highlightsHasMore", highlights.hasMore || highlights.held.size > KEPT)
+            }
             put("unread", serverUnread)
-            put("hasMore", everything.hasMore || held.size > KEPT)
+            put("highlightsUnread", serverHighlights)
+            put("keepsHighlights", keepsHighlights)
             stateFlow.value.available?.let { put("available", it) }
             unreadCursor?.let { put("unreadCursor", it) }
-            if (filter != FeedFilter.All) put("filter", filter.wire)
+            chosen?.let { put("filter", it.wire) }
         }
         // A change that changed nothing kept writes nothing.
         if (value == lastKept) return
@@ -550,8 +620,7 @@ class FeedLibrary(
         /** The checkpoint it is kept under, beside the connection's catalog. */
         const val RESOURCE = "feed"
         const val PAGE = 50
-        const val PEEK = 200
-        /** The most entries kept on disk. */
+        /** The most entries kept on disk, per list. */
         const val KEPT = 200
 
         /**

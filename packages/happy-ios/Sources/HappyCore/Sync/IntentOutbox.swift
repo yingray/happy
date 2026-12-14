@@ -11,11 +11,23 @@ public struct Intent: Codable, Equatable, Sendable {
         case archive
         case unarchive
         case leave
-        /// A Surface opened without being in it (`Store.join`).
+        /// A Surface or task opened without being in it (`Store.join`,
+        /// `TaskAccess`), its `kind` in the value.
         case join
         case delete
         case rename
         case answer
+        /// A bot or task moved in home's list (`SidebarReorder`): each move
+        /// is kept as its own, so they reach the computer in the order made.
+        case reorder
+        /// The person's pinned tasks (`PinChange`): a task pinned, moved
+        /// or unpinned, a group changed, moved or deleted. Each is kept as
+        /// its own, as a move is, so they reach the server in the order made.
+        case pin
+        case unpin
+        case pinGroupEdit = "pinGroup.edit"
+        case pinGroupMove = "pinGroup.move"
+        case pinGroupDelete = "pinGroup.delete"
         /// A todo list's changes (`TodoOp`): one slot per todo for each.
         case todoCreate = "todo.create"
         case todoText = "todo.text"
@@ -30,6 +42,8 @@ public struct Intent: Codable, Equatable, Sendable {
         public var isTodo: Bool { [.todoCreate, .todoText, .todoStatus, .todoMove].contains(self) }
         /// The Feed's, sent by `FeedLibrary`.
         public var isFeed: Bool { self == .feedSeen || self == .feedReadAll }
+        /// A pinned task's or group's (`PinChange`).
+        public var isPin: Bool { [.pin, .unpin, .pinGroupEdit, .pinGroupMove, .pinGroupDelete].contains(self) }
 
         /// The kinds that set one thing share it: a later one replaces an
         /// earlier one still waiting.
@@ -66,8 +80,9 @@ public struct Intent: Codable, Equatable, Sendable {
         self.nextAttemptAt = nextAttemptAt
     }
 
-    /// One row per slot.
-    public var slot: String { "\(kind.slot)|\(target)" }
+    /// One row per slot. Every move has a slot of its own: a later move of
+    /// the same row lands where the ones before it left the others.
+    public var slot: String { kind == .reorder || kind.isPin ? "\(kind.slot)|\(target)|\(id)" : "\(kind.slot)|\(target)" }
 }
 
 /// What a delivery throws when the other side said no for good: the intent
@@ -393,31 +408,63 @@ public struct IntentOverlay: Equatable, Sendable {
     public var removed: Set<String> = []
     /// Things brought back from the archive.
     public var restored: Set<String> = []
+    /// Tasks opened here and being joined or restored (`TaskAccess`), by
+    /// ID, with when (ms): in the person's list until the server says.
+    public var brought: [String: Double] = [:]
     /// Names given here, by target.
     public var titles: [String: String] = [:]
     /// Answers given here, by question ID.
     public var answers: [String: JSONValue] = [:]
+    /// Bots and tasks moved here, in the order they were moved.
+    public var moves: [SidebarReorder.Move] = []
+    /// Pins changed here, in the order they were made, each with when.
+    public var pinChanges: [PinStep] = []
+
+    public struct PinStep: Equatable, Sendable {
+        public var change: PinChange
+        /// When it was asked for (ms): an unpin's time back in Recent.
+        public var at: Double
+    }
 
     public init() {}
 
     public init(_ intents: [Intent]) {
-        for intent in intents {
+        // Moves replay in the order they were made, whatever order they come in.
+        for intent in intents.sorted(by: { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }) {
             switch intent.kind {
             case .read: read.insert(intent.target)
             case .archive, .leave, .delete: removed.insert(intent.target)
-            case .unarchive: restored.insert(intent.target)
+            case .unarchive:
+                restored.insert(intent.target)
+                if intent.value["kind"]?.stringValue == "task" { brought[intent.target] = Double(intent.createdAt) }
             case .rename: if let title = intent.value["title"]?.stringValue ?? intent.value.stringValue { titles[intent.target] = title }
             case .answer: answers[intent.target] = intent.value
-            case .join, .todoCreate, .todoText, .todoStatus, .todoMove, .feedSeen, .feedReadAll: break
+            case .reorder:
+                guard let kind = intent.value["kind"]?.stringValue else { break }
+                moves.append(SidebarReorder.Move(kind: kind, id: intent.target, afterId: intent.value["afterId"]?.stringValue))
+            case .pin, .unpin, .pinGroupEdit, .pinGroupMove, .pinGroupDelete:
+                if let change = PinChange(intent) { pinChanges.append(PinStep(change: change, at: Double(intent.createdAt))) }
+            case .join: if intent.value["kind"]?.stringValue == "task" { brought[intent.target] = Double(intent.createdAt) }
+            case .todoCreate, .todoText, .todoStatus, .todoMove, .feedSeen, .feedReadAll: break
             }
         }
     }
 
     public var isEmpty: Bool { self == IntentOverlay() }
 
+    /// The person's pins as the changes made here leave them, and the
+    /// tasks those changes sent back to Recent, with when. A server
+    /// without pins (nil) has none to change.
+    public func pins(_ pins: TaskPins?, returned: inout [String: Double]) -> TaskPins? {
+        guard var pins else { return nil }
+        for step in pinChanges { pins = pins.applying(step.change, now: step.at, returned: &returned) }
+        return pins
+    }
+
     /// An agent account's home rows as this phone's pending actions leave
     /// them: a chat read here has no dot, a task archived or left is gone
-    /// with what nests under it, a task or bot renamed wears its new name.
+    /// with what nests under it, a task or bot renamed wears its new name,
+    /// and one moved stands where it was put.
     public func apply(_ rows: [Row]) -> [Row] {
         guard !isEmpty else { return rows }
         var result: [Row] = []
@@ -442,6 +489,7 @@ public struct IntentOverlay: Equatable, Sendable {
             }
             result.append(row)
         }
+        for move in moves { result = SidebarReorder.moved(result, move) }
         return result
     }
 }

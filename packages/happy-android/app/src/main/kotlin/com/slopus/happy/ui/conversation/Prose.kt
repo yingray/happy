@@ -30,6 +30,7 @@ import com.slopus.happy.chat.markdown.isHttpMarkdownLink
 import com.slopus.happy.references.HappyReferences
 import com.slopus.happy.ui.chat.MarkdownSpec
 import com.slopus.happy.ui.chat.MessageSpec
+import com.slopus.happy.ui.chat.PeerSpec
 import com.slopus.happy.ui.theme.AppMono
 import com.slopus.happy.ui.theme.HappyColors
 import java.util.IdentityHashMap
@@ -71,16 +72,29 @@ enum class ProseKind {
     Collaborator,
     /** The model's thinking, opened: plain 14/20 text in the secondary colour, 4 under its line. */
     Reasoning,
+    /** A bubble between people (a channel, a DM), anybody's: the Markdown in a bubble a share of the column wide ([PeerSpec.bubbleWidth]). */
+    Peer,
     ;
 
-    /** Between the column's edge and the text, either side. */
-    fun inset(geometry: ProseGeometry): Int = when (this) {
-        User -> geometry.px(MessageSpec.userPaddingHorizontal) + geometry.px(MessageSpec.bubblePaddingHorizontal)
-        else -> geometry.px(MessageSpec.agentMarginHorizontal)
+    /** Between the column's edges and the text, both sides together. */
+    fun margins(geometry: ProseGeometry): Int = when (this) {
+        User -> 2 * (geometry.px(MessageSpec.userPaddingHorizontal) + geometry.px(MessageSpec.bubblePaddingHorizontal))
+        Peer -> geometry.column - available(geometry)
+        else -> 2 * geometry.px(MessageSpec.agentMarginHorizontal)
     }
 
     /** How wide this kind's text may run in [geometry]'s column. */
-    fun available(geometry: ProseGeometry): Int = (geometry.column - 2 * inset(geometry)).coerceAtLeast(1)
+    fun available(geometry: ProseGeometry): Int = when (this) {
+        Peer -> (PeerSpec.bubbleWidth(geometry.column, geometry.density) - 2 * geometry.px(PeerSpec.paddingHorizontal)).coerceAtLeast(1)
+        else -> (geometry.column - margins(geometry)).coerceAtLeast(1)
+    }
+
+    /**
+     * Whether a text of this kind tells the typesetter the column from its
+     * own width. A bubble between people is a share of the column, which its
+     * width doesn't give back to the pixel: its row reports the column itself.
+     */
+    val reportsColumn: Boolean get() = this != Peer
 }
 
 /**
@@ -100,7 +114,7 @@ class ProseSource(val key: String, val kind: ProseKind, val text: String, val bl
  * [available] pixels, into [segments] the row stacks. A [DrawnSegment] is
  * text and rules the row draws in one node; a [ComposedSegment] is a block
  * that stays a composable (code, tables, options, pictures, diagrams,
- * buttons).
+ * buttons, quotes).
  */
 @Immutable
 class Prose internal constructor(
@@ -206,12 +220,20 @@ private val LinkUnderline = ComposeSpanStyle(textDecoration = TextDecoration.Und
 internal fun proseSpans(spans: List<MarkdownSpan>): AnnotatedString = buildAnnotatedString {
     for (span in spans) {
         val style = ComposeSpanStyle(
-            fontWeight = if (SpanStyle.Bold in span.styles || SpanStyle.Semibold in span.styles) FontWeight.SemiBold else null,
+            fontWeight = when {
+                SpanStyle.OwnMention in span.styles -> FontWeight.Bold
+                SpanStyle.Mention in span.styles || SpanStyle.Bold in span.styles || SpanStyle.Semibold in span.styles -> FontWeight.SemiBold
+                else -> null
+            },
+            background = com.slopus.happy.ui.chat.messageMentionBackground(span),
             fontStyle = if (SpanStyle.Italic in span.styles) FontStyle.Italic else null,
             fontFamily = if (SpanStyle.Code in span.styles) AppMono else null,
         )
         val url = span.url
-        if (url != null && HappyReferences.mention(url)) {
+        if (url != null && HappyReferences.mention(url) && (SpanStyle.Mention in span.styles || SpanStyle.OwnMention in span.styles)) {
+            // A channel's @mention: highlighted as it was, and a link that opens the person where the page opens people.
+            withLink(LinkAnnotation.Url(url)) { withStyle(style) { append(span.text) } }
+        } else if (url != null && HappyReferences.mention(url)) {
             // A person: in the strong face, opening nothing (desktop's MessageMention).
             withStyle(style.copy(fontWeight = FontWeight.SemiBold)) { append(span.text) }
         } else if (url != null && (isHttpMarkdownLink(url) || HappyReferences.opensInApp(url))) {
@@ -291,7 +313,7 @@ internal class ProseBuilder(resolver: FontFamily.Resolver) {
             else -> {
                 source.label?.let { label -> add(reusedLabel ?: label(label, geometry, available)) }
                 for (block in source.blocks) {
-                    val part = reuse[block] ?: part(block, geometry, available)
+                    val part = reuse[block] ?: part(block, geometry, available, tight = source.kind == ProseKind.Peer)
                     if (part == null) {
                         flush()
                         segments += ComposedSegment(block)
@@ -305,33 +327,82 @@ internal class ProseBuilder(resolver: FontFamily.Resolver) {
         return Prose(source, geometry, available, segments, parts)
     }
 
-    private fun text(spans: List<MarkdownSpan>, style: TextStyle, geometry: ProseGeometry, width: Int, x: Int = 0, y: Int = 0, fixed: Boolean = false): ProsePiece {
+    private fun text(spans: List<MarkdownSpan>, style: TextStyle, geometry: ProseGeometry, width: Int, x: Int = 0, y: Int = 0, fixed: Boolean = false, tight: Boolean = false): ProsePiece {
         val text = proseSpans(spans)
         val constraints = if (fixed) Constraints.fixedWidth(width.coerceAtLeast(0)) else Constraints(maxWidth = width.coerceAtLeast(0))
-        return ProsePiece(text, measure(text, style, constraints, geometry), x, y)
+        val layout = measure(text, style, constraints, geometry)
+        return ProsePiece(text, if (tight && !fixed) tightened(text, style, layout, geometry) else layout, x, y)
+    }
+
+    /**
+     * [layout] as wide as its longest line and no wider, so a bubble wraps
+     * its words ([ProseKind.Peer]): a wrapped paragraph is otherwise as wide
+     * as it was allowed to be. The words break where they did, or it stays
+     * as it was.
+     */
+    private fun tightened(text: AnnotatedString, style: TextStyle, layout: TextLayoutResult, geometry: ProseGeometry): TextLayoutResult {
+        if (layout.lineCount < 2) return layout
+        var left = Float.MAX_VALUE
+        var right = 0f
+        for (line in 0 until layout.lineCount) {
+            left = minOf(left, layout.getLineLeft(line))
+            right = maxOf(right, layout.getLineRight(line))
+        }
+        // A pixel over, so no rounding moves a word.
+        val width = kotlin.math.ceil(right - left).toInt() + 1
+        if (width <= 0 || width >= layout.size.width) return layout
+        val again = measure(text, style, Constraints.fixedWidth(width), geometry)
+        if (again.lineCount != layout.lineCount) return layout
+        for (line in 0 until layout.lineCount) if (again.getLineEnd(line) != layout.getLineEnd(line)) return layout
+        return again
+    }
+
+    /**
+     * How far a list's [pieces] draw from its start edge: its longest line,
+     * or all of [available] where a line stands off that edge (words of the
+     * other direction) and it can't be told.
+     */
+    private fun reach(pieces: List<ProsePiece>, geometry: ProseGeometry, available: Int): Int {
+        var reach = 0f
+        for (piece in pieces) for (line in 0 until piece.layout.lineCount) {
+            val width = piece.layout.size.width
+            val left = piece.layout.getLineLeft(line)
+            val right = piece.layout.getLineRight(line)
+            if (geometry.rtl) {
+                if (right < width - 0.5f) return available
+                reach = maxOf(reach, piece.x + width - left)
+            } else {
+                if (left > 0.5f) return available
+                reach = maxOf(reach, piece.x + right)
+            }
+        }
+        return kotlin.math.ceil(reach).toInt().coerceIn(0, available)
     }
 
     /** One block as MarkdownView lays it out, or null for one it composes. */
-    private fun part(block: MarkdownBlock, geometry: ProseGeometry, available: Int): ProsePart? = when (block) {
-        is MarkdownBlock.Text -> {
+    private fun part(block: MarkdownBlock, geometry: ProseGeometry, available: Int, tight: Boolean): ProsePart? = when (block) {
+        is MarkdownBlock.Text -> if (block.content.any { it.math != null }) null else {
             val top = geometry.px(MarkdownSpec.textMarginTop)
-            val piece = text(block.content, MarkdownSpec.text, geometry, available, y = top)
+            // Between people a line is desktop's 24 (PeerSpec.text); the agent's own prose keeps its 25.
+            val piece = text(block.content, if (tight) com.slopus.happy.ui.chat.PeerSpec.text else MarkdownSpec.text, geometry, available, y = top, tight = tight)
             ProsePart(block, null, listOf(piece), NO_RULES, piece.layout.size.width, top + piece.layout.size.height + geometry.px(MarkdownSpec.textMarginBottom))
         }
-        is MarkdownBlock.Header -> {
+        is MarkdownBlock.Header -> if (block.content.any { it.math != null }) null else {
             val (style, margins) = MarkdownSpec.headers[(block.level - 1).coerceIn(0, 5)]
             val top = geometry.px(margins.first)
-            val piece = text(block.content, style, geometry, available, y = top)
+            val piece = text(block.content, style, geometry, available, y = top, tight = tight)
             ProsePart(block, null, listOf(piece), NO_RULES, piece.layout.size.width, top + piece.layout.size.height + geometry.px(margins.second))
         }
-        is MarkdownBlock.BulletList -> list(block, block.items.map { Triple(MarkdownSpec.bullets[it.depth.coerceAtMost(2)], it.depth, it.spans) }, geometry, available)
-        is MarkdownBlock.NumberedList -> list(block, block.items.map { Triple("${it.number}.", it.depth, it.spans) }, geometry, available)
+        is MarkdownBlock.BulletList -> if (block.items.any { item -> item.spans.any { it.math != null } }) null
+            else list(block, block.items.map { Triple(MarkdownSpec.bullets[it.depth.coerceAtMost(2)], it.depth, it.spans) }, geometry, available, tight)
+        is MarkdownBlock.NumberedList -> if (block.items.any { item -> item.spans.any { it.math != null } }) null
+            else list(block, block.items.map { Triple("${it.number}.", it.depth, it.spans) }, geometry, available, tight)
         MarkdownBlock.HorizontalRule -> {
             val margin = geometry.px(MarkdownSpec.ruleMargin)
             val line = geometry.px(1.dp)
             ProsePart(block, null, emptyList(), intArrayOf(margin, line), available, margin + line + margin)
         }
-        is MarkdownBlock.CodeBlock, is MarkdownBlock.Mermaid, is MarkdownBlock.Options, is MarkdownBlock.Table, is MarkdownBlock.Image, is MarkdownBlock.Buttons -> null
+        is MarkdownBlock.CodeBlock, is MarkdownBlock.Mermaid, is MarkdownBlock.Options, is MarkdownBlock.Table, is MarkdownBlock.Image, is MarkdownBlock.Buttons, is MarkdownBlock.Quote -> null
     }
 
     /**
@@ -339,7 +410,7 @@ internal class ProseBuilder(resolver: FontFamily.Resolver) {
      * a depth in, the marker 1 down and 8 before its text, which takes the rest
      * of the row as its fixed width (the Row's weight).
      */
-    private fun list(block: MarkdownBlock, items: List<Triple<String, Int, List<MarkdownSpan>>>, geometry: ProseGeometry, available: Int): ProsePart {
+    private fun list(block: MarkdownBlock, items: List<Triple<String, Int, List<MarkdownSpan>>>, geometry: ProseGeometry, available: Int, tight: Boolean): ProsePart {
         val pieces = ArrayList<ProsePiece>(items.size * 2)
         val gap = geometry.px(MarkdownSpec.listGap)
         val markerTop = geometry.px(1.dp)
@@ -357,7 +428,7 @@ internal class ProseBuilder(resolver: FontFamily.Resolver) {
             pieces += item
             y += max(markLayout.size.height + markerTop, item.layout.size.height)
         }
-        return ProsePart(block, null, pieces, NO_RULES, available, y + geometry.px(MarkdownSpec.listMarginBottom))
+        return ProsePart(block, null, pieces, NO_RULES, if (tight) reach(pieces, geometry, available) else available, y + geometry.px(MarkdownSpec.listMarginBottom))
     }
 
     /** A collaborator's "From another agent": 13/18 semibold, secondary, over the Markdown. */
@@ -367,12 +438,13 @@ internal class ProseBuilder(resolver: FontFamily.Resolver) {
         return ProsePart(null, label, listOf(ProsePiece(text, layout, 0, 0, secondary = true, reveals = false)), NO_RULES, layout.size.width, layout.size.height)
     }
 
-    /** An opened thought: 14/20 secondary, 4 under the line that opens it. */
+    /** A thought: 14/20 secondary, quoted [ReasoningSpec.quoteIndent] in and 4 under its "Thinking" line. */
     private fun reasoning(words: String, geometry: ProseGeometry, available: Int): ProsePart {
         val text = AnnotatedString(words)
         val top = geometry.px(ReasoningSpec.bodyGap)
-        val layout = measure(text, ConversationRowSpec.body, Constraints(maxWidth = available), geometry)
-        return ProsePart(null, null, listOf(ProsePiece(text, layout, 0, top, secondary = true, reveals = false)), NO_RULES, layout.size.width, top + layout.size.height)
+        val indent = geometry.px(ReasoningSpec.quoteIndent).coerceAtMost(available)
+        val layout = measure(text, ConversationRowSpec.body, Constraints(maxWidth = available - indent), geometry)
+        return ProsePart(null, null, listOf(ProsePiece(text, layout, indent, top, secondary = true, reveals = false)), NO_RULES, indent + layout.size.width, top + layout.size.height)
     }
 
     private companion object {
@@ -382,6 +454,6 @@ internal class ProseBuilder(resolver: FontFamily.Resolver) {
 
 /** The thinking row's own measures (ConversationRowSpec has the type). */
 object ReasoningSpec {
-    val gap = 4.dp
     val bodyGap = 4.dp
+    val quoteIndent = 12.dp
 }

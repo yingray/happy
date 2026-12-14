@@ -2,6 +2,12 @@
   "code": "zh-Hans",
   "rule": "one-other",
   "entries": {
+    "cloudSettings.secrets": "机密",
+    "cloudSettings.noSecrets": "没有可显示的机密",
+    "cloudSettings.loadFailed": "无法加载列表",
+    "cloudSettings.ownerTeam": "服务器",
+    "cloudSettings.ownerMine": "我的",
+    "cloudSettings.ownerAgent": "代理",
     "voiceStatusBar.tapToEnd": "点按结束",
     "voiceStatusBar.connecting": "连接中…",
     "voiceStatusBar.error": "连接错误",
@@ -1063,6 +1069,12 @@
     "imageUpload.fileTooLargeTitle": "文件过大",
     "imageUpload.fileTooLargeMessage": {
       "t": "\"${name}\"超过了 ${maxMb}MB 的限制，未能添加。"
+    },
+    "imageUpload.filesAtMost": {
+      "t": "文件最大为 ${maxMb} MB。"
+    },
+    "imageUpload.photosAtMost": {
+      "t": "照片最大为 ${maxMb} MB。"
     },
     "imageUpload.uploadFailedTitle": "上传失败",
     "imageUpload.uploadFailedMessage": {

@@ -8,7 +8,12 @@ import android.content.res.Resources
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import com.slopus.happy.artifacts.CollaborativeType
+import com.slopus.happy.chat.str
+import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
@@ -16,6 +21,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavController
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.toRoute
@@ -24,7 +30,7 @@ import com.slopus.happy.R
 import com.slopus.happy.agent.AgentSession
 import com.slopus.happy.agent.HappyLink
 import com.slopus.happy.agent.HappyReferenceKind
-import com.slopus.happy.agent.HappyShareLinks
+import com.slopus.happy.ui.connection.shareLink
 import com.slopus.happy.artifacts.ArtifactCatalogFeed
 import com.slopus.happy.artifacts.ArtifactClient
 import com.slopus.happy.artifacts.ArtifactRef
@@ -43,9 +49,12 @@ import com.slopus.happy.ui.browser.BrowserComputeWatch
 import com.slopus.happy.ui.browser.BrowserPage
 import com.slopus.happy.ui.browser.BrowserScreen
 import com.slopus.happy.ui.browser.openOutside
+import com.slopus.happy.ui.genui.GenUiActionApi
 import com.slopus.happy.ui.genui.GenUiSecretApi
 import com.slopus.happy.ui.plugins.openPlugin
+import com.slopus.happy.ui.connect.DeepLinks
 import com.slopus.happy.ui.connection.LocalHappyLinks
+import com.slopus.happy.ui.connection.openBilling
 import kotlinx.serialization.Serializable
 
 /** The agent's artifacts, home's Artifacts row. */
@@ -70,8 +79,29 @@ import kotlinx.serialization.Serializable
     val ref: ArtifactRef get() = ArtifactRef(artifactId, version, type, title, followsLatest, pinned)
 }
 
-/** A web page in the in-app browser, through the computer of [connectionId]; [agentId]'s workspace when given. */
+/**
+ * A web page in the in-app browser, through the computer of [connectionId];
+ * [agentId]'s workspace when given. A route is saved with the back stack,
+ * so it is only ever made by [browserRoute], which makes none for a Happy
+ * Cloud invite.
+ */
 @Serializable data class BrowserRoute(val connectionId: String, val url: String, val agentId: String? = null)
+
+/**
+ * The in-app browser's route for [url], and the one place it is made
+ * (`CloudInviteInAppTest`). Null for a Happy Cloud invite
+ * ([com.slopus.happy.connection.CloudInviteLink.of]): that goes to its
+ * invite screen by the path a link from outside takes
+ * ([DeepLinks.offerCloudInvite]), so its token is in no route, no saved
+ * back stack and no page.
+ */
+fun browserRoute(connectionId: String, url: String, agentId: String? = null): BrowserRoute? =
+    if (DeepLinks.offerCloudInvite(url)) null else BrowserRoute(connectionId, url, agentId)
+
+/** Opens [url] in the in-app browser over whatever screen is up ([browserRoute]); a Happy Cloud invite opens its invite screen instead. */
+fun NavController.openBrowser(connectionId: String, url: String, agentId: String? = null) {
+    browserRoute(connectionId, url, agentId)?.let { navigate(it) }
+}
 
 /** Opens [ref] over whatever screen is up. */
 fun NavHostController.openArtifact(connectionId: String, ref: ArtifactRef) {
@@ -107,15 +137,23 @@ private fun AgentArtifacts(graph: AppGraph, nav: NavHostController, route: Agent
     val status = session?.status?.collectAsStateWithLifecycle()?.value
     val syncing = session?.isSyncing?.collectAsStateWithLifecycle()?.value ?: false
     val link = rememberShownLinkState(if (session == null) LinkState.Online else status.linkState(syncing, rememberNetworkPath()))
-    ArtifactsScreen(
+    val writes = session?.permissions?.collectAsStateWithLifecycle()?.value?.canWrite == true
+    val hasSpaces = session?.spacesAvailable?.collectAsStateWithLifecycle()?.value == true
+    com.slopus.happy.ui.feed.WithPictures(graph, route.connectionId) { ArtifactsScreen(
         state = state,
         onBack = { nav.popBackStack() },
         onOpen = { nav.openArtifact(route.connectionId, it.ref) },
         thumbnails = holder.thumbnails,
+        spaces = if (hasSpaces) { query -> com.slopus.happy.ui.spaces.ArtifactSpaces(graph, nav, route.connectionId, query) } else null,
         link = link,
         covers = session?.feedCovers,
-        shareLink = { HappyShareLinks.format(HappyLink.Reference(HappyReferenceKind.Artifact, it.id), instanceId(graph, route.connectionId)) },
-    )
+        shareLink = { shareLink(graph, route.connectionId, HappyLink.Reference(HappyReferenceKind.Artifact, it.id)) },
+        onNew = if (session == null || !writes) null else { type, title ->
+            val artifact = ArtifactClient(session.client).create(type, title)
+            session.artifacts.known(artifact)
+            artifact["id"].str?.let { nav.navigate(ArtifactRoute(route.connectionId, it, type = type, title = title)) }
+        },
+    ) }
 }
 
 private class ArtifactHolder(session: AgentSession?, route: ArtifactRoute, resources: Resources) : ViewModel() {
@@ -143,8 +181,47 @@ private class ArtifactHolder(session: AgentSession?, route: ArtifactRoute, resou
     }
 }
 
+/**
+ * One artifact, by what it is: a todo list, document or calendar
+ * ([CollaborativeType]) in its editor, anything else in the viewer. A
+ * route that doesn't say its type (a link) takes the catalog's, or reads
+ * the artifact first.
+ */
 @Composable
-private fun ArtifactEntry(graph: AppGraph, nav: NavHostController, route: ArtifactRoute) {
+internal fun ArtifactEntry(graph: AppGraph, nav: NavHostController, route: ArtifactRoute) {
+    val session = remember(route.connectionId) { graph.agentSessions.session(route.connectionId) }
+    // Opened: its Feed entry is seen (iOS `ArtifactViewController`).
+    LaunchedEffect(session, route.artifactId) { session?.feedLibrary?.seen(FeedSubject.artifact(route.artifactId)) }
+    val catalog = session?.artifacts?.state?.collectAsStateWithLifecycle()?.value
+    val listed = route.type.ifEmpty { catalog?.items?.firstOrNull { it.id == route.artifactId }?.type.orEmpty() }
+    // A file a link opened is always the viewer's.
+    val asked = session != null && route.path == null && listed.isEmpty()
+    val type by produceState(if (asked) null else listed, listed, asked) {
+        value = if (!asked) listed else try {
+            ArtifactClient(session.client).artifact(route.artifactId)["type"].str.orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
+    }
+    when {
+        type == null -> ArtifactScreen(route.title, ArtifactUi.Loading, null, computerName(graph, route.connectionId), ArtifactActions(onBack = { nav.popBackStack() }))
+        session != null && route.path == null && CollaborativeType.of(type) -> CollaborativeArtifactScreen(
+            session,
+            route.artifactId,
+            type.orEmpty(),
+            route.title,
+            shareLink = shareLink(graph, route.connectionId, HappyLink.Reference(HappyReferenceKind.Artifact, route.artifactId)),
+            onBack = { nav.popBackStack() },
+            open = { nav.navigate(it) },
+        )
+        else -> ArtifactViewerEntry(graph, nav, route)
+    }
+}
+
+@Composable
+private fun ArtifactViewerEntry(graph: AppGraph, nav: NavHostController, route: ArtifactRoute) {
     val session = remember(route.connectionId) { graph.agentSessions.session(route.connectionId) }
     val resources = LocalResources.current
     val holder = viewModel { ArtifactHolder(session, route, resources) }
@@ -152,8 +229,6 @@ private fun ArtifactEntry(graph: AppGraph, nav: NavHostController, route: Artifa
     val computer = computerName(graph, route.connectionId)
     val happyLinks = LocalHappyLinks.current
     val loader = holder.loader
-    // Opened: its Feed entry is seen (iOS `ArtifactViewController`).
-    LaunchedEffect(session, route.artifactId) { session?.feedLibrary?.seen(FeedSubject.artifact(route.artifactId)) }
     if (loader == null) {
         ArtifactScreen(route.title, ArtifactUi.Message(deleted = false), null, computer, ArtifactActions(onBack = { nav.popBackStack() }))
         return
@@ -161,6 +236,7 @@ private fun ArtifactEntry(graph: AppGraph, nav: NavHostController, route: Artifa
     val ui by loader.state.collectAsStateWithLifecycle()
     val title by loader.title.collectAsStateWithLifecycle()
     val plugins = session?.pluginsAvailable?.collectAsStateWithLifecycle()?.value == true
+    val scope = rememberCoroutineScope()
     // What a Happy link names opens in the app, as one in a message does, and shimmers while it works.
     val opener = remember(nav, session, happyLinks) { ReferenceOpener(nav, route.connectionId, session!!.references, happyLinks, session::isHere) }
     ProvideBusyLinks(opener, session!!.references) { ArtifactScreen(
@@ -174,30 +250,33 @@ private fun ArtifactEntry(graph: AppGraph, nav: NavHostController, route: Artifa
                 link = loader::link,
                 onOpenFile = { version, path -> nav.navigate(route.copy(openedVersion = version, path = path)) },
                 // A Happy URL the page followed opens in the app; any other its own browser.
-                onOpenWeb = { url -> if (happyLinks?.open(url, route.connectionId) != true) nav.navigate(BrowserRoute(route.connectionId, url)) },
+                onOpenWeb = { url -> if (happyLinks?.open(url, route.connectionId) != true) nav.openBrowser(route.connectionId, url) },
                 // A Happy URL stays in the app: an internal one means this connection, an external one its own.
                 onOpenExternal = { url -> if (happyLinks?.open(url, route.connectionId) != true) openOutside(context, url) },
                 artifactLink = { id ->
-                    HappyShareLinks.format(HappyLink.Reference(HappyReferenceKind.Artifact, id), instanceId(graph, route.connectionId))
+                    shareLink(graph, route.connectionId, HappyLink.Reference(HappyReferenceKind.Artifact, id))
                 },
                 shareLink = if (route.path != null) null else ({
-                    HappyShareLinks.format(
-                        HappyLink.Reference(HappyReferenceKind.Artifact, route.artifactId, version = route.version.takeIf { route.pinned }),
-                        instanceId(graph, route.connectionId),
-                    )
+                    shareLink(graph, route.connectionId, HappyLink.Reference(HappyReferenceKind.Artifact, route.artifactId, version = route.version.takeIf { route.pinned }))
                 }),
                 fileReader = { file, progress ->
                     val version = loader.version ?: throw IllegalStateException("not read")
-                    ArtifactClient(session!!.client).bytes(route.artifactId, version.number, file.path, chunk = ArtifactClient.PROGRESS_CHUNK, progress = progress)
+                    ArtifactClient(session.client).bytes(route.artifactId, version.number, file.path, chunk = ArtifactClient.PROGRESS_CHUNK, progress = progress)
                 },
                 artifactKey = "artifact-${route.artifactId}",
-                references = session?.references?.references,
+                references = session.references?.references,
                 resolve = { text, references -> HappyReferences.markdown(text, references, here = session::isHere, labels = true) },
                 openApp = { url -> opener.open(url) },
                 // The artifact itself, not one file of it a link opened.
-                onDelete = if (route.path == null) ({ ArtifactClient(session!!.client).delete(route.artifactId) }) else null,
-                genUiSecrets = session?.client?.let { GenUiSecretApi(it) },
-                onOpenPlugin = if (plugins) ({ id -> nav.openPlugin(route.connectionId, id) }) else null,
+                onDelete = if (route.path == null) ({ ArtifactClient(session.client).delete(route.artifactId) }) else null,
+                genUiSecrets = GenUiSecretApi(session.client),
+                onOpenPlugin = if (plugins) ({ id, submit -> nav.openPlugin(route.connectionId, id, submit) }) else null,
+                onOpenBilling = { nav.openBilling(graph, route.connectionId, scope) },
+                genUiActions = GenUiActionApi(session.client, session.conversations),
+                more = if (route.path != null) null else ({ start, end ->
+                    val catalog by session.artifacts.state.collectAsStateWithLifecycle()
+                    ArtifactMenu(session, route.artifactId, title, catalog.items.any { it.id == route.artifactId && it.image != null }, null, { nav.popBackStack() }, start, renames = false, deletes = false, end = end)
+                }),
             )
         },
         history = rememberArtifactHistory(loader, session, nav, route, title),
@@ -244,12 +323,9 @@ private fun BrowserEntry(graph: AppGraph, nav: NavHostController, route: Browser
         onOpenElsewhere = { url ->
             // A share link the page followed opens in the app.
             if (happyLinks?.open(url, route.connectionId) != true && BrowserPolicy.route(url) == BrowserPolicy.Route.Web) {
-                nav.navigate(BrowserRoute(route.connectionId, url, route.agentId))
+                nav.openBrowser(route.connectionId, url, route.agentId)
             }
         },
     )
 }
 
-/** [connectionId]'s installation, as its health last said: what its share links name; null where it reports none. */
-internal fun instanceId(graph: AppGraph, connectionId: String): String? =
-    graph.agentConnections.accounts.value.firstOrNull { it.id == connectionId }?.instanceId

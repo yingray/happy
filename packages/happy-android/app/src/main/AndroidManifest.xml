@@ -20,14 +20,20 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- Saving a picture or file to the gallery or Downloads before Android 10 (MediaExporter); MediaStore needs nothing after. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <!-- Removal markers are absent from the merged manifest; lint still inspects them. -->
     <!-- Android calls end in the background; strip LiveKit's unused foreground service permission. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
     <!-- ElevenLabs uses audio only; remove LiveKit's unused screen capture. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" tools:node="remove" />
 
-    <!-- expo-store-review's isAvailableAsync looks for the Play Store (ui/home/ReviewPrompt.kt). -->
     <queries>
+        <!-- Pin a preview's one-time link to a Custom Tabs provider. -->
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+        <!-- Only offer an in-app review on devices with Google Play enabled. -->
         <package android:name="com.android.vending" />
         <!-- Whether anything on the phone can open a conversation's video or file. -->
         <intent>
@@ -57,8 +63,10 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
-            <!-- app.config.js scheme: happy://terminal?<key> (ui/connect/DeepLinks.kt), and
-                 happy://oauth/callback, team server sign-in's redirect URI (MainActivity.oauthCallback) -->
+            <!-- app.config.js scheme: happy://terminal?<key> (ui/connect/DeepLinks.kt),
+                 happy://oauth/callback, team server sign-in's redirect URI (MainActivity.oauthCallback), and
+                 happy://cloud/join#<token>, a Happy Cloud invite from the web join page, and
+                 happy://cloud/servers, the account's servers after joining there -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -72,6 +80,53 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="app.happy.engineering" android:pathPrefix="/bot/invite/" />
+            </intent-filter>
+            <!-- A Happy Cloud invite, https://WEB/join#<token> (connection/CloudInvite.kt): this one path, in every
+                 build and whatever Settings' Happy Cloud switch says, which only hides Cloud's ways in. The host's
+                 `/` is the server picker and <name>.WEB the servers' web apps: neither is claimed. It verifies
+                 once https://WEB/.well-known/assetlinks.json lists the build's package and signing certificate;
+                 the web join page's "Open in Happy", happy://cloud/join#<token>, comes in by the scheme above. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="${happyCloudWebHost}" android:path="/join" />
+            </intent-filter>
+            <!-- A Happy Cloud invite at its own host, https://join.happy.engineering/#<token> (connection/CloudInvite.kt):
+                 the token is the fragment, so the host's one page, `/`, is all a filter can name. It verifies once
+                 https://join.happy.engineering/.well-known/assetlinks.json lists the build's package and certificate. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="join.happy.engineering" android:path="/" />
+            </intent-filter>
+            <!-- A Happy Cloud server's web app link to what it holds, https://<name>.WEB/<the Happy URL's rest>
+                 (agent/CloudWebLinks.kt): the share paths alone, never the web app's own (`/`, `/auth`, `/v0`, `/assets`), nor
+                 `/settings/`, whose pages the phone lacks open in a Custom Tab that a claimed path would send back here.
+                 A wildcard host verifies against the bare domain's https://WEB/.well-known/assetlinks.json, the same
+                 file the invite's `/join` needs. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="*.${happyCloudWebHost}" />
+                <data android:pathPrefix="/artifacts/" />
+                <data android:pathPrefix="/agents/" />
+                <data android:pathPrefix="/workspaces/" />
+                <data android:pathPrefix="/projects/" />
+                <data android:pathPrefix="/surfaces/" />
+                <data android:pathPrefix="/users/" />
+                <data android:pathPrefix="/spaces/" />
+                <!-- A server's own invite link, https://<name>.WEB/join#<token>: an invite (CloudInviteLink.of), never a share link. -->
+                <data android:path="/join" />
+            </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="happybases.com" android:pathPrefix="/servers/" />
             </intent-filter>
         </activity>
         <!-- The launcher entry. The React Native app's was com.ex3ndr.happy.MainActivity, and

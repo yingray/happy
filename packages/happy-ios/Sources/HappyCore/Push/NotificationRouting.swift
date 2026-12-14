@@ -5,6 +5,31 @@ import Foundation
 /// `app/_layout.tsx`. Inputs are the Foundation values a notification's
 /// `userInfo` holds, so this runs on Linux.
 public enum NotificationRouting {
+    public struct MessagingTarget: Equatable, Sendable {
+        public let instanceId: String
+        public let userId: String
+        public let channelId: String
+    }
+
+    /// Native Cloud push data sits beside `aps`, not in Expo's `body`.
+    public static func messagingTarget(userInfo: [AnyHashable: Any]) -> MessagingTarget? {
+        guard userInfo["kind"] as? String == "happy.cloud.messaging.v1",
+              let instanceId = userInfo["instanceId"] as? String, !instanceId.isEmpty,
+              let userId = userInfo["userId"] as? String, !userId.isEmpty,
+              let channelId = userInfo["channelId"] as? String, !channelId.isEmpty else { return nil }
+        return MessagingTarget(instanceId: instanceId, userId: userId, channelId: channelId)
+    }
+
+    /// A link push (`happy.cloud.link.v1`) whose `data` sits beside `aps`,
+    /// as native Cloud pushes' may; nil when the top level isn't one, so
+    /// Expo's `body` is read (`tap(fromData:)`). Unreadable opens nothing.
+    public static func link(userInfo: [AnyHashable: Any]) -> NotificationTap? {
+        guard CloudLinkNotification.owns(userInfo) else { return nil }
+        var data = userInfo
+        data["aps"] = nil
+        return CloudLinkNotification(data).map { .link($0.url) } ?? .nothing
+    }
+
     /// expo-notifications' `content.data` (`NotificationRecords.swift`
     /// `serializedNotificationData`): a remote notification's payload sits
     /// under `body`; a local one's is the whole `userInfo`.
@@ -32,6 +57,35 @@ public enum NotificationRouting {
         guard let route = sessionRoute(fromData: data) else { return nil }
         let encoded = String(route.dropFirst("/session/".count))
         return decodeURIComponent(encoded) ?? encoded
+    }
+
+    /// What a tap on a notification carrying `data` opens. A cloud push
+    /// opens its agent, or nothing when this app can't read it; anything
+    /// else is read for a session.
+    public static func tap(fromData data: Any?) -> NotificationTap {
+        if let object = normalized(data), CloudLinkNotification.owns(object) {
+            return CloudLinkNotification(object).map { .link($0.url) } ?? .nothing
+        }
+        if let object = normalized(data), CloudPushNotification.owns(object) {
+            return CloudPushNotification(object).map(NotificationTap.agent) ?? .nothing
+        }
+        return sessionId(fromData: data).map(NotificationTap.session) ?? .nothing
+    }
+
+    /// The server's push a delivered notification is, when it is one this
+    /// app can read: what a clear compares (`CloudPushClear.removes`).
+    public static func cloudPush(fromData data: Any?) -> CloudPushNotification? {
+        normalized(data).flatMap(CloudPushNotification.init)
+    }
+
+    /// The clear `data` carries, when it is one this app can read.
+    public static func clear(fromData data: Any?) -> CloudPushClear? {
+        normalized(data).flatMap(CloudPushClear.init)
+    }
+
+    /// Whether `data` is a clear, readable or not: never shown.
+    public static func isClear(_ data: Any?) -> Bool {
+        normalized(data).map(CloudPushClear.owns) ?? false
     }
 
     /// `normalizeNotificationData` plus the object check: only a dictionary
@@ -80,19 +134,31 @@ public enum NotificationRouting {
     }
 }
 
-/// `handleNotificationResponse`'s gate: each request is handled once (the
-/// launch response and the listener can both deliver it), and only the
-/// default action, a plain tap, opens anything.
+/// `handleNotificationResponse`'s gate: each delivered notification is
+/// handled once (the launch response and the listener can both deliver its
+/// response), and only the default action, a plain tap, opens anything.
+///
+/// A notification is its request identifier and the time it was delivered.
+/// The identifier alone names too much: a push sent with a collapse id is
+/// delivered under that id every time, so the notification that replaces a
+/// tapped one has its identifier and a later delivery time. Both copies of
+/// one response carry the same notification, and so the same time.
 public struct NotificationResponseFilter: Sendable {
-    private var handled: Set<String> = []
+    private struct Delivery: Hashable {
+        var identifier: String
+        var delivered: Date
+    }
+
+    private var handled: Set<Delivery> = []
 
     public init() {}
 
-    /// Whether to route this response. The identifier is remembered before
-    /// the action is checked, as happy-app does, so a dismissal also counts
-    /// as handled.
-    public mutating func shouldRoute(requestIdentifier: String, isDefaultAction: Bool) -> Bool {
-        handled.insert(requestIdentifier).inserted && isDefaultAction
+    /// Whether to route this response. `delivered` is when the system
+    /// delivered its notification (`UNNotification.date`). The notification
+    /// is remembered before the action is checked, as happy-app does, so a
+    /// dismissal also counts as handled.
+    public mutating func shouldRoute(requestIdentifier: String, delivered: Date, isDefaultAction: Bool) -> Bool {
+        handled.insert(Delivery(identifier: requestIdentifier, delivered: delivered)).inserted && isDefaultAction
     }
 }
 

@@ -36,13 +36,21 @@ final class StartGalleryView: UIView, UIScrollViewDelegate {
         let body: String
     }
 
-    /// Desktop's art for each slide: its logo, then its scenes (👾, 🦙, 🪄).
-    static let arts: [Art] = [.logo, .scene(.alienMonster), .scene(.llama), .scene(.wand)]
+    /// The first screen's, on either side of its toggle: desktop's welcome
+    /// deck, what Happy is. Its logo, then its scenes (👾, 🦙, 🪄).
+    static let startSlides: [Slide] = zip(
+        [Art.logo, .scene(.alienMonster), .scene(.llama), .scene(.wand)],
+        Strings.Start.slides
+    ).map { Slide(art: $0, title: $1.title, body: $1.body) }
 
-    /// The first screen's: desktop's welcome deck.
-    static var startSlides: [Slide] {
-        zip(arts, Strings.Start.slides).map { Slide(art: $0, title: $1.title, body: $1.body) }
-    }
+    /// Happy Cloud's sign-in: desktop's Cloud slides, the Happy Cloud mark
+    /// in liquid metal, then 🤖, 🔒, ✨, 👐.
+    static let cloudSlides: [Slide] = zip(
+        [Art.cloud, .scene(.alienMonster), .scene(.robot), .scene(.closedLock), .scene(.sparkles), .scene(.openHands)],
+        Strings.CloudConnect.slides
+    ).map { Slide(art: $0, title: $1.title, body: $1.body) }
+    /// Their lines run to two or three: longer than the first screen's.
+    static let cloudInterval: TimeInterval = 12
 
     /// Desktop holds a slide 15 s for its longer words; a phone's are one
     /// line.

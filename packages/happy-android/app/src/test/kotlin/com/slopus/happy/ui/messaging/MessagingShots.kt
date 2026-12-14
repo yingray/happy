@@ -1,0 +1,316 @@
+package com.slopus.happy.ui.messaging
+
+import android.graphics.Bitmap
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.slopus.happy.agent.AgentFeed
+import com.slopus.happy.agent.AgentLinkStatus
+import com.slopus.happy.agent.Wire
+import com.slopus.happy.messaging.ChannelMember
+import com.slopus.happy.messaging.ChannelRole
+import com.slopus.happy.messaging.MessagingDraftFile
+import com.slopus.happy.messaging.MessagingFile
+import com.slopus.happy.messaging.MessagingFileKind
+import com.slopus.happy.ui.PHONE
+import com.slopus.happy.ui.connection.AgentHomeActions
+import com.slopus.happy.ui.connection.AgentHomeLayoutTest
+import com.slopus.happy.ui.connection.AgentHomeScreen
+import com.slopus.happy.ui.home.AccountMenu
+import com.slopus.happy.ui.home.AccountMenuEntry
+import com.slopus.happy.ui.node
+import com.slopus.happy.ui.setHappyContent
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+
+/** Happy Messaging's screens for review, written only when HAPPY_SHOTS_DIR is set. */
+@RunWith(AndroidJUnit4::class)
+@Config(qualifiers = PHONE)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class MessagingShots {
+    @get:Rule val rule = createComposeRule()
+    private val dir = System.getenv("HAPPY_SHOTS_DIR")?.let(::File)
+    private val accounts = AccountMenu(listOf(AccountMenuEntry("agent-connection-1", "Acme", agent = true, active = true)))
+    private val messaging = MessagingRowActions({}, {}, {}, {}, {}, {}, {}, { _, _ -> })
+
+    private fun show(dark: Boolean = false, content: @Composable () -> Unit) {
+        assumeTrue(dir != null)
+        dir!!.mkdirs()
+        // "Today" is the fixtures' own day.
+        rule.setHappyContent(dark) {
+            androidx.compose.runtime.CompositionLocalProvider(com.slopus.happy.ui.conversation.LocalNow provides { MessagingFixtures.NOW }, content = content)
+        }
+    }
+
+    private fun save(name: String) {
+        rule.waitForIdle()
+        val bitmap = rule.onRoot().captureToImage().asAndroidBitmap()
+        File(dir, "messaging-$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private val feed: AgentFeed get() {
+        val bootstrap = JsonObject(
+            Wire.bootstrap(bots = listOf(Wire.bot("b1", "Happy", Wire.agent("ab1"))), tasks = listOf(Wire.task("t1", "Plan the launch", Wire.agent("at1"))), memberships = listOf(Wire.membership("t1", "1"))) +
+                ("profile" to buildJsonObject { put("userId", MessagingFixtures.ME) }),
+        )
+        return AgentFeed.derive(AgentHomeLayoutTest.catalog(bootstrap), users = MessagingFixtures.people, messaging = MessagingFixtures.list)
+    }
+
+    private val home: @Composable () -> Unit = {
+        AgentHomeScreen("Acme", feed, AgentLinkStatus.Connected, accounts, AgentHomeActions({}, {}, {}, {}, {}, {}, messaging = messaging))
+    }
+
+    @Test fun homeLight() { show(content = home); save("home-light") }
+    @Test fun homeDark() { show(dark = true, content = home); save("home-dark") }
+
+    @Test fun homeHold() {
+        show(content = home)
+        rule.node(com.slopus.happy.ui.connection.AgentHomeTags.row("channel-c-general")).performTouchInput { longClick() }
+        save("home-menu")
+    }
+
+    private val channel: @Composable () -> Unit = { ChannelScreen(MessagingFixtures.general, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions()) }
+
+    @Test fun channelLight() { show(content = channel); save("channel-light") }
+    @Test fun channelDark() { show(dark = true, content = channel); save("channel-dark") }
+
+    @Test fun channelService() {
+        show { ChannelScreen(MessagingFixtures.humans, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions(onOpenPerson = {})) }
+        save("channel-service")
+    }
+
+    @Test fun channelServiceDark() {
+        show(dark = true) { ChannelScreen(MessagingFixtures.humans, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions(onOpenPerson = {})) }
+        save("channel-service-dark")
+    }
+
+    @Test fun channelAttachments() {
+        val photo = MessagingFile("sha256:abc", "Sketch.jpg", "image/jpeg", 34_000, MessagingFileKind.Photo, width = 700, height = 520)
+        val video = MessagingFile("sha256:def", "Walkthrough.mp4", "video/mp4", 3_200_000, MessagingFileKind.Video, width = 640, height = 360, durationMs = 29_000)
+        val doc = MessagingFile("sha256:ghi", "Release notes.pdf", "application/pdf", 104_000, MessagingFileKind.Document, pages = 8)
+        val view = MessagingFixtures.general.let { original ->
+            original.copy(messages = listOf(original.messages.last().copy(text = "Here are the release files.", attachments = listOf(photo, photo.copy(name = "Board.jpg"), video, doc))), pending = emptyList(), dividerSeq = null)
+        }
+        show {
+            ChannelScreen(view, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions(),
+                draftFiles = listOf(MessagingDraftFile("draft", "Review notes.pdf", fraction = .48f)), onAddAttachments = {})
+        }
+        save("channel-attachments")
+    }
+
+    @Test fun channelMentionPicker() {
+        show(content = channel)
+        rule.node(ChannelTags.FIELD).performTextInput("Thanks @")
+        save("channel-mentions")
+    }
+
+    @Test fun channelMedia() {
+        val photo = MessagingFile("sha256:abc", "Sketch.jpg", "image/jpeg", 34_000, MessagingFileKind.Photo, width = 700, height = 520)
+        val doc = MessagingFile("sha256:ghi", "Release notes.pdf", "application/pdf", 104_000, MessagingFileKind.Document, pages = 8)
+        val view = MessagingFixtures.general.let { original ->
+            val (grace, mine, margaret) = Triple(original.messages[0], original.messages[2], original.messages.last())
+            original.copy(
+                messages = listOf(
+                    grace.copy(text = "", attachments = listOf(photo)),
+                    mine.copy(text = "", attachments = listOf(photo.copy(digest = "sha256:own", width = 520, height = 700))),
+                    margaret.copy(text = "", attachments = listOf(doc)),
+                ),
+                pending = emptyList(), dividerSeq = null,
+            )
+        }
+        show { ChannelScreen(view, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions()) }
+        save("channel-media")
+    }
+
+    @Test fun channelLoading() {
+        show { ChannelScreen(MessagingFixtures.general.copy(messages = emptyList(), pending = emptyList(), loaded = false), MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions()) }
+        save("channel-loading")
+    }
+
+    @Test fun channelEmpty() {
+        show { ChannelScreen(MessagingFixtures.general.copy(messages = emptyList(), pending = emptyList(), dividerSeq = null), MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions()) }
+        save("channel-empty")
+    }
+
+    @Test fun directDm() { show { ChannelScreen(MessagingFixtures.direct, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions()) }; save("dm-direct") }
+
+    @Test fun directDmDark() { show(dark = true) { ChannelScreen(MessagingFixtures.direct, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions()) }; save("dm-direct-dark") }
+
+    private fun screen(view: com.slopus.happy.messaging.ChannelView, media: Boolean = false): @Composable () -> Unit = {
+        ChannelScreen(view, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions(), media = if (media) MessagingFixtures.media(view) else null)
+    }
+
+    @Test fun bubblesLight() { show(content = screen(MessagingFixtures.bubbles)); save("bubbles-light") }
+    @Test fun bubblesDark() { show(dark = true, content = screen(MessagingFixtures.bubbles)); save("bubbles-dark") }
+    @Test fun bubblesDmLight() { show(content = screen(MessagingFixtures.directRuns)); save("bubbles-dm-light") }
+    @Test fun bubblesDmDark() { show(dark = true, content = screen(MessagingFixtures.directRuns)); save("bubbles-dm-dark") }
+    @Test fun bubblesPhotosLight() { show(content = screen(MessagingFixtures.photos, media = true)); settle(); save("bubbles-photos-light") }
+    @Test fun bubblesPhotosDark() { show(dark = true, content = screen(MessagingFixtures.photos, media = true)); settle(); save("bubbles-photos-dark") }
+
+    private fun edge(base: com.slopus.happy.messaging.ChannelView, attached: Boolean, rtl: Boolean = false): @Composable () -> Unit {
+        val view = MessagingFixtures.ownEdge(base, attached)
+        return {
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalLayoutDirection provides if (rtl) androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr,
+                content = screen(view, media = attached),
+            )
+        }
+    }
+
+    @Test fun ownEdgeChannel() { show(content = edge(MessagingFixtures.general, false)); save("own-edge-channel") }
+    @Test fun ownEdgeChannelDark() { show(dark = true, content = edge(MessagingFixtures.general, false)); save("own-edge-channel-dark") }
+    @Test fun ownEdgeChannelFiles() { show(content = edge(MessagingFixtures.general, true)); settle(); save("own-edge-channel-files") }
+    @Test fun ownEdgeGroup() { show(content = edge(MessagingFixtures.groupDm, false)); save("own-edge-group") }
+    @Test fun ownEdgeGroupFiles() { show(content = edge(MessagingFixtures.groupDm, true)); settle(); save("own-edge-group-files") }
+    @Test fun ownEdgeDirect() { show(content = edge(MessagingFixtures.direct, false)); save("own-edge-dm") }
+    @Test fun ownEdgeDirectFiles() { show(content = edge(MessagingFixtures.direct, true)); settle(); save("own-edge-dm-files") }
+    @Test fun ownEdgeRtl() { show(content = edge(MessagingFixtures.general, false, rtl = true)); save("own-edge-rtl") }
+    @Test fun ownEdgeRtlFiles() { show(content = edge(MessagingFixtures.general, true, rtl = true)); settle(); save("own-edge-rtl-files") }
+
+    /** Lets what is read off the main thread (a tile's bytes, a decode) come in. */
+    private fun settle() {
+        repeat(60) {
+            rule.waitForIdle()
+            Thread.sleep(50)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        }
+    }
+
+    /** A picture opened from a channel: the agent chat's own viewer, reading the channel's file. */
+    @Test fun viewerFromChannel() {
+        show(content = screen(MessagingFixtures.photos, media = true))
+        settle()
+        rule.onAllNodes(androidx.compose.ui.test.hasTestTag(com.slopus.happy.ui.conversation.ConversationMediaTags.TILE), useUnmergedTree = true)[0].performTouchInput { click() }
+        settle()
+        rule.node(com.slopus.happy.ui.conversation.PictureViewerTags.IMAGE).assertExists()
+        saveViewer("viewer-channel")
+    }
+
+    /** The same picture opened from an agent chat. */
+    @Test fun viewerFromAgentChat() {
+        val agent = com.slopus.happy.conversation.AgentInfo("a1", "w1", null, "general", "idle", null, null, 1_755_300_000_000, 1_755_400_000_000, 0, 2)
+        val data = android.util.Base64.encodeToString(MessagingFixtures.picture(800, 400), android.util.Base64.NO_WRAP)
+        val rows = listOf<com.slopus.happy.conversation.ConversationRow>(
+            com.slopus.happy.conversation.ConversationRow.User("u1:user", "u1", "", emptyList(), listOf(com.slopus.happy.conversation.Block.Image("image/png", data)), com.slopus.happy.conversation.Delivery.Sent, createdAt = MessagingFixtures.NOW),
+        )
+        show {
+            com.slopus.happy.ui.conversation.ConversationScreen(
+                com.slopus.happy.conversation.ConversationState(created = true, loaded = true, rows = rows, agent = agent),
+                com.slopus.happy.ui.conversation.ConversationScreenActions(),
+            )
+        }
+        settle()
+        rule.onAllNodes(androidx.compose.ui.test.hasTestTag(com.slopus.happy.ui.conversation.ConversationMediaTags.TILE), useUnmergedTree = true)[0].performTouchInput { click() }
+        settle()
+        rule.node(com.slopus.happy.ui.conversation.PictureViewerTags.IMAGE).assertExists()
+        saveViewer("viewer-agent-chat")
+    }
+
+    private fun saveViewer(name: String) {
+        val bitmap = rule.node(com.slopus.happy.ui.conversation.PictureViewerTags.VIEWER).captureToImage().asAndroidBitmap()
+        File(dir, "messaging-$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** The day at the top sticks under the bar once its own pill has scrolled away. */
+    @Test fun stickyDay() {
+        show(content = screen(MessagingFixtures.bubbles))
+        rule.node(ChannelTags.TRANSCRIPT).performTouchInput { swipeDown(startY = centerY, endY = centerY + 120.dp.toPx()) }
+        save("sticky-day")
+    }
+
+    /** The agent chat, for the channel's page to be held against. */
+    /** The reader's own messages in an agent chat: plain, a link, code and a mention, one taken and waiting its turn, one on its way. */
+    private val agentChatScreen: @Composable () -> Unit = {
+        val agent = com.slopus.happy.conversation.AgentInfo("a1", "w1", null, "general", "idle", null, null, 1_755_300_000_000, 1_755_400_000_000, 0, 2)
+        fun mine(id: String, text: String, delivery: com.slopus.happy.conversation.Delivery = com.slopus.happy.conversation.Delivery.Sent) =
+            com.slopus.happy.conversation.ConversationRow.User("$id:user", id, text, com.slopus.happy.chat.markdown.parseMarkdown(text), emptyList(), delivery, createdAt = MessagingFixtures.NOW)
+        fun answer(id: String, text: String) = com.slopus.happy.conversation.ConversationRow.Text(id, text, com.slopus.happy.chat.markdown.parseMarkdown(text))
+        val rows = listOf(
+            mine("u1", "Great, I'll write the notes."),
+            answer("a1", "The release branch is cut and the tests are green on CI."),
+            mine("u2", "See https://example.com/notes and run `./gradlew test`, **then** ping @Grace Hopper."),
+            mine("u3", "Can someone look at the flaky upload test?"),
+            mine("u4", "Queued behind the run.", com.slopus.happy.conversation.Delivery.Pending),
+            mine("u5", "On it!", com.slopus.happy.conversation.Delivery.Sending),
+        ).asReversed()
+        com.slopus.happy.ui.conversation.ConversationScreen(
+            com.slopus.happy.conversation.ConversationState(created = true, loaded = true, rows = rows, agent = agent),
+            com.slopus.happy.ui.conversation.ConversationScreenActions(),
+        )
+    }
+
+    @Test fun agentChat() { show(content = agentChatScreen); save("agent-chat") }
+    @Test fun agentChatDark() { show(dark = true, content = agentChatScreen); save("agent-chat-dark") }
+
+    /** Seven people whose IDs take the seven name colours, in the palette's order. */
+    private val sevenAuthors: @Composable () -> Unit = {
+        val ids = (0 until 7).map { index -> (1..200).map { "u-author-$it" }.first { com.slopus.happy.ui.chat.PersonColors.index(it) == index } }
+        val names = listOf("Grace Hopper", "Linus Torvalds", "Margaret Hamilton", "Alan Turing", "Barbara Liskov", "Donald Knuth", "Katherine Johnson")
+        val people = MessagingFixtures.people + ids.mapIndexed { i, id -> id to com.slopus.happy.agent.TeamUser(id, names[i]) }
+        val base = MessagingFixtures.general
+        val view = base.copy(
+            messages = ids.mapIndexed { i, id -> base.messages.first().copy(id = "m${i + 1}", seq = i + 1L, authorUserId = id, text = "Colour ${i + 1} of 7", createdAt = MessagingFixtures.NOW - (60 - i * 7) * 60_000L) },
+            pending = emptyList(), dividerSeq = null,
+            members = people.keys.map { ChannelMember(it, ChannelRole.Member, MessagingFixtures.NOW) },
+        )
+        ChannelScreen(view, MessagingFixtures.ME, people, ChannelScreenActions())
+    }
+
+    @Test fun sevenAuthorsLight() { show(content = sevenAuthors); save("authors-light") }
+    @Test fun sevenAuthorsDark() { show(dark = true, content = sevenAuthors); save("authors-dark") }
+
+    @Test fun groupDm() { show { ChannelScreen(MessagingFixtures.groupDm, MessagingFixtures.ME, MessagingFixtures.people, ChannelScreenActions()) }; save("dm") }
+
+    @Test fun create() {
+        show { CreateChannelScreen(MessagingFixtures.people.values.filter { it.id != MessagingFixtures.ME }, busy = false, notice = null, onNoticeClosed = {}, onCreate = { _, _, _, _ -> }, onBack = {}) }
+        rule.node(ChannelPagesTags.NAME).performTextInput("Plan Budget")
+        save("create")
+    }
+
+    @Test fun newDm() {
+        show { PeoplePickerScreen("New message", MessagingFixtures.people.values.filter { it.id != MessagingFixtures.ME }, initial = listOf("u-grace"), max = MAX_DM_OTHERS, action = "Start", onDone = {}, onBack = {}) }
+        save("new-dm")
+    }
+
+    @Test fun browse() {
+        show {
+            BrowseChannelsScreen(
+                BrowseState.Loaded(listOf(MessagingFixtures.channel("c-ops", "ops", "On-call and incidents", members = 12), MessagingFixtures.channel("c-books", "books", members = 3))),
+                joining = null, notice = null, onNoticeClosed = {}, onJoin = {}, onRetry = {}, onBack = {},
+            )
+        }
+        save("browse")
+    }
+
+    @Test fun settingsAdmin() {
+        val view = MessagingFixtures.general.copy(joined = MessagingFixtures.general.joined!!.let { it.copy(membership = it.membership.copy(role = ChannelRole.Admin)) })
+        show { ChannelSettingsScreen(view, MessagingFixtures.ME, MessagingFixtures.people, busy = false, notice = null, actions = ChannelSettingsActions()) }
+        save("settings-admin")
+    }
+
+    @Test fun settingsMember() {
+        val view = MessagingFixtures.general.copy(
+            joined = MessagingFixtures.general.joined!!.let { it.copy(membership = it.membership.copy(role = ChannelRole.Member)) },
+            members = MessagingFixtures.general.members.map { ChannelMember(it.userId, if (it.userId == "u-grace") ChannelRole.Admin else ChannelRole.Member) },
+        )
+        show { ChannelSettingsScreen(view, MessagingFixtures.ME, MessagingFixtures.people, busy = false, notice = null, actions = ChannelSettingsActions()) }
+        save("settings-member")
+    }
+}

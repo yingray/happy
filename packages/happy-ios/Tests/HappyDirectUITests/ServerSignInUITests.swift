@@ -108,11 +108,14 @@ final class ServerSignInUITests: XCTestCase {
         }
     }
 
-    /// Start, whose scanner reads the launch's code.
+    /// Desktop setup’s Scan QR code, whose scanner reads the launch's code.
     private func scanFromStart() {
         let start = app.buttons["start-button"]
-        XCTAssertTrue(start.waitForExistence(timeout: 30), "no Start")
+        XCTAssertTrue(start.waitForExistence(timeout: 30))
         start.tap()
+        let scan = app.buttons["install-desktop-scan"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 10))
+        scan.tap()
         Thread.sleep(forTimeInterval: 1)
         allowCamera()
     }

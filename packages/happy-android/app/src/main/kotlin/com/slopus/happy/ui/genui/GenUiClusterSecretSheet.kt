@@ -43,7 +43,13 @@ import androidx.compose.ui.unit.dp
 import com.slopus.happy.R
 import com.slopus.happy.agent.AgentApiException
 import com.slopus.happy.agent.AgentClient
+import com.slopus.happy.connection.AgentConnectionException
+import com.slopus.happy.conversation.ConversationApi
 import com.slopus.happy.genui.ClusterSecretKind
+import com.slopus.happy.genui.GenUiActionResult
+import com.slopus.happy.genui.GenUiCard
+import com.slopus.happy.genui.GenUiActionSubmit
+import com.slopus.happy.genui.SubmitAnswer
 import com.slopus.happy.ui.components.HappySwitch
 import com.slopus.happy.ui.components.HappyTextField
 import com.slopus.happy.ui.components.Icon
@@ -53,10 +59,12 @@ import com.slopus.happy.ui.components.SegmentedTabs
 import com.slopus.happy.ui.components.TrackOverlay
 import com.slopus.happy.ui.theme.HappyTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.IOException
 
 object GenUiClusterTags {
     const val SHEET = "genui.cluster"
@@ -76,9 +84,14 @@ object GenUiClusterTags {
     const val ADD_HEADER = "genui.cluster.add.header"
 }
 
-/** A `cluster_secret` button tapped: which version and element, the secret type, and the action's prefill. */
+/**
+ * A `cluster_secret` button tapped: which card and element, the secret type,
+ * and the action's prefill. [ownerOnly] is whether the card asks only to move
+ * the secret, where the card's call said so (an inline card's `changeOwner`);
+ * null reads it from an artifact version's terms.
+ */
 @Immutable
-data class ClusterAsk(val artifactId: String, val version: Int, val element: String, val kind: ClusterSecretKind, val prefill: JsonObject)
+data class ClusterAsk(val card: GenUiCard, val element: String, val kind: ClusterSecretKind, val prefill: JsonObject, val ownerOnly: Boolean? = null)
 
 /** What the person is told after a failed save; the cluster's own words where it gave some. */
 private sealed interface ClusterTrouble {
@@ -87,6 +100,24 @@ private sealed interface ClusterTrouble {
     data object Gone : ClusterTrouble
     data object NoOrigin : ClusterTrouble
     data object Failed : ClusterTrouble
+}
+
+/** The same body and IDs stay in the sheet while a capable server hasn't answered. */
+private suspend fun saveClusterAction(retry: Boolean, save: suspend () -> ClusterSaved): ClusterSaved {
+    var pause = 2_000L
+    while (true) {
+        try {
+            return save()
+        } catch (e: AgentApiException) {
+            if (!retry || e.status < 500) throw e
+        } catch (e: AgentConnectionException) {
+            if (!retry || e.actionAnswer() != SubmitAnswer.Retry) throw e
+        } catch (e: IOException) {
+            if (!retry) throw e
+        }
+        delay(pause)
+        pause = (pause * 2).coerceAtMost(60_000L)
+    }
 }
 
 /**
@@ -102,7 +133,14 @@ private sealed interface ClusterTrouble {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (ClusterSaved) -> Unit, onDismiss: () -> Unit) {
+fun GenUiClusterSecretSheet(
+    ask: ClusterAsk,
+    api: GenUiSecretApi,
+    onSaved: (ClusterSaved) -> Unit,
+    onDismiss: () -> Unit,
+    /** Where the computer keeps action results: Save shows the result at once, as the agent will be told it, then as answered. */
+    results: GenUiResults? = null,
+) {
     val colors = HappyTheme.colors
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
@@ -111,25 +149,45 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
     val named = remember(ask) { (ask.prefill["id"] as? JsonPrimitive)?.content }
     var loading by remember(ask) { mutableStateOf(true) }
     var unopened by remember(ask) { mutableStateOf<Int?>(null) }
+    // Why it didn't open, in the server's words where it gave some.
+    var unopenedWords by remember(ask) { mutableStateOf<String?>(null) }
     var saving by remember(ask) { mutableStateOf(false) }
     var touched by remember(ask) { mutableStateOf(false) }
     var trouble by remember(ask) { mutableStateOf<ClusterTrouble?>(null) }
     var saved by remember(ask) { mutableStateOf<ClusterSaved?>(null) }
     var retry by remember(ask) { mutableStateOf<String?>(null) }
+    // The optimistic message's ID, made with each retry key and sent with it.
+    var messageId by remember(ask) { mutableStateOf<String?>(null) }
+    // The result shown for an attempt not answered yet (unreachable): taken back once the form changes and a new attempt begins.
+    var shown by remember(ask) { mutableStateOf<GenUiActionResult?>(null) }
 
     // A new secret needs whom it may be for; a named one, the stored secret it changes.
     LaunchedEffect(draft) {
         try {
             if (named != null) {
                 val stored = api.clusterSecret(named)
-                if (stored == null || stored.kind != ask.kind) unopened = R.string.genui_cluster_missing else draft.adopt(stored)
+                // A card that asks only for a new owner says so in its version's terms; unread, it is the ordinary change.
+                val card = ask.card
+                val moving = ask.prefill.containsKey("owner") && (ask.ownerOnly ?: (card is GenUiCard.Version && try {
+                    api.ownerChangeOnly(card.artifactId, card.version)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }))
+                when {
+                    stored == null || stored.kind != ask.kind -> unopened = R.string.genui_cluster_missing
+                    moving -> draft.move(stored)
+                    else -> draft.adopt(stored)
+                }
             } else {
                 draft.allow(api.clusterOwners())
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             unopened = R.string.genui_cluster_load_failed
+            unopenedWords = (e as? AgentApiException)?.message?.takeIf { it.isNotBlank() }
         }
         loading = false
     }
@@ -143,6 +201,9 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
 
     fun close() {
         draft.forget()
+        // Left with an attempt nobody answered: its result is taken back; the server's own copy comes if it took it.
+        shown?.let { results?.settle(it, SubmitAnswer.NotSetUp) }
+        shown = null
         onDismiss()
     }
 
@@ -150,10 +211,22 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
         if (draft.problems.isNotEmpty() || loading || unopened != null || saving) return
         saving = true
         trouble = null
-        val id = retry ?: AgentClient.newId().also { retry = it }
+        val id = retry ?: AgentClient.newId().also {
+            retry = it
+            messageId = ConversationApi.clientId()
+            // The form changed after an attempt nobody answered: its message will never come.
+            shown?.let { old -> results?.settle(old, SubmitAnswer.NotSetUp) }
+            shown = null
+        }
+        val told = messageId?.takeIf { results?.on == true }
+        val optimistic = told?.let { results?.showSecret(ask.element, draft.name.trim(), named, it) }
+        shown = optimistic
         scope.launch {
             try {
-                val done = api.saveCluster(ask.artifactId, ask.version, ask.element, id, draft.form())
+                val form = draft.form()
+                val done = saveClusterAction(told != null) { api.saveCluster(ask.card, ask.element, id, form, told) }
+                optimistic?.let { results?.settle(it, SubmitAnswer.Taken(done.action)) }
+                shown = null
                 draft.forget()
                 retry = null
                 saved = done
@@ -161,6 +234,9 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AgentApiException) {
+                val answer = GenUiActionSubmit.answer(e.status, e.code, e.body)
+                optimistic?.let { results?.settle(it, answer) }
+                if (answer != SubmitAnswer.Retry) shown = null
                 val current = ClusterStored.parse((e.body as? JsonObject)?.get("secret"))
                 trouble = when {
                     e.status == 404 -> ClusterTrouble.Gone
@@ -178,6 +254,11 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
                     (e.status == 400 || e.status == 403) && !e.message.isNullOrBlank() -> ClusterTrouble.Said(e.message!!)
                     else -> ClusterTrouble.Failed
                 }
+            } catch (e: AgentConnectionException) {
+                val answer = e.actionAnswer()
+                optimistic?.let { results?.settle(it, answer) }
+                if (answer != SubmitAnswer.Retry) shown = null
+                trouble = ClusterTrouble.Failed
             } catch (_: Exception) {
                 trouble = ClusterTrouble.Failed
             } finally {
@@ -196,8 +277,8 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
         val done = saved
         if (done != null) {
             Saved(
-                stringResource(R.string.genui_cluster_saved, done.secret?.name ?: draft.name.trim()),
-                stringResource(R.string.genui_cluster_told),
+                stringResource(if (draft.ownerOnly) R.string.genui_cluster_moved else R.string.genui_cluster_saved, done.secret?.name ?: draft.name.trim()),
+                stringResource(if (draft.ownerOnly) R.string.genui_cluster_moved_told else R.string.genui_cluster_told),
             ) { scope.launch { sheet.hide() }.invokeOnCompletion { onDismiss() } }
             return@ModalBottomSheet
         }
@@ -211,7 +292,7 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    stringResource(if (draft.changing) R.string.genui_secret_change else ask.kind.title),
+                    stringResource(if (draft.ownerOnly) draft.owner.move else if (draft.changing) R.string.genui_secret_change else ask.kind.title),
                     style = SecretSheetSpec.title,
                     color = colors.text,
                     modifier = Modifier.testTag(GenUiSecretTags.MODE),
@@ -219,17 +300,29 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
                 Text(stringResource(R.string.genui_cluster_about), style = SecretSheetSpec.small, color = colors.textSecondary)
                 when {
                     loading -> Note(stringResource(R.string.genui_cluster_loading))
-                    unopened != null -> Problem(stringResource(unopened!!))
+                    unopened != null -> Problem(unopenedWords ?: stringResource(unopened!!))
                     ClusterProblem.Unchangeable in draft.problems -> Problem(stringResource(R.string.genui_cluster_unchangeable))
                 }
 
-                if (!draft.changing && draft.owners.size > 1) {
+                if (draft.ownerOnly) {
+                    MoveFields(draft)
+                    return@Column
+                }
+
+                // One Team | Personal switch, always shown when making one: an owner the person's role can't add is greyed out, and the note says why.
+                if (!draft.changing && !loading && unopened == null) {
                     Label(R.string.genui_cluster_owner)
+                    val all = listOf(ClusterOwner.Team, ClusterOwner.Me)
                     SegmentedTabs(
-                        draft.owners.map { Segment(stringResource(it.words), GenUiClusterTags.OWNER + it.wire) },
-                        draft.owners.indexOf(draft.owner),
-                        { if (enabled) draft.owner = draft.owners[it] },
+                        all.map { Segment(stringResource(it.words), GenUiClusterTags.OWNER + it.wire, enabled = it in draft.owners) },
+                        all.indexOf(draft.owner),
+                        { if (enabled && all[it] in draft.owners) draft.owner = all[it] },
                     )
+                    when {
+                        draft.owners.isEmpty() -> Unit
+                        ClusterOwner.Team !in draft.owners -> Note(stringResource(R.string.genui_cluster_owner_no_server))
+                        ClusterOwner.Me !in draft.owners -> Note(stringResource(R.string.genui_cluster_owner_no_mine))
+                    }
                 }
                 if (!loading && unopened == null && ClusterProblem.Owner in draft.problems) Problem(stringResource(R.string.genui_cluster_owner_problem))
 
@@ -250,13 +343,24 @@ fun GenUiClusterSecretSheet(ask: ClusterAsk, api: GenUiSecretApi, onSaved: (Clus
             }
             SheetActions(
                 trouble?.words(),
-                canSave = !loading && unopened == null && api.served && draft.problems.isEmpty(),
+                canSave = !loading && unopened == null && api.serves(ask.card) && draft.problems.isEmpty(),
                 saving = saving,
+                saveText = if (draft.ownerOnly) stringResource(draft.owner.move) else null,
                 onCancel = ::close,
                 onSave = ::save,
             )
         }
     }
+}
+
+/** An owner-only card: which secret moves, where, and that its values stay. */
+@Composable
+private fun MoveFields(draft: ClusterSecretDraft) {
+    val colors = HappyTheme.colors
+    Text(draft.name, style = SecretSheetSpec.body, color = colors.text, modifier = Modifier.padding(top = 8.dp).testTag(GenUiSecretTags.NAME))
+    draft.existing?.ownedBy?.let { Note(stringResource(R.string.genui_cluster_move_from, stringResource(it.words), stringResource(draft.owner.words))) }
+    Note(stringResource(draft.owner.moveAbout))
+    if (ClusterProblem.AlreadyOwned in draft.problems) Problem(stringResource(R.string.genui_cluster_move_already))
 }
 
 /** Where an endpoint's values go and the headers they ride in; changing, only the values. */
@@ -526,6 +630,19 @@ private val ClusterOwner.words: Int
     get() = when (this) {
         ClusterOwner.Me -> R.string.genui_cluster_owner_me
         ClusterOwner.Team -> R.string.genui_cluster_owner_team
+    }
+
+/** Moving a secret to this owner: the action's words, what it means, and what was done. */
+private val ClusterOwner.move: Int
+    get() = when (this) {
+        ClusterOwner.Me -> R.string.cloud_settings_move_mine
+        ClusterOwner.Team -> R.string.cloud_settings_move_server
+    }
+
+private val ClusterOwner.moveAbout: Int
+    get() = when (this) {
+        ClusterOwner.Me -> R.string.cloud_settings_move_mine_about
+        ClusterOwner.Team -> R.string.cloud_settings_move_server_about
     }
 
 private val GitMethod.words: Int

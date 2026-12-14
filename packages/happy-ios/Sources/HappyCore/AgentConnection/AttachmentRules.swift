@@ -23,7 +23,16 @@ public struct QueuedFile: Codable, Equatable, Sendable {
 }
 
 public enum AttachmentRules {
-    public static let maxFileBytes = 50 * 1024 * 1024
+    /// The largest file a message carries as an attachment: what Happy
+    /// Cloud and a computer's Happy Agent both take (theirs are 500 MiB
+    /// and 1 GiB), as desktop has it.
+    public static let maxFileBytes = 500 * 1024 * 1024
+    /// The largest picture that goes as a file, as desktop has it.
+    public static let maxImageBytes = 50 * 1024 * 1024
+    /// The largest file written into a workspace instead, for a computer
+    /// whose Happy Agent has no attachments yet: its file route takes 72
+    /// MiB of JSON, 50 MiB of base64.
+    public static let maxWorkspaceFileBytes = 50 * 1024 * 1024
     public static let maxInlineImageBytes = 5 * 1024 * 1024
     public static let maxInlineImageTotalBytes = 29 * 1024 * 1024
 
@@ -57,7 +66,7 @@ public enum AttachmentRules {
                 let source = URL(fileURLWithPath: attachment.fileURL.path)
                 let values = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
                 guard values.isRegularFile == true, let size = values.fileSize, size <= maxFileBytes else {
-                    throw invalid("An attachment exceeds the 50 MB file limit or cannot be read.")
+                    throw invalid("An attachment exceeds the 500 MB file limit or cannot be read.")
                 }
                 let filename = "\(first + index)-\(safeName(attachment.name))"
                 let destination = group.appendingPathComponent(filename)
@@ -91,7 +100,7 @@ public enum AttachmentRules {
                 inline.append(picture); total += picture.data.count
                 continue
             }
-            guard picture.data.count <= maxFileBytes else { throw invalid("An image exceeds the 50 MB file limit.") }
+            guard picture.data.count <= maxImageBytes else { throw invalid("An image exceeds the 50 MB limit.") }
             let ext = ["image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"][picture.mimeType] ?? "bin"
             let name = "image-\(index).\(ext)"
             let group = directory.appendingPathComponent(queued.id, isDirectory: true)
@@ -120,6 +129,8 @@ extension AgentClient {
     /// message names them (`deliverAttached`). A computer without
     /// attachments gets the pictures inline and the files written to its
     /// workspace, named in the text; so does a message that began that way.
+    /// A workspaceless server always takes attachments: there they are the
+    /// only way, never given up for the workspace.
     /// Sequential uploads keep only one file's encoded request in memory.
     /// Progress is durable before moving to the next file or sending the text.
     /// Each picture's and file's bytes as they go out are on `board`, by
@@ -133,7 +144,7 @@ extension AgentClient {
         for (key, file) in zip(fileKeys, message.files ?? []) { board.set(key, file.uploaded ? .done : .preparing) }
         for key in pictureKeys { board.set(key, .preparing) }
         do {
-            if !(message.pictures.isEmpty && (message.files ?? []).isEmpty), !(message.files ?? []).contains(where: \.uploaded), attachmentSupport.worthTrying {
+            if !(message.pictures.isEmpty && (message.files ?? []).isEmpty), !(message.files ?? []).contains(where: \.uploaded), workspaceless || attachmentSupport.worthTrying {
                 do {
                     try await deliverAttached(message, pictureKeys: pictureKeys, fileKeys: fileKeys, board: board, media: media, retryDelay: retryDelay)
                     return
@@ -142,6 +153,8 @@ extension AgentClient {
                 }
             }
             if !(message.files ?? []).isEmpty {
+                // A file goes into a workspace's folder, which a workspaceless server hasn't.
+                if workspaceless { throw AgentClientError.noWorkspaces }
                 if message.workspaceID == nil {
                     message.workspaceID = try await agent(message.agentID).workspaceId
                     try await persist(message)
@@ -181,8 +194,13 @@ extension AgentClient {
     /// and encoded.
     public func uploadFile(_ file: QueuedFile, workspaceID: String, progress: (@Sendable (Double) -> Void)? = nil) async throws {
         let values = try URL(fileURLWithPath: file.fileURL.path).resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard values.isRegularFile == true, values.fileSize == file.size, file.size <= AttachmentRules.maxFileBytes else {
+        guard values.isRegularFile == true, values.fileSize == file.size else {
             throw AttachmentRules.invalid("The queued attachment is unavailable or its size changed.")
+        }
+        // The whole file goes as one JSON request: only an older computer
+        // is sent this way, and it takes no more.
+        guard file.size <= AttachmentRules.maxWorkspaceFileBytes else {
+            throw AttachmentRules.invalid("This computer's Happy Agent takes files of at most 50 MB. Update it to send larger ones.")
         }
         let bytes = try Data(contentsOf: file.fileURL, options: .mappedIfSafe)
         guard bytes.count == file.size else { throw AttachmentRules.invalid("The queued attachment changed.") }
@@ -195,6 +213,7 @@ extension AgentClient {
         let body = try encoder.encode(JSONValue.object([
             "path": .string(file.path), "content": .string(content), "expectedHash": .null,
         ]))
+        guard !workspaceless else { throw AgentClientError.noWorkspaces }
         let path = "/v0/workspaces/\(Self.escape(workspaceID))/file"
         let response: HTTP1Response
         if let progress {

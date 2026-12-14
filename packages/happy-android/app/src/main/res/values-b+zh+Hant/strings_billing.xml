@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="billing_title">帳單</string>
+    <string name="billing_reading">正在讀取付款資訊…</string>
+    <string name="billing_refused">你沒有在此管理帳單的權限。</string>
+    <string name="billing_credit">額度</string>
+    <string name="billing_balance">餘額</string>
+    <string name="billing_no_credit">尚無額度</string>
+    <string name="billing_available">可用 %1$s</string>
+    <string name="billing_available_held">可用 %1$s · %2$s 為進行中的工作保留</string>
+    <string name="billing_pending">%1$s 正從 Stripe 入帳</string>
+    <string name="billing_cap">每月消費上限</string>
+    <string name="billing_cap_row">上限</string>
+    <string name="billing_no_cap">無上限</string>
+    <string name="billing_cap_spent">本月已花費 %1$s / %2$s</string>
+    <string name="billing_spent">本月已花費 %1$s</string>
+    <string name="billing_activity">動態</string>
+    <string name="billing_nothing_yet">尚無紀錄</string>
+    <string name="billing_nothing_yet_detail">儲值與代理程式的消費會顯示在這裡。</string>
+    <string name="billing_show_older">顯示更早的</string>
+    <string name="billing_balance_after">餘額 %1$s</string>
+    <string name="billing_entry_top_up">儲值</string>
+    <string name="billing_entry_charge">代理程式工作</string>
+    <string name="billing_entry_refund">退款</string>
+    <string name="billing_entry_adjustment">調整</string>
+    <string name="billing_entry_other">帳目</string>
+    <string name="billing_actor_operator">營運方</string>
+    <string name="billing_actor_agent">一個代理程式</string>
+    <string name="billing_actor_member">一位成員</string>
+</resources>

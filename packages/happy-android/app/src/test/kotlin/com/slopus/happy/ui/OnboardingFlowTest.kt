@@ -1,5 +1,6 @@
 package com.slopus.happy.ui
 
+import com.slopus.happy.ui.start.StartTags
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.hasTestTag
@@ -63,6 +64,7 @@ class OnboardingFlowTest {
             secureStoreKeys = SoftwareKeys(),
             databaseName = null,
         )
+        // Self Hosted is chosen first: Start pairs a computer.
         rule.setContent { HappyApp(graph) }
     }
 
@@ -75,7 +77,7 @@ class OnboardingFlowTest {
     @Test
     fun restoreByScanningTheCodeFromTheOtherPhone() {
         // Start's ways in are the next screen's ⋮.
-        rule.onNodeWithText("Start").performClick()
+        rule.onNodeWithTag(StartTags.CONNECT).performClick()
         rule.onNodeWithContentDescription("More").performClick()
         rule.onNodeWithText("Restore Happy CLI account").performClick()
         rule.waitUntilAtLeastOneExists(hasTestTag(RestoreTags.QR_CODE), 5_000)
@@ -105,7 +107,7 @@ class OnboardingFlowTest {
     @Test
     fun anApprovalWhileTheSecretKeyScreenIsOpenStillSignsIn() {
         // Start's ways in are the next screen's ⋮.
-        rule.onNodeWithText("Start").performClick()
+        rule.onNodeWithTag(StartTags.CONNECT).performClick()
         rule.onNodeWithContentDescription("More").performClick()
         rule.onNodeWithText("Restore Happy CLI account").performClick()
         rule.waitUntilAtLeastOneExists(hasTestTag(RestoreTags.QR_CODE), 5_000)
@@ -127,7 +129,7 @@ class OnboardingFlowTest {
         val terminal = Sodium.boxKeypair()
         server.addTerminalRequest(terminal.publicKey, supportsV2 = false)
         // Start's ways in are the next screen's ⋮.
-        rule.onNodeWithText("Start").performClick()
+        rule.onNodeWithTag(StartTags.CONNECT).performClick()
         rule.onNodeWithContentDescription("More").performClick()
         rule.onNodeWithText("Enter link manually").performClick()
         rule.onNodeWithTag(PromptTags.INPUT).performTextInput(TERMINAL_URL_PREFIX + encodeBase64(terminal.publicKey, Base64Variant.Url))
@@ -141,16 +143,21 @@ class OnboardingFlowTest {
         assertArrayEquals(account.credentials.secretBytes(), decryptBox(decodeBase64(response), terminal.secretKey))
     }
 
-    /** A terminal link that can't be approved keeps no account: the first screen stays, with the error. */
+    /**
+     * A terminal link that can't be approved keeps no account: the first
+     * screen stays, with the error. One whose key isn't a key never asks
+     * the server for an account at all.
+     */
     @Test
     fun aFailedTerminalApprovalOnTheFirstScreenKeepsNoAccount() {
         // Start's ways in are the next screen's ⋮.
-        rule.onNodeWithText("Start").performClick()
+        rule.onNodeWithTag(StartTags.CONNECT).performClick()
         rule.onNodeWithContentDescription("More").performClick()
         rule.onNodeWithText("Enter link manually").performClick()
         rule.onNodeWithTag(PromptTags.INPUT).performTextInput("happy://terminal?abc")
         rule.onNodeWithTag(PromptTags.CONFIRM).performClick()
-        rule.waitUntilAtLeastOneExists(hasText("Failed to connect terminal"), 5_000)
+        rule.waitUntilAtLeastOneExists(hasText("Invalid authentication URL"), 5_000)
+        assertTrue(server.requestsTo("/v1/auth").isEmpty())
         assertEquals(AuthState.SignedOut, graph.auth.state.value)
         assertTrue(graph.accountStore.registry.value.entries.isEmpty())
         rule.onNodeWithText("Scan QR code").assertExists()

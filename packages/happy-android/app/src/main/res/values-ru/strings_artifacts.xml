@@ -51,7 +51,6 @@
     <string name="artifact_list_previous_7_days">Предыдущие 7 дней</string>
     <string name="artifact_list_previous_30_days">Предыдущие 30 дней</string>
     <string name="artifact_kind_live">Живая страница</string>
-    <string name="artifact_kind_markdown">Документ</string>
     <string name="artifact_kind_html">Веб-страница</string>
     <string name="artifact_kind_image">Изображение</string>
     <string name="artifact_kind_image_series">Изображения</string>
@@ -93,8 +92,8 @@
     <string name="feed_following">Подписки</string>
     <string name="feed_all">Все</string>
     <string name="feed_highlights">Главное</string>
-    <string name="feed_highlights_empty_title">Главного пока нет</string>
-    <string name="feed_highlights_empty">Здесь появляются артефакты и новые задачи.</string>
+    <string name="feed_highlights_empty_title">Пока ничего главного</string>
+    <string name="feed_highlights_empty">Главное — это артефакты с картинкой или кратким описанием из задач, в которых вы участвуете. Переключитесь на «Все», чтобы увидеть всё в команде.</string>
     <string name="feed_show_more">Показать ещё</string>
     <string name="feed_mark_all_read">Прочитать всё</string>
     <string name="feed_empty">Пока ничего не произошло. Здесь появятся новые задачи, боты, документы, списки дел и артефакты — со всеми их изменениями.</string>
@@ -108,7 +107,7 @@
     <string name="feed_clusters_unavailable">Не удалось загрузить. Проверьте, что компьютер включён.</string>
     <string name="feed_unread_mark">Не прочитано</string>
     <string name="feed_everything">Всё</string>
-    <string name="feed_team">Команда</string>
+    <string name="feed_team">Сервер</string>
     <string name="feed_follow">Подписаться на %1$s</string>
     <string name="feed_mute">Заглушить %1$s</string>
     <string name="feed_muted">Заглушено</string>
@@ -155,4 +154,19 @@
         <item quantity="many">%1$d обновлений</item>
         <item quantity="other">%1$d обновлений</item>
     </plurals>
+
+    <string name="artifact_new">Создать</string>
+    <string name="artifact_new_document">Новый документ</string>
+    <string name="artifact_new_todo">Новый список дел</string>
+    <string name="artifact_new_calendar">Новый календарь</string>
+    <string name="artifact_name">Название</string>
+    <string name="artifact_create_failed">Не удалось создать.</string>
+    <string name="artifact_rename_failed">Не удалось переименовать.</string>
+    <string name="artifact_picture_choose">Выбрать картинку…</string>
+    <string name="artifact_picture_change">Сменить картинку…</string>
+    <string name="artifact_picture_remove">Убрать картинку</string>
+    <string name="artifact_picture_failed">Не удалось изменить картинку.</string>
+    <string name="feed_team_view">Команда</string>
+    <string name="feed_team_empty_title">От команды пока ничего</string>
+    <string name="feed_team_empty">Здесь появляются задачи, которые начинают другие люди на этом сервере.</string>
 </resources>

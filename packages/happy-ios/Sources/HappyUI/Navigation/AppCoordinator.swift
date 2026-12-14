@@ -5,10 +5,11 @@ import HappyLayout
 import HappyWire
 import UIKit
 
-/// A flow that adds an account and ends by opening it: the coordinator
-/// puts the new account's root in place under it, then dismisses it if it
-/// was presented, or dissolves into the new root if it was pushed. The flow
-/// doesn't dismiss or pop itself once the account it added is open.
+/// A flow that adds an account and ends by opening it, or (onboarding's
+/// Exit) leaves one for another: the coordinator puts the new account's
+/// root in place under it, then dismisses it if it was presented, or
+/// dissolves into the new root if it was pushed. The flow doesn't dismiss
+/// or pop itself once the account it added is open.
 @MainActor
 protocol AccountAddingFlow: UIViewController {}
 
@@ -31,15 +32,24 @@ public final class AppCoordinator {
     private var pendingLink: String?
     /// An entity or file link from outside, waiting for the stored accounts.
     private var pendingInstanceLink: String?
-    /// A Happy Cloud invite link, waiting for the stored accounts.
-    private var pendingInvite: CloudInvite?
+    /// A Happy Cloud link (an invite, the servers), waiting for the stored accounts.
+    private var pendingCloudLink: CloudLink?
     /// Links a screen hands over to open as links from outside open (`openHappyLink`).
     private var linkRequests: NSObjectProtocol?
     /// What an instance link opens once its connection is home.
     private var instanceTarget: (connection: String, link: HappyLink)?
+    /// The Happy Cloud server on screen that turned its account away, and
+    /// its screen over home while it is up (`showServerAccess`).
+    private struct Refusal: Equatable { let id: String; let access: CloudServer.Access }
+    private var shownRefusal: Refusal?
+    private weak var accessScreen: UIViewController?
     /// The session a tapped notification named, until a signed-in home can
     /// open it.
     private var notificationSessionID: String?
+    /// A tapped Happy Cloud push, waiting for the stored connections.
+    private var notificationPush: CloudPushNotification?
+    private var notificationChannel: NotificationRouting.MessagingTarget?
+    private var switchingForChannel = false
     private var accountRestored = false
     private var backgrounded = false
     private var switchingForNotification = false
@@ -63,10 +73,14 @@ public final class AppCoordinator {
             self?.show(state)
         }
         linkRequests = NotificationCenter.default.addObserver(forName: Self.openLinkRequested, object: window, queue: .main) { [weak self] note in
-            guard let text = note.userInfo?["link"] as? String else { return }
+            let invite = note.userInfo?["invite"] as? CloudInviteLink
+            let text = note.userInfo?["link"] as? String
             MainActor.assumeIsolated {
-                self?.pendingInstanceLink = text
-                self?.openPendingInstanceLink()
+                if let invite { self?.open(.invite(invite)) }
+                else if let text {
+                    self?.pendingInstanceLink = text
+                    self?.openPendingInstanceLink()
+                }
             }
         }
         // language.tsx reloads the app after a new language; here the
@@ -90,10 +104,14 @@ public final class AppCoordinator {
             Task { await Analytics.shared.accountsRestored() }
             self?.show(account.state)
             self?.accountRestored = true
+            // Kept waitlisted servers asked, quietly: one let in is announced on home.
+            if let context = self?.context { HomeAnnouncements.recheck(context: context) }
             self?.openPendingLink()
             self?.openPendingInstanceLink()
-            self?.openPendingInvite()
+            self?.openPendingCloudLink()
             self?.openNotificationSession()
+            self?.openNotificationAgent()
+            self?.openNotificationChannel()
         }
     }
 
@@ -107,12 +125,51 @@ public final class AppCoordinator {
         openNotificationSession()
     }
 
+    public func openChannel(fromNotification target: NotificationRouting.MessagingTarget) {
+        notificationChannel = target
+        openNotificationChannel()
+    }
+
+    private func openNotificationChannel() {
+        guard accountRestored, !language.isDeciding, let target = notificationChannel else { return }
+        let account = context.account
+        let connections = account.agentConnections
+        guard let destination = connections.accounts.first(where: {
+            $0.instanceId == target.instanceId && !$0.revoked && connections.userId(for: $0.id) == target.userId
+        }) else {
+            notificationChannel = nil
+            return
+        }
+        if case .agentConnection(let active) = account.state, active.id == destination.id {
+            guard let home = shell.agentHome, home.connectionID == active.id,
+                  let session = Session.session(for: active.id, context: context) else { return }
+            notificationChannel = nil
+            if let shown = shell.topViewController as? ChannelViewController, shown.channelId == target.channelId { return }
+            shell.presentedViewController?.dismiss(animated: false)
+            shell.setStack([home, ChannelViewController(session: session, channelId: target.channelId)], animated: true)
+        } else if !switchingForChannel {
+            switchingForChannel = true
+            Task { @MainActor [weak self] in
+                defer {
+                    self?.switchingForChannel = false
+                    self?.openNotificationChannel()
+                }
+                do {
+                    if !account.showsAgentConnections { await account.setShowsAgentConnections(true) }
+                    try await account.switchAccount(to: destination.id)
+                } catch {
+                    if self?.notificationChannel == target { self?.notificationChannel = nil }
+                }
+            }
+        }
+    }
+
     private func openNotificationSession() {
         guard let sessionId = notificationSessionID else { return }
         let account = context.account
         // A root being decided opens it once it is in.
         guard !language.isDeciding else { return }
-        guard let active = account.session, shell.stack.first is LegacyHomeViewController else {
+        guard let active = account.session, shell.legacyHome != nil else {
             // Signed out once restored: there is nothing to open it in.
             if accountRestored, account.session == nil { notificationSessionID = nil }
             return
@@ -128,7 +185,7 @@ public final class AppCoordinator {
             guard self.notificationSessionID == sessionId,
                   account.session === active,
                   !self.language.isDeciding,
-                  self.shell.stack.first is LegacyHomeViewController else {
+                  self.shell.legacyHome != nil else {
                 self.openNotificationSession()
                 return
             }
@@ -166,7 +223,7 @@ public final class AppCoordinator {
                 return
             }
             guard let session = self.context.account.session,
-                  let home = self.shell.stack.first as? LegacyHomeViewController else { return }
+                  let home = self.shell.legacyHome else { return }
             if let chat = self.shell.topViewController as? LegacyChatViewController, chat.sessionId == sessionId { return }
             self.shell.presentedViewController?.dismiss(animated: false)
             let chat = Screens.make(.session(id: sessionId), context: self.context, session: session)
@@ -180,9 +237,38 @@ public final class AppCoordinator {
         }
     }
 
+    /// Opens the chat of the agent a tapped Happy Cloud push names, on the
+    /// connection signed in to its server as the member it was sent to
+    /// (`CloudPushNotification.connection`), switched to first. With no
+    /// such connection nothing opens, and nothing shown is put away. A tap
+    /// that launched the app waits for the stored connections.
+    public func openAgent(fromNotification push: CloudPushNotification) {
+        notificationPush = push
+        openNotificationAgent()
+    }
+
+    private func openNotificationAgent() {
+        guard accountRestored, let push = notificationPush, shell.topViewController != nil else { return }
+        let connections = context.account.agentConnections
+        guard let id = push.connection(in: connections.accounts, member: { connections.pushMember(for: $0) }, open: connections.activeID) else {
+            notificationPush = nil
+            return
+        }
+        // Already in that chat: a second copy over it would only add a step back.
+        if case .agentConnection(let shown) = context.account.state, shown.id == id, shell.presentedViewController == nil,
+           let chat = shell.topViewController as? ChatViewController, chat.shownAgentId == push.agentId {
+            notificationPush = nil
+            return
+        }
+        guard clearedForLink(then: { [weak self] in self?.openNotificationAgent() }) else { return }
+        notificationPush = nil
+        open(HappyLink(.reference(HappyLink.Reference(kind: .agent, id: push.agentId))), onConnection: id)
+    }
+
     /// Foreground/background, for the server's push suppression.
     public func appStateChanged(active: Bool) {
         Task { await context.account.agentConnections.setForeground(active) }
+        if active, accountRestored { HomeAnnouncements.recheck(context: context) }
         // Back from the background: what the store and RevenueCat say now (launch asks on its own).
         if active, backgrounded { Offers.shared.foreground() }
         backgrounded = !active
@@ -203,10 +289,13 @@ public final class AppCoordinator {
         // Google's redirect (its reversed client ID's scheme) goes to its
         // sign-in, which usually takes it in its own session first.
         if CloudGoogle.handle(url) { return true }
-        if let invite = CloudInvite(url: url) {
-            guard HappyCloud.isOffered(in: context.variant) else { return false }
-            pendingInvite = invite
-            openPendingInvite()
+        // A Happy Cloud link: an invite, in either form
+        // (`https://<name>.<web>/join#…`, `https://<join>/#…`, `https://<web>/join#…`, `happy://cloud/join#…`), opens on its
+        // invite; `happy://cloud/servers` on the account's servers. Both
+        // stay in the app, Settings' Happy Cloud switch on or off; a newer
+        // one takes the place of one still waiting or on screen.
+        if let link = CloudLink(url: url) {
+            open(link)
             return true
         }
         let text = url.absoluteString
@@ -222,14 +311,50 @@ public final class AppCoordinator {
         return true
     }
 
-    /// A Happy Cloud invite: the Cloud flow over whatever is shown, on the
-    /// invite once the account is signed in.
-    private func openPendingInvite() {
-        guard accountRestored, pendingInvite != nil, shell.topViewController != nil else { return }
-        guard clearedForLink(then: { [weak self] in self?.openPendingInvite() }),
-              let invite = pendingInvite, let top = linkHost else { return }
-        pendingInvite = nil
-        AccountAdding.connectToCloud(context: context, from: top, invite: invite)
+    /// A Happy Cloud link, from outside the app or (an invite) met inside
+    /// it (a message, a document, the app's browser: `openCloudInvite`),
+    /// on the one path, held in memory only. A consent given on an invite
+    /// already open ends here, before anything moves.
+    private func open(_ link: CloudLink) {
+        CloudScreens.pendingJoin = nil
+        pendingCloudLink = link
+        openPendingCloudLink()
+    }
+
+    /// The Cloud flow over whatever is shown, as the account menu's
+    /// Connect opens it: on the invite, which is shown before any sign-in;
+    /// or, for `happy://cloud/servers`, on the account's servers, loaded
+    /// then (the one just joined in a browser among them), the welcome
+    /// while the account is signed out.
+    private func openPendingCloudLink() {
+        guard accountRestored, pendingCloudLink != nil, shell.topViewController != nil else { return }
+        guard clearedForLink(then: { [weak self] in self?.openPendingCloudLink() }),
+              let link = pendingCloudLink, let top = linkHost else { return }
+        pendingCloudLink = nil
+        if case .server(let name) = link { return openCloudServer(name, from: top) }
+        AccountAdding.connectToCloud(context: context, from: top, invite: link.invite)
+    }
+
+    /// A Happy Cloud server's link (`CloudLink.server`): the server, when
+    /// it is on this phone, switched to. Kept waitlisted, it is asked its
+    /// access first: let in, it opens on its onboarding's next step, else
+    /// its waitlist shows. Not here (or its session ended), Happy Cloud's
+    /// flow opens on the account's servers.
+    private func openCloudServer(_ name: String, from top: UIViewController) {
+        let connections = context.account.agentConnections
+        let origin = HappyCloud.server(named: name)
+        let here = connections.accounts.filter { $0.server == origin && !connections.signedOut($0.id) }
+        guard let id = (here.first { $0.id == connections.activeID } ?? here.first)?.id else {
+            return AccountAdding.connectToCloud(context: context, from: top)
+        }
+        let context = context
+        Task { @MainActor in
+            if connections.isWaitlisted(id), (try? await connections.access(id)) != .active {
+                return CloudScreens.presentWaitlist(for: id, context: context, over: top)
+            }
+            guard connections.activeID != id || !context.account.showsAgentConnections else { return HomeAnnouncements.opened(id) }
+            HomeAnnouncements.open(id, context: context)
+        }
     }
 
     /// An entity or file link from outside: on the connection whose
@@ -248,18 +373,33 @@ public final class AppCoordinator {
             Alerts.show(Strings.InstanceLinks.notOpenedTitle, Strings.InstanceLinks.notOpened, on: top)
         case .unknownInstance:
             Alerts.show(Strings.InstanceLinks.unknownTitle, Strings.InstanceLinks.unknown, on: top)
+        case .unknownServer(let name):
+            // Never on another server: Happy Cloud's flow, to sign in or join.
+            let context = context
+            Task { @MainActor in
+                guard await Alerts.confirm(Strings.InstanceLinks.unknownTitle, Strings.InstanceLinks.unknownServer(HappyCloud.handle(name)),
+                                           confirmTitle: Strings.InstanceLinks.signIn, on: top) else { return }
+                AccountAdding.connectToCloud(context: context, from: top)
+            }
         case .open(let id, let link):
-            instanceTarget = (id, link)
-            if case .agentConnection(let shown) = context.account.state, shown.id == id { return openInstanceTarget() }
-            let account = context.account
-            Task { @MainActor [weak self] in
-                do {
-                    if !account.showsAgentConnections { await account.setShowsAgentConnections(true) }
-                    try await account.switchAccount(to: id)
-                } catch {
-                    self?.instanceTarget = nil
-                    if let top = self?.linkHost { Alerts.show(Strings.InstanceLinks.unknownTitle, error.localizedDescription, on: top) }
-                }
+            // A waitlisted server opens nothing yet: its waitlist, or once let in, its next step.
+            if let name = link.server, connections.isWaitlisted(id) { return openCloudServer(name, from: top) }
+            open(link, onConnection: id)
+        }
+    }
+
+    /// `link` on the connection `id`, which becomes the one shown first.
+    private func open(_ link: HappyLink, onConnection id: String) {
+        instanceTarget = (id, link)
+        if case .agentConnection(let shown) = context.account.state, shown.id == id { return openInstanceTarget() }
+        let account = context.account
+        Task { @MainActor [weak self] in
+            do {
+                if !account.showsAgentConnections { await account.setShowsAgentConnections(true) }
+                try await account.switchAccount(to: id)
+            } catch {
+                self?.instanceTarget = nil
+                if let top = self?.linkHost { Alerts.show(Strings.InstanceLinks.unknownTitle, error.localizedDescription, on: top) }
             }
         }
     }
@@ -269,8 +409,16 @@ public final class AppCoordinator {
     /// anything else (a workspace, a file, a service) shows that
     /// connection's home.
     private func openInstanceTarget() {
+        guard instanceTarget != nil else { return }
+        // A switch from a deeper screen swaps the stack with an animation, and
+        // until it ends the stack still starts with the screen that is
+        // leaving: the new home is the root only then.
+        if let transition = shell.stackTransition {
+            transition.animate(alongsideTransition: nil) { [weak self] _ in self?.openInstanceTarget() }
+            return
+        }
         guard let target = instanceTarget, case .agentConnection(let shown) = context.account.state, shown.id == target.connection,
-              shell.stack.first is AgentHomeViewController, let session = Session.session(for: target.connection, context: context) else { return }
+              shell.agentHome != nil, let session = Session.session(for: target.connection, context: context) else { return }
         instanceTarget = nil
         shell.presentedViewController?.dismiss(animated: false)
         if case .settings(let page) = target.link.target, let top = shell.topViewController {
@@ -278,6 +426,8 @@ public final class AppCoordinator {
         }
         guard case .reference(let reference) = target.link.target, let navigation = shell.topViewController?.navigationController else { return }
         switch reference.kind {
+        case .space:
+            navigation.present(SpaceViewController(session: session, id: reference.id, preview: reference.preview), animated: true)
         case .artifact:
             var artifact = Artifact(id: reference.id, version: reference.version ?? 1, type: "", title: "", followsLatest: reference.version == nil)
             artifact.pinned = reference.version != nil
@@ -307,7 +457,7 @@ public final class AppCoordinator {
                     confirmTitle: Strings.Common.continueAction,
                     on: top
                 ) else { return }
-            case .connectAgent, .signInToServer, .problem:
+            case .connectAgent, .phonePairing, .signInToServer, .problem:
                 break
             }
             await HappyScan.open(text, intent: .connect, context: context, on: top, start: .openedLink)
@@ -325,13 +475,53 @@ public final class AppCoordinator {
         let identity = session.map(ObjectIdentifier.init)
         let pending = context.account.pendingServerConfirmation
         let agentConnectionID = context.account.agentConnections.activeID
-        CallController.shared.connectionDidChange(to: agentConnectionID)
+        // A call is bound to the connection on screen, else to the signed-in Happy account.
+        CallController.shared.connectionDidChange(to: agentConnectionID ?? session.map(CallController.binding))
+        // A let-in server opened, its onboarding with it: its notice is done.
+        if let agentConnectionID { HomeAnnouncements.opened(agentConnectionID) }
+        showServerAccess()
         if let shownSession, shownSession == identity, shownServerConfirmationID == pending?.id, shownAgentConnectionID == agentConnectionID { return }
         let animated = shownSession != nil
         shownSession = .some(identity)
         shownServerConfirmationID = pending?.id
         shownAgentConnectionID = agentConnectionID
         requestRoot(session: session, pending: pending, animated: animated)
+    }
+
+    /// The Happy Cloud server on screen turned its account away, banned
+    /// (`AgentConnections.refusals`; a waitlisted one is never the one on
+    /// screen, `AgentConnections.waitlisted`): its screen over home. Back to
+    /// servers puts it away for Happy Cloud's servers, until the server
+    /// says something else; another account on screen puts it away too.
+    /// The account stays signed in throughout.
+    private func showServerAccess() {
+        let connections = context.account.agentConnections
+        let refusal = connections.activeID.flatMap { id in
+            connections.signedOut(id) ? nil : connections.refusals[id].flatMap { $0 == .banned ? Refusal(id: id, access: $0) : nil }
+        }
+        guard refusal != shownRefusal else { return }
+        shownRefusal = refusal
+        let present = { [weak self] in
+            guard let self, let refusal, self.shownRefusal == refusal else { return }
+            let screen = CloudServerAccessViewController(context: context, back: { [weak self] screen in
+                screen.navigationController?.dismiss(animated: true) {
+                    guard let self, let top = self.shell.topViewController else { return }
+                    AccountAdding.connectToCloud(context: self.context, from: top)
+                }
+            })
+            let navigation = CloudAccessNavigationController(rootViewController: screen)
+            navigation.modalPresentationStyle = .fullScreen
+            accessScreen = navigation
+            var host: UIViewController = shell
+            while let next = host.presentedViewController, !next.isBeingDismissed { host = next }
+            host.present(navigation, animated: true)
+        }
+        if let shown = accessScreen, shown.presentingViewController != nil {
+            accessScreen = nil
+            shown.dismiss(animated: true) { present() }
+        } else {
+            present()
+        }
     }
 
     /// The account's root in the account's language (text/index.ts at
@@ -356,6 +546,7 @@ public final class AppCoordinator {
         guard changed else {
             // A notification's chat waited for this.
             openNotificationSession()
+            openNotificationChannel()
             return
         }
         install(session: context.account.session, pending: context.account.pendingServerConfirmation, animated: false)
@@ -452,8 +643,10 @@ public final class AppCoordinator {
         NotificationCenter.default.post(name: Self.rootDidChange, object: window)
         openPendingLink()
         openPendingInstanceLink()
-        openPendingInvite()
+        openPendingCloudLink()
         openNotificationSession()
+        openNotificationAgent()
+        openNotificationChannel()
         openInstanceTarget()
     }
 
@@ -464,7 +657,8 @@ public final class AppCoordinator {
 
     /// Posted by a screen, with its window as the object and the link as
     /// `userInfo["link"]`, for a Happy link to open as one from outside
-    /// does (`openHappyLink`).
+    /// does (`openHappyLink`); or a Happy Cloud invite link, already read,
+    /// as `userInfo["invite"]` (`openCloudInvite`).
     static let openLinkRequested = Notification.Name("AppCoordinator.openLinkRequested")
 
     /// How long one home takes to dissolve into the next on a switch. A

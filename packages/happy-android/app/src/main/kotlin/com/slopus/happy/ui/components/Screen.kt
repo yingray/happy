@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -22,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
@@ -34,6 +36,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
@@ -82,7 +85,15 @@ fun Screen(
  * whose own large name fades the bar's title in as it scrolls under it.
  */
 @Composable
-fun StackHeader(title: String, onBack: () -> Unit, titleAlpha: (() -> Float)? = null, fullWidth: Boolean = false, actions: @Composable RowScope.() -> Unit = {}) {
+fun StackHeader(
+    title: String,
+    onBack: () -> Unit,
+    titleAlpha: (() -> Float)? = null,
+    fullWidth: Boolean = false,
+    /** A full-screen dialog's ✕ ([Ionicon.Close], "Close") in back's place; back still does the same. */
+    closes: Boolean = false,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
     val colors = HappyTheme.colors
     Box(Modifier.fillMaxWidth().then(if (LocalBarOnGlass.current) Modifier else Modifier.background(colors.grouped.background))) {
         TopBar(
@@ -91,7 +102,12 @@ fun StackHeader(title: String, onBack: () -> Unit, titleAlpha: (() -> Float)? = 
                 // The tablet main panel's root has the sidebar's toggle here instead.
                 BackOrSidebarToggle {
                     IconButton(onClick = onBack, modifier = Modifier.testTag(HeaderTags.LEFT)) {
-                        Icon(Ionicon.ArrowBack, 24.dp, LocalContentColor.current, contentDescription = stringResource(R.string.common_back))
+                        Icon(
+                            if (closes) Ionicon.Close else Ionicon.ArrowBack,
+                            24.dp,
+                            LocalContentColor.current,
+                            contentDescription = stringResource(if (closes) R.string.browser_close else R.string.common_back),
+                        )
                     }
                 }
             },
@@ -132,9 +148,19 @@ fun HappyTextField(
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     /** Hides what is typed, for a value no one should read over a shoulder. */
     visualTransformation: VisualTransformation = VisualTransformation.None,
+    /**
+     * Fixed text before what is typed, never part of it (desktop's `@` before
+     * a server's name): the cursor starts after it, and it greys with the
+     * placeholder while the field is empty.
+     */
+    prefix: String? = null,
+    /** Inside the box at its end, after what is typed: a mark of what the field holds (a handle reserved). */
+    trailing: (@Composable () -> Unit)? = null,
+    /** What is typed and [prefix] in another ink than the input's (a reserved handle, faded). */
+    textColor: Color = Color.Unspecified,
 ) {
     val colors = HappyTheme.colors
-    val style = textStyle.copy(color = colors.input.text)
+    val style = textStyle.copy(color = textColor.takeOrElse { colors.input.text })
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -151,10 +177,21 @@ fun HappyTextField(
         keyboardActions = keyboardActions,
         visualTransformation = visualTransformation,
         decorationBox = { inner ->
-            Box(modifier = Modifier.padding(contentPadding)) {
-                // A one-line field's placeholder stays on its line at any text size, cut short rather than wrapped.
-                if (value.isEmpty()) Text(text = placeholder, style = style.copy(color = colors.input.placeholder), maxLines = if (singleLine) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
-                inner()
+            // The box's whole height, the line centred in it: the text, the prefix and the placeholder sit mid-box whatever the font's metrics.
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier.fillMaxWidth().padding(contentPadding),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (prefix != null) Text(text = prefix, style = style.copy(color = if (value.isEmpty()) colors.input.placeholder else style.color), maxLines = 1)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    // A one-line field's placeholder stays on its line at any text size, cut short rather than wrapped.
+                    if (value.isEmpty()) Text(text = placeholder, style = style.copy(color = colors.input.placeholder), maxLines = if (singleLine) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
+                    inner()
+                }
+                if (trailing != null) {
+                    androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
+                    trailing()
+                }
             }
         },
     )

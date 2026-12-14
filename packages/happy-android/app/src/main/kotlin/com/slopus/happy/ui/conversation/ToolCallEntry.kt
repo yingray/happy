@@ -17,7 +17,7 @@ import com.slopus.happy.conversation.ConversationApi
 import com.slopus.happy.conversation.LocatedCall
 import com.slopus.happy.conversation.Problem
 import com.slopus.happy.conversation.ToolCallReader
-import com.slopus.happy.ui.artifacts.BrowserRoute
+import com.slopus.happy.ui.artifacts.openBrowser
 import com.slopus.happy.ui.artifacts.computerName
 import com.slopus.happy.ui.browser.LinkOpener
 import com.slopus.happy.ui.browser.ProvideLinks
@@ -142,9 +142,10 @@ internal fun ToolCallEntry(graph: AppGraph, nav: NavHostController, route: ToolC
     val computer = computerName(graph, route.connectionId)
     // A Happy URL, or a share link carrying one, opens in the app.
     val happyLinks = com.slopus.happy.ui.connection.LocalHappyLinks.current
-    val links = remember(nav, computer, route.agentId, happyLinks) {
-        LinkOpener.agent(context, computer, app = { url -> happyLinks?.open(url, route.connectionId) == true }) { url ->
-            nav.navigate(BrowserRoute(route.connectionId, url, route.agentId))
+    val dark = com.slopus.happy.ui.theme.HappyTheme.colors.dark
+    val links = remember(nav, computer, dark, route.agentId, happyLinks) {
+        LinkOpener.agent(context, computer, dark, app = { url -> happyLinks?.open(url, route.connectionId) == true }) { url ->
+            nav.openBrowser(route.connectionId, url, route.agentId)
         }
     }
     ProvideLinks(links) { ToolCallScreen(state, actions) }

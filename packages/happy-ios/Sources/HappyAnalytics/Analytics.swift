@@ -53,14 +53,23 @@ public final class Analytics {
     public private(set) var consent = AnalyticsConsent(storage: InMemoryKeyValueStore())
     /// The agent being looked at, read as each event is made.
     public var agent: () -> Agent? = { nil }
+    /// Who an event's account is (`AnalyticsIdentity`), read as it is made.
+    var identity: (EventAccount) -> AnalyticsIdentity = { _ in .none }
+    /// The account on screen, by its id on this phone (never sent): what
+    /// tells an account switch that happened from one that didn't.
+    var shownAccount: () -> String? = { nil }
+    /// Whether the phone has an account besides the event's, read as a
+    /// sign-in is recorded: it is then adding one, not on its first.
+    var hasOtherAccounts: (EventAccount) -> Bool = { _ in false }
     /// What `app_opened` carries, read as it is made.
     public var appConfig: @MainActor @Sendable () async -> AnalyticsEvent.AppConfig = { .init() }
     public var now: () -> Date = Date.init
 
     private(set) var engine: AnalyticsEngine?
-    /// The migration card's flag, which only this module asks PostHog for.
-    var flag = MigrationNoteFlag.shared
-    private(set) var flagAsk: MigrationFlagAsk?
+    /// PostHog's flags (the migration card's), which only
+    /// this module asks for.
+    var flags: [FeatureFlag] = FeatureFlag.all
+    private(set) var flagAsk: FeatureFlagAsk?
     var flagAsking: Task<Void, Never>?
     private var fixed: [String: JSONValue] = [:]
     private var opened = false
@@ -75,10 +84,29 @@ public final class Analytics {
     /// however long it waited behind a slow request.
     private(set) var generation = 0
     /// `conversation_created` for new work sent but not yet made, by its
-    /// conversation's id; it goes once the core says it was made.
-    var opening: [String: AnalyticsEvent] = [:]
+    /// conversation's id, with the account it was sent in; it goes once
+    /// the core says it was made.
+    var opening: [String: (event: AnalyticsEvent, origin: Origin)] = [:]
+    /// The account each piece of new work began in, by its conversation's
+    /// id, for its `task_created` or `bot_created` when it ends.
+    var starts: [String: Origin] = [:]
     static let openingLimit = 20
     var accountsBridge: AccountsBridge?
+    /// Whether the person owns each Happy Cloud server, by its connection,
+    /// as its `GET /v0/permissions` last said: `member_role`. In memory.
+    var owners: [String: Bool] = [:]
+    /// Each server's onboarding walked on this phone this launch, by its
+    /// connection: when each gate was last shown, for its duration.
+    var walks: [String: OnboardingWalk] = [:]
+    /// The surface Happy Cloud's sign-in will say, read as it was offered.
+    var cloudSurface: AnalyticsEvent.OnboardingSurface?
+    /// The same, kept for the flow's steps after the sign-in.
+    var cloudFlowSurface: AnalyticsEvent.OnboardingSurface?
+    /// The screens on a getting-in step now, each until it leaves.
+    var stepsShown: [ShownStep] = []
+    var stepArrivals = 0
+    /// When each screen last sent `screen_viewed`.
+    var screensShown: [AnalyticsEvent.Screen: Date] = [:]
 
     public init() {}
 
@@ -88,7 +116,7 @@ public final class Analytics {
         self.consent = consent
         guard let setup else { return }
         engine = AnalyticsEngine(destination: setup.destination, transport: setup.transport, storage: setup.storage)
-        flagAsk = setup.flagKey.map { MigrationFlagAsk(apiKey: $0, transport: setup.transport) }
+        flagAsk = setup.flagKey.map { FeatureFlagAsk(apiKey: $0, keys: flags.map(\.key), transport: setup.transport) }
         fixed = [
             "client": .word(AnalyticsEvent.AnalyticsClient.ios),
             "app_version": AnalyticsSchema.version(setup.appVersion).map(JSONValue.string) ?? .string("0.0.0"),
@@ -119,10 +147,33 @@ public final class Analytics {
         start(setup, consent: consent)
     }
 
-    public func log(_ event: AnalyticsEvent) {
-        let common = common(), at = now()
+    /// `event`, as one of `account`'s: the account the action happened in,
+    /// else the one on screen.
+    public func log(_ event: AnalyticsEvent, in account: EventAccount = .shown) {
+        log(event, from: origin(account))
+    }
+
+    /// The account an action began in, and the agent then shown, read as
+    /// it begins: its event goes as theirs whatever is on screen when it
+    /// ends. Kept in memory only.
+    struct Origin {
+        fileprivate let common: [String: JSONValue]
+    }
+
+    func origin(_ account: EventAccount = .shown) -> Origin {
+        Origin(common: common(account))
+    }
+
+    /// `event`, as one of the account `origin` read.
+    func log(_ event: AnalyticsEvent, from origin: Origin) {
+        let common = origin.common, at = now()
         run { await $0.record(event, common: common, at: at) }
     }
+
+    /// Whether events are recorded now. What an event will carry later (a
+    /// walk's gates, an action's account) is kept only meanwhile, so
+    /// nothing done while analytics was off or unsettled goes after.
+    var isRecording: Bool { recording != nil }
 
     /// An error state shown to the person (`error_shown`, throttled).
     public func errorShown(_ area: AnalyticsEvent.ErrorArea, _ code: AnalyticsEvent.ErrorCode) {
@@ -153,6 +204,8 @@ public final class Analytics {
             if consent.isSettled { recordOpened(cold: cold) } else { waitingOpen = cold }
         }
         if recording != nil { startTicker() }
+        // PostHog's flags, asked again each time the app comes back.
+        refreshFlags()
     }
 
     private func recordOpened(cold: Bool) {
@@ -201,7 +254,7 @@ public final class Analytics {
     func isCurrent(_ generation: Int) -> Bool { self.generation == generation && recording != nil }
 
     private func consentChanged() {
-        updateFlag()
+        updateFlags()
         guard let engine else { return }
         if consent.isOptedOut {
             stop(engine)
@@ -218,6 +271,8 @@ public final class Analytics {
         }
         // Back on while the app is in front: the flushes start again.
         if foreground { startTicker() }
+        // The flags, as soon as consent allows.
+        refreshFlags()
     }
 
     /// Opted out: the observers stop, everything handed on so far is
@@ -228,9 +283,16 @@ public final class Analytics {
         ticker = nil
         waitingOpen = nil
         opening = [:]
+        starts = [:]
+        owners = [:]
+        walks = [:]
+        cloudSurface = nil
+        cloudFlowSurface = nil
+        stepsShown = []
+        screensShown = [:]
         flagAsking?.cancel()
         flagAsking = nil
-        flag.store(nil)
+        for flag in flags { flag.store(nil) }
         Happenings.observe(nil)
         ConnectionWatch.shared.reset()
         generation += 1
@@ -254,8 +316,8 @@ public final class Analytics {
         }
     }
 
-    private func common() -> [String: JSONValue] {
-        var common = fixed
+    private func common(_ account: EventAccount = .shown) -> [String: JSONValue] {
+        var common = fixed.merging(identity(account).properties) { $1 }
         let agent = agent()
         common["agent_location"] = .word(agent?.location)
         common["agent_os"] = .word(agent?.os)

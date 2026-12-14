@@ -3,6 +3,7 @@ package com.slopus.happy.conversation
 import com.slopus.happy.chat.arr
 import com.slopus.happy.chat.bool
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -38,9 +39,11 @@ data class KeptConversation(
     val slashCommands: List<SlashCommand>? = null,
     /** When the computer's history was last read in full (ms since 1970); null if never, or kept before it was. */
     val syncedAt: Long? = null,
+    /** Its messages were checked against the protocol ([MessageCheck]) when read; false for a build's before that, read whole again. */
+    val checked: Boolean = true,
 ) {
     fun json(): JsonObject = buildJsonObject {
-        put("version", VERSION)
+        put("version", if (checked) VERSION else UNCHECKED)
         put("runs", JsonArray(runs.map(::runJson)))
         put("pending", JsonArray(pending.map(::messageJson)))
         put("hasMore", hasMore)
@@ -55,15 +58,19 @@ data class KeptConversation(
         const val KEPT_RUNS = 100
         /**
          * 2: file blocks keep their kind, size on screen and thumbhash; 3: a message keeps why an agent wrote it
-         * and a pipeline run's result. A phone that kept them without reads them again.
+         * and a pipeline run's result. A phone that kept them without reads them again. 4: messages were checked
+         * against the protocol as they came; a 3 still shows, unchecked, until the computer's history is read whole.
          */
-        private const val VERSION = 3
+        private const val VERSION = 4
+        private const val UNCHECKED = 3
 
         fun parse(value: JsonObject?): KeptConversation? {
             val o = value ?: return null
-            if ((o["version"] as? JsonPrimitive)?.content != VERSION.toString()) return null
+            val version = (o["version"] as? JsonPrimitive)?.content
+            if (version != VERSION.toString() && version != UNCHECKED.toString()) return null
             return KeptConversation(
-                runs = o["runs"].arr?.mapNotNull(Run::parse) ?: return null,
+                checked = version == VERSION.toString(),
+                runs = o["runs"].arr?.mapNotNull { Run.parse(it, checked = false) } ?: return null,
                 pending = o["pending"].arr.orEmpty().mapNotNull(Message::parse),
                 hasMore = o["hasMore"].bool ?: true,
                 agent = AgentInfo.parse(o["agent"]),
@@ -94,16 +101,20 @@ data class KeptConversation(
                 message.senderAgentId?.let { put("senderAgentId", it) }
                 message.senderAgentExplanation?.let { put("senderAgentExplanation", it) }
                 message.pipelineRun?.let { put("pipelineRun", it) }
+                message.genUiAction?.let { put("genUiAction", it) }
                 message.userId?.let { put("userId", it) }
             }
             message.failure?.let { put("failure", it) }
             message.error?.let { put("error", it) }
+            message.undisplayable?.let { put("undisplayable", it) }
+            if (message.localId) put("localId", true)
         }
 
         private fun blockJson(block: Block): JsonObject = when (block) {
             is Block.Text -> buildJsonObject { put("type", "text"); put("text", block.text) }
             is Block.Reasoning -> buildJsonObject { put("type", "reasoning"); put("text", block.text) }
             is Block.Image -> buildJsonObject { put("type", "image"); put("mimeType", block.mimeType); put("data", block.data) }
+            is Block.ImageBlob -> buildJsonObject { put("type", "image"); put("mimeType", block.mimeType); put("blob", block.blob) }
             is Block.File -> buildJsonObject {
                 put("type", "file")
                 put("attachment", block.attachment)
@@ -138,6 +149,12 @@ data class KeptConversation(
                 block.elevated?.let { put("elevated", it) }
             }
             is Block.Compaction -> buildJsonObject { put("type", "compaction"); put("status", block.status) }
+            is Block.Configuration -> buildJsonObject {
+                put("type", "configuration")
+                put("before", block.before?.json() ?: JsonNull)
+                put("after", block.after.json())
+                put("beforeMessageId", block.beforeMessageId?.let(::JsonPrimitive) ?: JsonNull)
+            }
             is Block.Unknown -> buildJsonObject { put("type", block.type) }
         }
 
@@ -280,6 +297,7 @@ data class KeptConversation(
             put("status", agent.status)
             agent.pendingQuestionId?.let { put("pendingQuestionId", it) }
             agent.archivedAt?.let { put("archivedAt", it) }
+            agent.archivingAt?.let { put("archivingAt", it) }
             agent.createdAt?.let { put("createdAt", it) }
             agent.updatedAt?.let { put("updatedAt", it) }
             putJsonObject("subagents") { put("running", agent.subagentsRunning); put("total", agent.subagentsTotal) }

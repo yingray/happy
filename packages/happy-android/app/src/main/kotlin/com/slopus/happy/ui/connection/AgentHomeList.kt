@@ -44,12 +44,13 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.slopus.happy.ui.spaces.guardRemovedSpace
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -73,13 +74,16 @@ import com.slopus.happy.R
 import com.slopus.happy.agent.AgentFeed
 import com.slopus.happy.agent.AgentFeedRow
 import com.slopus.happy.agent.AgentFeedSection
+import com.slopus.happy.ui.messaging.ChannelHomeRow
+import com.slopus.happy.ui.messaging.DirectMessageHomeRow
+import com.slopus.happy.ui.messaging.MessagingAddHomeRow
+import com.slopus.happy.ui.messaging.MessagingRowActions
+import com.slopus.happy.ui.messaging.MessagingSectionTitle
 import com.slopus.happy.agent.AgentPictures
 import com.slopus.happy.agent.ConversationKind
 import com.slopus.happy.agent.FolderMark
 import com.slopus.happy.agent.WorkspaceLineChanges
 import com.slopus.happy.model.compactCount
-import com.slopus.happy.ui.components.HappyDropdownMenu
-import com.slopus.happy.ui.components.HappyMenuItem
 import com.slopus.happy.ui.components.HomeCardPlace
 import com.slopus.happy.ui.components.HomeCardRow
 import com.slopus.happy.ui.components.HomeCardSpec
@@ -87,7 +91,6 @@ import com.slopus.happy.ui.components.HomeCardTags
 import com.slopus.happy.ui.components.Icon
 import com.slopus.happy.ui.components.Ionicon
 import com.slopus.happy.ui.components.Octicon
-import com.slopus.happy.ui.components.MenuSpec
 import com.slopus.happy.ui.components.RemoteImage
 import com.slopus.happy.ui.components.ShimmerSpec
 import com.slopus.happy.ui.components.ShimmerText
@@ -123,6 +126,8 @@ object AgentHomeTags {
     fun row(key: String) = "agentHome.row.$key"
     const val ROW_TITLE = "agentHome.rowTitle"
     const val ROW_MARK = "agentHome.rowMark"
+    /** A draft task's "Draft" after its title. */
+    const val ROW_DRAFT = "agentHome.rowDraft"
     /** The Feed row's unread count. */
     const val ROW_COUNT = "agentHome.rowCount"
     const val ROW_DIVIDER = HomeCardTags.DIVIDER
@@ -130,8 +135,6 @@ object AgentHomeTags {
     /** The square at a row's end its status mark is centred in ([AgentHomeSpec.statusSlot]). */
     const val ROW_STATUS = "agentHome.rowStatus"
     const val ROW_CHANGES = "agentHome.rowChanges"
-    /** A Surface row's held menu: Leave. */
-    const val LEAVE = "agentHome.leave"
 }
 
 /**
@@ -219,7 +222,9 @@ enum class RowTile(private val light: Pair<Long, Long>, private val dark: Pair<L
     Indigo(0xFF5856D6 to 0x1F5856D6, 0xFF7D7AFF to 0x3D5E5CE6),
     Purple(0xFFA347D6 to 0x1FAF52DE, 0xFFBF5AF2 to 0x33BF5AF2),
     Red(0xFFFF3B30 to 0x1CFF3B30, 0xFFFF453A to 0x33FF453A),
-    Teal(0xFF1C9FB8 to 0x2430B0C7, 0xFF40C8E0 to 0x3340C8E0);
+    Teal(0xFF1C9FB8 to 0x2430B0C7, 0xFF40C8E0 to 0x3340C8E0),
+    /** iOS's systemGray: the drawer's Home. */
+    Gray(0xFF8E8E93 to 0x1F8E8E93, 0xFF98989D to 0x3398989D);
 
     fun ink(dark: Boolean) = Color(if (dark) this.dark.first else light.first)
     fun fill(dark: Boolean) = Color(if (dark) this.dark.second else light.second)
@@ -227,13 +232,25 @@ enum class RowTile(private val light: Pair<Long, Long>, private val dark: Pair<L
     companion object {
         /** A Surface's glyph and tile by its type (`Rows.surfaceGlyph`). */
         fun surface(type: String): Pair<Ionicon, RowTile> = when (type) {
-            "todo" -> Ionicon.CheckboxOutline to Green
-            "calendar" -> Ionicon.CalendarOutline to Red
             "system_monitor" -> Ionicon.PulseOutline to Teal
             "vault" -> Ionicon.ArchiveOutline to Indigo
             "chat" -> Ionicon.PeopleOutline to Teal
             else -> Ionicon.DocumentTextOutline to Blue
         }
+    }
+}
+
+/** A place's mark, on home's row and in the drawer: its glyph on its kind's tile. */
+@Composable
+internal fun PlaceMark(row: AgentFeedRow) {
+    when (row) {
+        is AgentFeedRow.Feed -> TileMark(Octicon.Pulse, RowTile.Red)
+        AgentFeedRow.Artifacts -> TileMark(Ionicon.DocumentTextOutline, RowTile.Purple)
+        is AgentFeedRow.OpenSpace -> TileMark(Ionicon.LayersOutline, RowTile.Blue)
+        AgentFeedRow.Plugins -> TileMark(Ionicon.ExtensionPuzzleOutline, RowTile.Orange)
+        AgentFeedRow.Pipelines -> TileMark(Ionicon.GitNetworkOutline, RowTile.Teal)
+        is AgentFeedRow.Surface -> RowTile.surface(row.type).let { (glyph, tile) -> TileMark(if (row.locked) Ionicon.LockClosedOutline else glyph, tile) }
+        else -> Unit
     }
 }
 
@@ -261,28 +278,36 @@ private fun TileBox(tile: RowTile, size: Dp, glyph: @Composable (Dp, Color) -> U
 /** Reads bots' and repos' pictures for the rows; null where nothing serves them (tests, fixtures). */
 val LocalAgentPictures = staticCompositionLocalOf<AgentPictures?> { null }
 
+/** Appearance's Highlight unread subtasks: whether a subtask's row wears the unread dot ([ConversationRow]); off unless turned on. */
+val LocalSubtasksHighlighted = compositionLocalOf { false }
+
 /**
  * A conversation's mark at [size], as happy-ios's grouped home has it
- * (SidebarRows.swift, RowView.swift): the person's Happy wears Happy's
- * mark; a bot its picture over its ThumbHash; a bot without one, and every
- * task, the placeholder its own ID picks, a rounded square like a picture,
- * moving with Animated Avatars on. [radius] rounds a picture's and a
- * placeholder's corners.
+ * (SidebarRows.swift, RowView.swift): a bot its picture over its ThumbHash;
+ * the Chief of Staff without one its own picture ([ChiefOfStaffMark]); any
+ * other bot without one, and every task, the placeholder its own ID picks,
+ * a rounded square like a picture, moving with Animated Avatars on.
+ * [radius] rounds a picture's and a placeholder's corners.
  */
 @Composable
 internal fun ConversationMark(row: AgentFeedRow.Conversation, size: Dp, radius: Dp = AgentHomeSpec.tileRadius) {
     val picture = row.picture
     when {
-        row.happy -> HappyMark(size)
         picture != null -> AgentPicture(picture, row.thumbhash, size, radius)
+        row.happy -> ChiefOfStaffMark(size, radius)
         else -> PlaceholderAvatar(row.seed ?: row.agentId, size, shape = RoundedCornerShape(radius))
     }
 }
 
-/** Happy's clay mark, as drawn, filling the mark's square. */
+/** The Chief of Staff's own picture (happy-agent's `chief-of-staff.webp`), for one whose computer serves none. */
 @Composable
-private fun HappyMark(size: Dp) {
-    Image(painterResource(R.drawable.clay_happy_mark), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.size(size))
+private fun ChiefOfStaffMark(size: Dp, radius: Dp) {
+    Image(
+        painterResource(R.drawable.chief_of_staff),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.size(size).clip(RoundedCornerShape(radius)),
+    )
 }
 
 /**
@@ -300,7 +325,12 @@ internal fun FolderMarkView(mark: FolderMark, size: Dp) {
 
 /** A picture the agent serves, read once ([AgentPictures]), a rounded square over its ThumbHash. */
 @Composable
-internal fun AgentPicture(path: String, thumbhash: String?, size: Dp, radius: Dp = AgentHomeSpec.tileRadius) {
+internal fun AgentPicture(path: String, thumbhash: String?, size: Dp, radius: Dp = AgentHomeSpec.tileRadius, fades: Boolean = true) =
+    AgentPicture(path, thumbhash, Modifier.size(size), RoundedCornerShape(radius), fades)
+
+/** [AgentPicture] in a box of the caller's size and [shape]: a plugin's squircle, a store preview. */
+@Composable
+internal fun AgentPicture(path: String, thumbhash: String?, modifier: Modifier, shape: Shape, fades: Boolean = true) {
     val pictures = LocalAgentPictures.current
     val bytes by produceState(pictures?.kept(path, thumbhash), pictures, path, thumbhash) {
         value = pictures?.kept(path, thumbhash) ?: try {
@@ -315,10 +345,11 @@ internal fun AgentPicture(path: String, thumbhash: String?, size: Dp, radius: Dp
     RemoteImage(
         model = bytes,
         contentDescription = null,
-        modifier = Modifier.size(size).clip(RoundedCornerShape(radius)),
+        modifier = modifier.clip(shape),
         background = HappyTheme.colors.surfaceHighest,
         cacheKey = pictures?.key(path, thumbhash),
         placeholder = rememberThumbHash(thumbhash),
+        fades = fades,
     )
 }
 
@@ -327,9 +358,14 @@ internal fun AgentPicture(path: String, thumbhash: String?, size: Dp, radius: Dp
 sealed interface AgentHomeItem {
     val key: String
 
-    /** The room before a card: [first] the list's top, else the gap after the card before. */
-    data class Gap(val section: AgentFeedSection, val first: Boolean) : AgentHomeItem {
-        override val key get() = "section-${section.key}"
+    /** The room before a card: [first] the list's top, else the gap after the card before; [id] a pin group's. */
+    data class Gap(val section: AgentFeedSection, val first: Boolean, val id: String? = null) : AgentHomeItem {
+        override val key get() = "section-${section.key}" + (id?.let { "-$it" } ?: "")
+    }
+
+    /** A title over a card, on the page: a pin group's ([AgentFeedRow.PinGroupHeader]) or Recent's. */
+    data class Header(val row: AgentFeedRow) : AgentHomeItem {
+        override val key get() = row.key
     }
 
     data class Row(
@@ -351,7 +387,8 @@ fun agentHomeItems(feed: AgentFeed): List<AgentHomeItem> {
     val out = ArrayList<AgentHomeItem>(feed.rows.size)
     for (row in feed.rows) {
         out += when (row) {
-            is AgentFeedRow.Section -> AgentHomeItem.Gap(row.section, first = out.isEmpty())
+            is AgentFeedRow.Section -> AgentHomeItem.Gap(row.section, first = out.isEmpty(), id = row.id)
+            is AgentFeedRow.PinGroupHeader, AgentFeedRow.RecentHeading -> AgentHomeItem.Header(row)
             else -> AgentHomeItem.Row(row, first = out.lastOrNull() !is AgentHomeItem.Row, last = false)
         }
     }
@@ -369,34 +406,48 @@ fun LazyListScope.agentHomeRows(
     onOpen: (String) -> Unit,
     onOpenArtifacts: () -> Unit,
     onOpenSurface: (AgentFeedRow.Surface) -> Unit,
-    /** A Surface row's hold offers Leave, which comes here; null offers nothing. */
-    onLeaveSurface: ((AgentFeedRow.Surface) -> Unit)? = null,
     /** A conversation row's hold, with where the row is in the window: its preview ([ChatPreviewOverlay]); null offers nothing. */
     onHold: ((AgentFeedRow.Conversation, Rect) -> Unit)? = null,
     /** The tablet sidebar's selection, what its main panel shows ([MainPanelKey]). */
     selected: String? = null,
     onOpenFeed: () -> Unit = {},
-    onOpenTodos: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
     onOpenPipelines: () -> Unit = {},
+    onOpenSpace: (String, Boolean) -> Unit = { _, _ -> },
+    /** The pin groups' controls; null where the server keeps no pins, and the titles only fold nothing. */
+    pins: PinControls? = null,
+    /** What the Channels and Direct messages rows do; null where there are none. */
+    messaging: MessagingRowActions? = null,
 ) {
-    items(items, key = { it.key }, contentType = { (it as? AgentHomeItem.Row)?.row?.let { row -> row::class } ?: it::class }) { item ->
+    items(items, key = { it.key }, contentType = { (it as? AgentHomeItem.Row)?.row?.let { row -> row::class } ?: (it as? AgentHomeItem.Header)?.row?.let { row -> row::class } ?: it::class }) { item ->
         val motion = if (reduceMotion) Modifier else Modifier.animateItem(
             fadeInSpec = tween(180),
             placementSpec = tween(220),
             fadeOutSpec = tween(140),
         )
         when (item) {
-            is AgentHomeItem.Gap -> Spacer(
-                motion
-                    .contentMaxWidth(LocalWindowLayout.current)
-                    .height(if (item.first) AgentHomeSpec.contentTop else AgentHomeSpec.cardGap)
-                    .testTag(AgentHomeTags.row(item.key)),
-            )
+            is AgentHomeItem.Gap -> if (item.section.titled) {
+                // Opened Spaces and messaging share the native sidebar section heading.
+                Column(motion.testTag(AgentHomeTags.row(item.key))) {
+                    Spacer(Modifier.contentMaxWidth(LocalWindowLayout.current).height(if (item.first) AgentHomeSpec.contentTop else AgentHomeSpec.cardGap))
+                    MessagingSectionTitle(item.section)
+                }
+            } else {
+                Spacer(
+                    motion
+                        .contentMaxWidth(LocalWindowLayout.current)
+                        .height(if (item.first) AgentHomeSpec.contentTop else AgentHomeSpec.cardGap)
+                        .testTag(AgentHomeTags.row(item.key)),
+                )
+            }
+            is AgentHomeItem.Header -> when (val row = item.row) {
+                is AgentFeedRow.PinGroupHeader -> PinGroupHeaderRow(row, motion, pins)
+                else -> RecentHeadingRow(motion)
+            }
             // Drawn from what its line shows: a change to nothing on it composes nothing.
             is AgentHomeItem.Row -> AgentHomeCardRow(
                 item.drawn(), motion, selected != null && selected == item.row.panelKey(), AgentHomeTags.row(item.key),
-                onOpen, onOpenArtifacts, onOpenSurface, onLeaveSurface, onHold, onOpenFeed, onOpenTodos, onOpenPlugins, onOpenPipelines,
+                onOpen, onOpenArtifacts, onOpenSurface, onHold, onOpenFeed, onOpenPlugins, onOpenPipelines, onOpenSpace, messaging,
             )
         }
     }
@@ -416,12 +467,12 @@ internal fun AgentHomeCardRow(
     onOpen: (String) -> Unit,
     onOpenArtifacts: () -> Unit,
     onOpenSurface: (AgentFeedRow.Surface) -> Unit,
-    onLeaveSurface: ((AgentFeedRow.Surface) -> Unit)? = null,
     onHold: ((AgentFeedRow.Conversation, Rect) -> Unit)? = null,
     onOpenFeed: () -> Unit = {},
-    onOpenTodos: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
     onOpenPipelines: () -> Unit = {},
+    onOpenSpace: (String, Boolean) -> Unit = { _, _ -> },
+    messaging: MessagingRowActions? = null,
 ) {
     HomeCardRow(
         place = HomeCardPlace(item.first, item.last),
@@ -434,13 +485,18 @@ internal fun AgentHomeCardRow(
         when (val row = item.row) {
             is AgentFeedRow.Conversation -> ConversationRow(row, onOpen, onHold)
             is AgentFeedRow.Folder -> FolderRow(row)
-            AgentFeedRow.Artifacts -> PlaceRow(stringResource(R.string.artifacts_title), { TileMark(Ionicon.DocumentTextOutline, RowTile.Purple) }, onOpenArtifacts)
-            AgentFeedRow.Plugins -> PlaceRow(stringResource(R.string.plugins_title), { TileMark(Ionicon.ExtensionPuzzleOutline, RowTile.Orange) }, onOpenPlugins)
-            AgentFeedRow.Pipelines -> PlaceRow(stringResource(R.string.pipelines_title), { TileMark(Ionicon.GitNetworkOutline, RowTile.Teal) }, onOpenPipelines)
+            is AgentFeedRow.OpenSpace -> com.slopus.happy.ui.spaces.SpaceShortcut(row, { onOpenSpace(row.id, row.preview) }) { modifier, tap ->
+                PlaceRow(row.title, { PlaceMark(row) }, tap, modifier = modifier)
+            }
+            AgentFeedRow.Artifacts -> PlaceRow(stringResource(R.string.artifacts_title), { PlaceMark(row) }, onOpenArtifacts)
+            AgentFeedRow.Plugins -> PlaceRow(stringResource(R.string.plugins_title), { PlaceMark(row) }, onOpenPlugins)
+            AgentFeedRow.Pipelines -> PlaceRow(stringResource(R.string.pipelines_title), { PlaceMark(row) }, onOpenPipelines)
             is AgentFeedRow.Feed -> FeedPlaceRow(row.unread, onOpenFeed)
-            AgentFeedRow.Todos -> PlaceRow(stringResource(R.string.agent_search_todos), { TileMark(Ionicon.CheckboxOutline, RowTile.Green) }, onOpenTodos)
-            is AgentFeedRow.Surface -> SurfaceRow(row, { onOpenSurface(row) }, onLeaveSurface)
-            is AgentFeedRow.Section -> Unit
+            is AgentFeedRow.Surface -> SurfaceRow(row) { onOpenSurface(row) }
+            is AgentFeedRow.Channel -> ChannelHomeRow(row, messaging)
+            is AgentFeedRow.DirectMessage -> DirectMessageHomeRow(row, messaging)
+            is AgentFeedRow.MessagingAdd -> MessagingAddHomeRow(row, messaging)
+            is AgentFeedRow.Section, is AgentFeedRow.PinGroupHeader, AgentFeedRow.RecentHeading -> Unit
         }
     }
 }
@@ -505,10 +561,12 @@ internal fun AgentFeedRow.panelKey(): String? = when (val row = this) {
     is AgentFeedRow.Conversation -> MainPanelKey.conversation(row.agentId)
     is AgentFeedRow.Surface -> MainPanelKey.surface(row.id)
     AgentFeedRow.Artifacts -> MainPanelKey.ARTIFACTS
+    is AgentFeedRow.OpenSpace -> MainPanelKey.space(row.id)
     AgentFeedRow.Plugins -> MainPanelKey.PLUGINS
     AgentFeedRow.Pipelines -> MainPanelKey.PIPELINES
     is AgentFeedRow.Feed -> MainPanelKey.FEED
-    AgentFeedRow.Todos -> MainPanelKey.TODOS
+    is AgentFeedRow.Channel -> MainPanelKey.channel(row.channelId)
+    is AgentFeedRow.DirectMessage -> MainPanelKey.channel(row.channelId)
     else -> null
 }
 
@@ -517,8 +575,9 @@ private fun titleStart(row: AgentFeedRow): Dp {
     val (depth, marked) = when (row) {
         is AgentFeedRow.Conversation -> row.depth to AgentHomeSpec.hasMark(row.kind)
         is AgentFeedRow.Folder -> row.depth to (row.mark != null)
-        AgentFeedRow.Artifacts, AgentFeedRow.Plugins, AgentFeedRow.Pipelines, is AgentFeedRow.Feed, AgentFeedRow.Todos, is AgentFeedRow.Surface -> 0 to true
-        is AgentFeedRow.Section -> return 0.dp
+        AgentFeedRow.Artifacts, is AgentFeedRow.OpenSpace, AgentFeedRow.Plugins, AgentFeedRow.Pipelines, is AgentFeedRow.Feed, is AgentFeedRow.Surface,
+        is AgentFeedRow.Channel, is AgentFeedRow.DirectMessage, is AgentFeedRow.MessagingAdd -> 0 to true
+        is AgentFeedRow.Section, is AgentFeedRow.PinGroupHeader, AgentFeedRow.RecentHeading -> return 0.dp
     }
     return AgentHomeSpec.markInset + AgentHomeSpec.indent * depth + if (marked) AgentHomeSpec.mark + AgentHomeSpec.markGap else 0.dp
 }
@@ -582,36 +641,27 @@ private fun ConversationRow(row: AgentFeedRow.Conversation, onOpen: (String) -> 
                 modifier = Modifier.wrapContentHeight(unbounded = true).agentTitleBaseline(),
             )
         }
+        // A draft task says so, quietly, until its first message publishes it.
+        if (row.draft) {
+            Text(
+                stringResource(R.string.pins_draft),
+                style = AgentHomeSpec.title,
+                color = colors.textSecondary,
+                maxLines = 1,
+                modifier = Modifier.padding(start = AgentHomeSpec.markGap).testTag(AgentHomeTags.ROW_DRAFT),
+            )
+        }
         WorkspaceCounts(row.lineChanges)
-        Corner(row.blocked, row.unread)
+        // A subtask's unread stands out only where the person asked for it: a task's and a bot's always.
+        Corner(row.blocked, row.unread && (row.kind != ConversationKind.Subtask || LocalSubtasksHighlighted.current))
     }
 }
 
-/**
- * A Surface's row. Held, it offers Leave in a drop-down under it, as iOS's
- * held row and desktop's menu do (the close glyph, not in red); the screen
- * asks before it leaves ([onLeave]).
- */
+/** A Surface's row, as search draws one it found. */
 @Composable
-private fun SurfaceRow(row: AgentFeedRow.Surface, onOpen: () -> Unit, onLeave: ((AgentFeedRow.Surface) -> Unit)?) {
-    var menu by remember { mutableStateOf(false) }
+private fun SurfaceRow(row: AgentFeedRow.Surface, onOpen: () -> Unit) {
     val (glyph, tile) = RowTile.surface(row.type).let { if (row.locked) Ionicon.LockClosedOutline to it.second else it }
-    Box(Modifier.fillMaxSize()) {
-        PlaceRow(row.name, { TileMark(glyph, tile) }, onOpen, onLongClick = onLeave?.let { { menu = true } })
-        if (onLeave != null) {
-            HappyDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                HappyMenuItem(
-                    label = stringResource(R.string.surface_leave),
-                    leading = { Icon(Ionicon.Close, MenuSpec.icon, HappyTheme.colors.text) },
-                    onClick = {
-                        menu = false
-                        onLeave(row)
-                    },
-                    modifier = Modifier.testTag(AgentHomeTags.LEAVE),
-                )
-            }
-        }
-    }
+    PlaceRow(row.name, { TileMark(glyph, tile) }, onOpen)
 }
 
 /**
@@ -622,14 +672,14 @@ private fun SurfaceRow(row: AgentFeedRow.Surface, onOpen: () -> Unit, onLeave: (
 private fun FeedPlaceRow(unread: Int, onClick: () -> Unit) {
     val count = unread.takeIf { it > 0 }
     val label = count?.let { pluralStringResource(R.plurals.feed_unread, it, it) }
-    PlaceRow(stringResource(R.string.feed_title), { TileMark(Octicon.Pulse, RowTile.Red) }, onClick, count = count, countLabel = label)
+    PlaceRow(stringResource(R.string.feed_title), { PlaceMark(AgentFeedRow.Feed(unread)) }, onClick, count = count, countLabel = label)
 }
 
 /** Artifacts, the Feed, or a Surface: its [mark] (a glyph on its tile), and its name, its end fading where it runs out of room ([com.slopus.happy.ui.components.TitleFade]); bold with a [count] after it while something in it is unread. */
 @Composable
-private fun PlaceRow(name: String, mark: @Composable () -> Unit, onClick: () -> Unit, onLongClick: (() -> Unit)? = null, count: Int? = null, countLabel: String? = null) {
+private fun PlaceRow(name: String, mark: @Composable () -> Unit, onClick: () -> Unit, onLongClick: (() -> Unit)? = null, count: Int? = null, countLabel: String? = null, modifier: Modifier = Modifier) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
             .padding(start = AgentHomeSpec.markInset, end = AgentHomeSpec.paddingEnd),
@@ -761,16 +811,21 @@ fun AgentHomeList(
     modifier: Modifier = Modifier,
     onOpenArtifacts: () -> Unit = {},
     onOpenSurface: (AgentFeedRow.Surface) -> Unit = {},
-    onLeaveSurface: ((AgentFeedRow.Surface) -> Unit)? = null,
     onHold: ((AgentFeedRow.Conversation, Rect) -> Unit)? = null,
     header: (LazyListScope.() -> Unit)? = null,
     bottom: @Composable () -> Unit = {},
     selected: String? = null,
     onOpenFeed: () -> Unit = {},
-    onOpenTodos: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
     onOpenPipelines: () -> Unit = {},
+    onOpenSpace: (String, Boolean) -> Unit = { _, _ -> },
+    pins: PinControls? = null,
+    messaging: MessagingRowActions? = null,
 ) {
+    val opened = com.slopus.happy.ui.spaces.LocalOpenedSpaces.current
+    androidx.compose.runtime.LaunchedEffect(state.isScrollInProgress) {
+        if (state.isScrollInProgress) opened?.revealed = null
+    }
     val reduceMotion = rememberReduceMotion()
     // The call brings a conversation's row on screen here before it presses it ([VoiceTouch.rows]).
     val currentItems by rememberUpdatedState(items)
@@ -785,11 +840,11 @@ fun AgentHomeList(
     }
     LazyColumn(
         state = state,
-        modifier = modifier.fillMaxSize().background(HappyTheme.colors.surface).testTag(AgentHomeTags.LIST),
+        modifier = modifier.fillMaxSize().guardRemovedSpace(opened).background(HappyTheme.colors.surface).testTag(AgentHomeTags.LIST),
         contentPadding = contentPadding,
     ) {
         header?.invoke(this)
-        agentHomeRows(items, reduceMotion, onOpen, onOpenArtifacts, onOpenSurface, onLeaveSurface, onHold, selected, onOpenFeed, onOpenTodos, onOpenPlugins, onOpenPipelines)
+        agentHomeRows(items, reduceMotion, onOpen, onOpenArtifacts, onOpenSurface, onHold, selected, onOpenFeed, onOpenPlugins, onOpenPipelines, onOpenSpace, pins = pins, messaging = messaging)
         item(key = "bottom", contentType = "bottom") { bottom() }
     }
 }

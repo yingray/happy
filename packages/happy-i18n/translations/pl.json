@@ -2,6 +2,12 @@
   "code": "pl",
   "rule": "pl",
   "entries": {
+    "cloudSettings.secrets": "Sekrety",
+    "cloudSettings.noSecrets": "Brak sekretów do wyświetlenia",
+    "cloudSettings.loadFailed": "Nie udało się wczytać listy",
+    "cloudSettings.ownerTeam": "Serwer",
+    "cloudSettings.ownerMine": "Moje sekrety",
+    "cloudSettings.ownerAgent": "Agent",
     "voiceStatusBar.tapToEnd": "dotknij, aby zakończyć",
     "voiceStatusBar.connecting": "Łączenie…",
     "voiceStatusBar.error": "Błąd połączenia",
@@ -1154,6 +1160,12 @@
     "imageUpload.fileTooLargeTitle": "Plik zbyt duży",
     "imageUpload.fileTooLargeMessage": {
       "t": "\"${name}\" przekracza limit ${maxMb}MB i nie został dodany."
+    },
+    "imageUpload.filesAtMost": {
+      "t": "Pliki mogą mieć najwyżej ${maxMb} MB."
+    },
+    "imageUpload.photosAtMost": {
+      "t": "Zdjęcia mogą mieć najwyżej ${maxMb} MB."
     },
     "imageUpload.uploadFailedTitle": "Przesyłanie nieudane",
     "imageUpload.uploadFailedMessage": {

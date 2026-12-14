@@ -94,6 +94,25 @@ public struct ServerSignInFlow: Sendable {
         return signedIn
     }
 
+    /// Signed in to a Happy Cloud server whose account is on the waitlist,
+    /// with a token the accounts API issued for it. Such a server refuses
+    /// every member route, discovery's identity included (`403
+    /// server_waitlisted`, happy-cluster's API.md "Server wait list"), so
+    /// who the member is (`userId`) is read when it answers and left
+    /// unknown otherwise; a token it calls no good (`401`) still fails.
+    public func signedInWaitlisted(access: OAuthAccess, grant: OAuthGrant) async throws -> SignedIn {
+        guard let audience = grant.audience.flatMap(OAuthAudience.init), audience == OAuthAudience(origin: origin), audience.accepts(access.token) else { throw OAuthError.wrongAudience }
+        var userId: String?
+        do {
+            let who = try await discovery.discover(origin, token: access.token)
+            guard who.authenticated else { throw ServerSignInError.rejected }
+            userId = who.userId
+        } catch ServerSignInError.rejected {
+            throw ServerSignInError.rejected
+        } catch {}
+        return SignedIn(origin: origin, record: ServerSignInRecord(method: method, grant: grant, userId: userId), access: access)
+    }
+
     /// The `instanceId` health reports (open to a member still being
     /// onboarded, API.md).
     private func health(token: String) async throws -> String? {
@@ -115,6 +134,19 @@ public struct ServerSignInFlow: Sendable {
         struct Profile: Decodable { struct Body: Decodable { let name: String? }; let profile: Body }
         let name = (try? JSONDecoder().decode(Profile.self, from: current.body))?.profile.name?.trimmingCharacters(in: .whitespacesAndNewlines)
         return name?.isEmpty == false ? name : nil
+    }
+
+    /// Reads the server's onboarding for the person signed in, kept in
+    /// `OnboardingCache` before the server opens, so its home opens on its
+    /// first step rather than waiting for it. Given up after a few seconds:
+    /// home then reads it itself.
+    public func readOnboarding(for signedIn: SignedIn) async {
+        let transport = makeTransport(origin)
+        defer { Task { await transport.close() } }
+        let token = signedIn.access.token
+        guard let read = try? await withTimeout(.seconds(4), { try await transport.request("/v0/onboarding", credential: token) }),
+              read.status == 200, (try? JSONDecoder().decode(Onboarding.self, from: read.body)) != nil else { return }
+        OnboardingCache.keep(read.body, for: origin.value)
     }
 
     /// Saves `name` as the person's profile, which makes them a member the

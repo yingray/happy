@@ -1,0 +1,52 @@
+# Local Happy iOS export
+
+From clean `main` on a headless Happy Mac, attach **iOS signing** and
+**Mobile build config (shared)**. Run one export at a time on the workload
+account. The wrapper requires an empty user keychain list.
+
+The shared config must supply `ELEVENLABS_AGENT_ID` (voice),
+`REVENUECAT_IOS_KEY` (Apple public app key) and `POSTHOG_KEY` (project key).
+The production export overlay uses `Production.xcconfig` in place of
+`Config/Call.xcconfig`, so a developer's `Call.local.xcconfig` cannot
+select another app's settings. Ordinary Xcode projects are unchanged.
+
+```sh
+PATH=/opt/homebrew/bin:$PATH /usr/bin/python3 -B packages/happy-ios/scripts/export/export.py
+```
+
+Xcode archives and exports `Happy` Release in one temporary user session
+with the checked-in build number. Nothing uploads.
+
+A preview (`Happy (preview)`, `com.slopus.happy.preview`) takes its build
+number and its App Store provisioning profile:
+
+```sh
+PATH=/opt/homebrew/bin:$PATH /usr/bin/python3 -B packages/happy-ios/scripts/export/export.py \
+  --preview --build <N> --profile <preview.mobileprovision>
+```
+
+`<N>` is one above the preview's highest build of the version in App Store
+Connect (`list_builds`); it is passed to Xcode as `CURRENT_PROJECT_VERSION`
+for this archive only, never committed, and verification refuses an IPA
+with another. The profile is an `IOS_APP_STORE` profile for the preview's
+bundle ID that includes the distribution certificate in **iOS signing**
+(the App Store Connect plugin's `list_profiles`, `download_profile` or
+`create_profile`); that secret's own profile is production's. The same
+shared inputs, overlay and checks apply, with the preview's variant and
+Google client.
+
+The temporary keychain never locks itself: macOS's default five-minute lock
+would otherwise end an archive with `errSecInternalComponent`. Keep `Happy.xcarchive`,
+`export/Happy.ipa` and `verified.json` together in `.context/happy-ios-*`.
+
+Verification compares all three inputs with the built Info.plist in both the
+archive and the IPA. It also checks the production variant, Google client and
+callback, signatures, entitlements, versions and matching dSYM and IPA symbols.
+Standalone `verify_export.py` needs the same shared config for production.
+The report omits the input values. Only the two LiveKit vendor frameworks may lack symbols.
+If verification fails, stop and inspect the private build logs. If interrupted,
+check `security list-keychains -d user` before retrying. Preserve unrelated entries.
+
+Run offline tests with `PATH=/opt/homebrew/bin:$PATH python3 -B -m unittest discover -s packages/happy-ios/scripts/export`.
+With Xcode and XcodeGen installed, the tests inspect a dummy project's Release
+settings without building or signing it.

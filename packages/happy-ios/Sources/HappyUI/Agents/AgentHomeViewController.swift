@@ -1,23 +1,31 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import HappyLayout
 import UIKit
 
 /// Home for an agent connection: its V2 under a clear navigation bar, the
 /// list running under it with iOS 26's soft scroll edge as the bar's shade.
-/// At the left, alone, the account switcher (`AccountSwitcher`): the active
+/// At the left the account switcher (`AccountSwitcher`): the active
 /// account's picture and name, the name giving way to the link's status
-/// while the computer isn't live. Settings stays at the right. Search, the
-/// call, compose and the microphone are in UIKit's bottom toolbar; what search finds
-/// shows over home, which stays where it was.
+/// while the computer isn't live; a tap opens the accounts' menu, which
+/// switches. Settings (but on an iPhone) and the call are at the right.
+/// Search, compose and the microphone are in UIKit's bottom toolbar; what
+/// search finds shows over home, which stays where it was.
+///
+/// On an iPhone the face is the bar's title, centred, ☰ is at the left and
+/// opens the drawer (`PhoneDrawer`), as a swipe in from the edge does; the drawer holds the
+/// accounts too, the places and Settings, and home lists the bots, tasks
+/// and projects (`Drawer.home`).
 ///
 /// As the iPad's sidebar (`SidebarColumnTrait`) the header keeps the
-/// switcher alone: search is a field at the top of the list
+/// switcher and the call: search is a field at the top of the list
 /// (`SidebarSearchField`), and settings and compose are the sidebar's own
 /// bar at its foot (`SidebarBottomBar`).
 final class AgentHomeViewController: UIViewController, ComposeHosting {
     private let context: AppContext
     private let id: String
+    var connectionID: String { id }
     private let v2: HomeViewController
     private(set) lazy var search = BarSearch(host: self, placeholder: Strings.search, fieldIdentifier: "search-field")
     /// Search and the bar at the foot, as the iPad's sidebar has them.
@@ -93,8 +101,11 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
     private var switcher: AccountSwitcher?
     private var headerWatch: Watch?
     private var accessWatch: Watch?
-    /// A cloud server's onboarding, over home while it isn't complete.
-    private var onboardingFlow: OnboardingFlow?
+    /// A cloud server's onboarding, over home while it isn't complete; or a
+    /// pairing's wait for its computer's setup (`SetupWait`).
+    private var onboardingFlow: OnboardingPresenter?
+    /// What home announces at its top (`HomeAnnouncements`).
+    private var announcement: HomeAnnouncementSlot?
     private var accountsWatch: AccountsObservation?
     /// The server's session ended: only the way to sign in again shows
     /// (`ServerSignedOutView`).
@@ -140,6 +151,7 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
         v2.didMove(toParent: self)
         view.addSubview(sidebarSearch)
         view.addSubview(bottomBar)
+        announcement = HomeAnnouncementSlot(in: view, context: context)
         navigationItem.largeTitleDisplayMode = .never
         HeaderBar.edge(v2.list, in: self)
         search.onBegin = { [weak self] in self?.v2.beginSearch() }
@@ -158,13 +170,14 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
         }
         v2.onListScroll = { [weak self] in self?.placeSearchField() }
         switcher = AccountSwitcher(context: context, controller: self)
+        if usesDrawer { v2.placesInDrawer = true }
         headerWatch = Session.session(for: id, context: context)?.watchHeader { [weak self] in self?.headerState = $0 }
         accessWatch = Session.session(for: id, context: context)?.watchAccess { [weak self] in
             guard let self, shownMayWrite != mayWrite else { return }
             applyChrome()
         }
-        if let session = Session.session(for: id, context: context), session.isCloud {
-            onboardingFlow = OnboardingFlow(session: session, context: context, id: id, home: self)
+        if let session = Session.session(for: id, context: context), session.isCloud || session.onboarding.awaitsSetup {
+            onboardingFlow = OnboardingPresenter(session: session, context: context, id: id, home: self)
         }
         updateTitle()
         applyChrome()
@@ -263,11 +276,27 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
     private var restingToolbarItems: [UIBarButtonItem] {
         let search = navigationItem.searchBarPlacementBarButtonItem
         search.identifier = Self.searchIdentifier
-        return [search, .flexibleSpace()] + (mayWrite ? [recordItem, composeItem] : [])
+        return Self.atTheFoot([search, .flexibleSpace()] + (mayWrite ? [recordItem, composeItem] : []))
     }
 
     /// The bar's room, the microphone, and compose's room.
-    private var recordingToolbarItems: [UIBarButtonItem] { [recordBarItem, .flexibleSpace(), recordItem, composeRoom] }
+    private var recordingToolbarItems: [UIBarButtonItem] { Self.atTheFoot([recordBarItem, .flexibleSpace(), recordItem, composeRoom]) }
+
+    /// iOS 27.1 runs a toolbar down the side, under the status bar, on a
+    /// device that has one (an iPhone Duo, folded or open).
+    /// Home's stays at the foot, as on every other phone: the microphone's
+    /// recording bar grows along it from search's field, and the
+    /// microphone, a view of its own, can't go into a vertical bar, so
+    /// UIKit split the toolbar, search and compose up the side and the
+    /// microphone alone at the foot over the list.
+    private static func atTheFoot(_ items: [UIBarButtonItem]) -> [UIBarButtonItem] {
+        #if compiler(>=6.4.1)
+        if #available(iOS 27.1, *) {
+            for item in items where item.axisBehavior != .horizontalOnly { item.axisBehavior = .horizontalOnly }
+        }
+        #endif
+        return items
+    }
 
     /// The toolbar morphs into the recording bar and back
     /// (`setToolbarItems(_:animated:)`): the bar's glass grows from
@@ -306,23 +335,59 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
         switcher?.link = headerState
     }
 
-    /// Account and settings stay in the header while search lives below:
-    /// the header never changes for it. As the sidebar, settings is at the
-    /// foot and the switcher is alone.
+    /// Account, the call and settings stay in the header while search lives
+    /// below: the header never changes for it. As the sidebar, settings is
+    /// at the foot, so the call is alone beside the switcher; with the
+    /// drawer, settings is the drawer's, ☰ is at the left and the switcher
+    /// is the title, centred.
     private func updateBar() {
         guard let switcher else { return }
-        navigationItem.leftBarButtonItem = switcher.barItem
-        navigationItem.rightBarButtonItems = traitCollection.isSidebarColumn ? [] : HeaderBar.trailing([
+        let sidebar = traitCollection.isSidebarColumn
+        navigationItem.leftBarButtonItems = usesDrawer ? [menuItem] : [switcher.barItem]
+        navigationItem.rightBarButtonItems = HeaderBar.trailing([
             .call: mayWrite ? callItem : nil,
-            .settings: settingsItem,
+            .settings: usesDrawer || sidebar ? nil : settingsItem,
         ].compactMapValues { $0 })
+        switcher.isTitle = usesDrawer
+        navigationItem.titleView = usesDrawer ? switcher.view : nil
     }
 
+    /// An iPhone's: the iPad keeps its sidebar, and Settings in the bar
+    /// where it shows none.
+    private var usesDrawer: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+
+    /// The drawer of the stack this home is the root of.
+    private var drawer: PhoneDrawer? { navigationController.flatMap(PhoneDrawer.of) }
+
+    /// Home's rows, for the drawer's places, and their changes.
+    var rows: [Row] { v2.rows }
+    var onRows: (([Row]) -> Void)? {
+        get { v2.onRows }
+        set { v2.onRows = newValue }
+    }
+
+    /// The screen a place's row opens, the drawer's.
+    func place(_ row: Row) -> UIViewController? { v2.place(row) }
+    func spaceRemoval(_ row: Row) -> MenuItem? { v2.spaceRemoval(row) }
+
+    /// The screen a Surface's row opens, the drawer's; nil for one that
+    /// opens a conversation.
+    func surfaceScreen(_ row: Row) async -> UIViewController? { await v2.surfaceScreen(row) }
+
+    /// Opens `row` as home's own list does: a conversation pushed over home.
+    func open(_ row: Row) { v2.open(row) }
+
     private lazy var settingsItem = HeaderBar.settingsItem { [weak self] in self?.openSettings() }
+    /// Alone at the left, on the bar's glass, which morphs into Back.
+    private lazy var menuItem = HeaderBar.menuItem { [weak self] in self?.drawer?.open() }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         HomeToolbar.show(for: self, animated: animated)
+        if usesDrawer, let navigation = navigationController, navigation.viewControllers.first === self {
+            PhoneDrawer.attach(home: self, context: context, id: id, to: navigation)
+        }
+        onboardingFlow?.homeWillAppear()
     }
 
     /// The bar shades whichever list is under it: the results while they
@@ -364,6 +429,7 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        Analytics.shared.screenViewed(.home)
         #if DEBUG
         launchCall()
         #endif
@@ -380,6 +446,7 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         standing = false
+        onboardingFlow?.homeDisappearing()
         HomeToolbar.leave(self, animated: animated)
     }
 
@@ -404,7 +471,10 @@ final class AgentHomeViewController: UIViewController, ComposeHosting {
         }
         let room = HomeListRoom(size: view.bounds.size, safeArea: safeArea, control: control, standing: standing, kept: room)
         self.room = room
+        announcement?.place(in: view)
         var insets = room.insets
+        // Its announcement over the list's top: the rows start under it.
+        insets.contentTop += announcement?.card.room ?? 0
         var searchInsets = room.insets
         if traitCollection.isSidebarColumn {
             // The list starts under the field; what search finds, under

@@ -33,7 +33,6 @@ final class StateSceneTests: XCTestCase {
         .closedLock: "f6087f51de1ccc7dea5cfb9853292bc14271e86e9390a8fbc9514b31b32a0ad8",
         .openHands: "7b5b9d98156057d2fb4cb895f0a462e943942be190dd0a302935e2ef306420b4",
         .cloudVariation: "4833ea8c714e353818667d8c8e39ce807273e86c79c2d473f2331a00526600aa",
-        .tree: "cb7c9a130992909adba37c6032799c130fe455cdc5a93e16e50f89c3eaba0eee",
     ]
 
     private func url(_ scene: StateScene) throws -> URL {
@@ -223,6 +222,28 @@ final class StateSceneTests: XCTestCase {
         try await loaded(view)
         XCTAssertFalse(view.isAnimating, "nothing started it")
         XCTAssertEqual(view.progress, 1, accuracy: 0.001, "the last frame, not a blank first one")
+        window.isHidden = true
+    }
+
+    /// `still` is a picture: the held frame from the start, and neither a
+    /// tap nor VoiceOver's activation moves it or is offered (Open Happy on
+    /// your computer's TV, beside its instructions).
+    func testStillNeverMovesOnArrivalOrWhenAsked() async throws {
+        let view = StateSceneView(scene: .tv, size: 128, play: .still, replayLabel: "Play again")
+        let window = shown(view)
+        try await loaded(view)
+        XCTAssertFalse(view.isAnimating, "it moved on arrival")
+        XCTAssertEqual(view.progress, 1, accuracy: 0.001, "the last frame, not a blank first one")
+        view.replay()
+        XCTAssertFalse(view.isAnimating, "a tap played it")
+        XCTAssertFalse(view.accessibilityActivate())
+        XCTAssertFalse(view.isAnimating)
+        XCTAssertEqual(view.progress, 1, accuracy: 0.001)
+        XCTAssertFalse(view.isAccessibilityElement, "nothing to offer: it has no action")
+        XCTAssertFalse(view.isUserInteractionEnabled)
+        view.isHidden = true
+        view.isHidden = false
+        XCTAssertFalse(view.isAnimating, "appearing again moved it")
         window.isHidden = true
     }
 

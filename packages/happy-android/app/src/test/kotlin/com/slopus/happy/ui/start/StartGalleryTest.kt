@@ -53,7 +53,7 @@ class StartGalleryTest {
 
     private fun show() {
         rule.setHappyContent {
-            StartScreen(connecting = false, onStart = {})
+            StartScreen(connecting = false, onStart = {}, onScan = {})
         }
     }
 
@@ -185,7 +185,7 @@ class StartGalleryTabletTest {
     @Test
     fun tabletLayout() {
         rule.setHappyContent {
-            StartScreen(connecting = false, onStart = {})
+            StartScreen(connecting = false, onStart = {}, onScan = {})
         }
         val art = rule.node(StartGalleryTags.art(0)).bounds
         assertBox("art", art, ((1280 - 128) / 2f).dp, art.top, 128.dp, 128.dp)
@@ -193,6 +193,7 @@ class StartGalleryTabletTest {
         assertBox("title", title, ((1280 - 440) / 2f).dp, art.bottom + 24.dp, 440.dp, title.height)
         val start = rule.node(StartTags.CONNECT).bounds
         assertDp("start centred", 640.dp, (start.left + start.right) / 2)
-        assertDp("start 48 above the bottom", (800 - 48).dp, start.bottom)
+        // Under Start, "or" (44) and Scan QR code (50), 24 above the bottom.
+        assertDp("start over or and scan", (800 - 24 - 50 - 44).dp, start.bottom)
     }
 }

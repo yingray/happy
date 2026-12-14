@@ -13,9 +13,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
 /**
- * The todo routes the library uses (happy-agent API.md, "Todo routes"),
- * and the Surface creation the todo lists screen offers ("Surface catalog
- * and members"). [AgentTodoRoutes] is a connection's; tests give a fake.
+ * The todo routes the library uses (happy-agent API.md, "Todo routes"):
+ * a todo list is a `todo` artifact, and its todos are under
+ * `/v0/artifacts/:artifactId/todos`. The list's ID keeps the name
+ * `surfaceId` here and in what the phone kept, as the wire still repeats
+ * it, equal to `artifactId`, for clients from when lists were Surfaces.
+ * [AgentTodoRoutes] is a connection's; tests give a fake.
  * Failures are [com.slopus.happy.agent.AgentApiException]s.
  */
 interface TodoRoutes {
@@ -34,7 +37,7 @@ interface TodoRoutes {
 
 class AgentTodoRoutes(private val client: AgentClient, private val people: (List<String>) -> Map<String, String> = { emptyMap() }) : TodoRoutes {
     private fun path(surfaceId: String, todoId: String? = null, route: String? = null) =
-        "/v0/surfaces/todo/${escape(surfaceId)}" + (todoId?.let { "/" + escape(it) } ?: "") + (route?.let { "/$it" } ?: "")
+        "/v0/artifacts/${escape(surfaceId)}/todos" + (todoId?.let { "/" + escape(it) } ?: "") + (route?.let { "/$it" } ?: "")
 
     private suspend fun call(method: String, path: String, body: JsonElement? = null, headers: Map<String, String> = emptyMap()): JsonObject {
         val response = client.send(method, path, body, headers)
@@ -91,23 +94,4 @@ class AgentTodoRoutes(private val client: AgentClient, private val people: (List
     }
 
     override suspend fun names(ids: List<String>): Map<String, String> = people(ids)
-}
-
-/**
- * A new Surface of [type] named [name], joined by its maker
- * (`POST /v0/surfaces`); [id] is the retry key. Answers the Surface as the
- * agent wrote it, for the catalog to show at once.
- */
-suspend fun AgentClient.createSurface(type: String, name: String, id: String = AgentClient.newId()): JsonObject {
-    val response = send("POST", "/v0/surfaces", buildJsonObject {
-        put("id", JsonPrimitive(id))
-        put("type", JsonPrimitive(type))
-        put("name", JsonPrimitive(name))
-        put("mutationId", JsonPrimitive(AgentClient.newId()))
-    })
-    return try {
-        AgentClient.json.parseToJsonElement(response.text).obj?.get("surface").obj
-    } catch (_: Exception) {
-        null
-    } ?: throw AgentConnectionException(AgentConnectionException.Reason.InvalidResponse)
 }

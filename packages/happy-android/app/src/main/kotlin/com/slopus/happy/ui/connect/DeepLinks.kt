@@ -3,7 +3,9 @@ package com.slopus.happy.ui.connect
 import android.content.Intent
 import com.slopus.happy.agent.HappyLink
 import com.slopus.happy.agent.HappyUrls
-import com.slopus.happy.connection.CloudInvite
+import com.slopus.happy.connection.CloudInviteLink
+import com.slopus.happy.connection.PhoneCode
+import com.slopus.happy.connection.PairingLink
 import com.slopus.happy.guest.GuestInvitation
 import com.slopus.happy.push.ACTION_OPEN_PUSH
 import com.slopus.happy.push.EXTRA_PUSH_SESSION_ID
@@ -11,6 +13,7 @@ import com.slopus.happy.ui.RestoreManualRoute
 import com.slopus.happy.ui.RestoreRoute
 import com.slopus.happy.ui.ServerRoute
 import com.slopus.happy.ui.SettingsRoute
+import com.slopus.happy.ui.connection.AgentVoiceTags
 import com.slopus.happy.ui.files.MessageDetailRoute
 import com.slopus.happy.ui.files.SessionChangesRoute
 import com.slopus.happy.ui.files.SessionFileRoute
@@ -24,8 +27,6 @@ import com.slopus.happy.ui.settings.AgentsRoute
 import com.slopus.happy.ui.settings.AppearanceRoute
 import com.slopus.happy.ui.settings.ChangelogRoute
 import com.slopus.happy.ui.settings.LanguageRoute
-import com.slopus.happy.ui.voice.VoiceSettingsRoute
-import com.slopus.happy.ui.voice.VoiceLanguageRoute
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,7 +75,14 @@ sealed interface DeepLink {
      */
     data class Instance(val instanceId: String, val link: HappyLink, val pushUserId: String? = null) : DeepLink
 
-    /** [link] on [connectionId], taken by that connection's back stack once it is open (an [Instance] link's, after switching to it). */
+    /**
+     * `https://<server>.<WEB>/<path>`, a Happy Cloud server's web app link
+     * ([com.slopus.happy.agent.CloudWebLinks]): [link] on this person's
+     * connection to the server named [server], and on no other.
+     */
+    data class OnCloudServer(val server: String, val link: HappyLink) : DeepLink
+
+    /** [link] on [connectionId], taken by that connection's back stack once it is open (an [Instance] or [OnCloudServer] link's, after switching to it). */
     data class OnConnection(val connectionId: String, val link: HappyLink) : DeepLink
 
     /**
@@ -87,11 +95,28 @@ sealed interface DeepLink {
     }
 
     /**
-     * A Happy Cloud server's private invite ([CloudInvite]): its Join
-     * screen, signed in to Happy Cloud first if need be. Opens whether or
-     * not the app has an account. The token never prints.
+     * A Happy Cloud server's private invite, `https://WEB/join#<token>` or
+     * `happy://cloud/join#<token>` ([CloudInviteLink.of]): its invite
+     * screen, which shows the invite before any sign-in; one with no
+     * usable token opens there too, as an invalid invitation. Opens whether
+     * or not the app has an account. The token never prints.
      */
-    data class CloudServerInvite(val invite: CloudInvite) : DeepLink
+    data class CloudServerInvite(val invite: CloudInviteLink) : DeepLink
+
+    /**
+     * `happy://cloud/servers` ([isCloudServersLink]), where the web join
+     * page sends someone who joined there: Happy Cloud as the account
+     * menu's Connect opens it, so the account's servers, loaded then (the
+     * one just joined among them), or its sign-in when signed out. Opens
+     * whether or not the app has an account.
+     */
+    data object CloudServers : DeepLink
+
+    /** A computer signing this phone in ([PhoneCode]); the code waits in memory. A broken fragment opens the invalid-code message. */
+    class PhoneSignIn(val code: PhoneCode?) : DeepLink
+
+    /** A named Happy Cloud server, on either its App Link or app-scheme URL. */
+    data class CloudServer(val name: String) : DeepLink
 
     /** `/`, and app paths with no screen on Android (excluded features, or none at all): Home. */
     data object Home : DeepLink
@@ -105,18 +130,25 @@ sealed interface DeepLink {
  * filter) is the same path. Every app path maps to its screen; a path
  * Android has no screen for opens Home. Null for links that aren't the
  * app's (another scheme or host, or not a URL), and for Happy URLs
- * ([HappyUrls]) not locked to an instance: from outside the app, only an
- * external `happy://<instanceId>/…` link, or the link.happy.page share link
- * carrying one, opens, and a malformed one never.
+ * ([HappyUrls]) not locked to a server: from outside the app, only an
+ * external `happy://<instanceId>/…` link, the link.happy.page share link
+ * carrying one, or a Happy Cloud server's web app link to one
+ * (`https://<server>.<WEB>/…`), opens, and a malformed one never.
  */
 fun parseDeepLink(link: String): DeepLink? {
-    if (HappyCode.isAgentPairing(link)) return DeepLink.AgentPairing(link.trim())
+    if (HappyCode.isAgentPairing(link)) return DeepLink.AgentPairing(PairingLink.canonical(link.trim()))
+    if (link.trim().startsWith(PhoneCode.PREFIX)) return DeepLink.PhoneSignIn(PhoneCode.parse(link.trim()))
+    // A computer's sign-in for the phone to approve is retired: it opens nothing.
+    if (PhoneCode.isRetired(link.trim())) return null
     GuestInvitation.parse(link)?.let { return DeepLink.GuestInvite(it.url) }
-    CloudInvite.parse(link)?.let { return DeepLink.CloudServerInvite(it) }
+    CloudInviteLink.of(link)?.let { return DeepLink.CloudServerInvite(it) }
+    if (isCloudServersLink(link)) return DeepLink.CloudServers
     // A link.happy.page share link opens as the instance link it carries; any other address on that host is the web's.
     com.slopus.happy.agent.HappyShareLinks.parse(link.trim())?.let { share ->
         return HappyUrls.parse(share.url)?.let { url -> url.instanceId?.let { DeepLink.Instance(it, url.link) } }
     }
+    // A Happy Cloud server's web app link opens on that server, by name.
+    com.slopus.happy.agent.CloudWebLinks.parse(link.trim())?.let { url -> return DeepLink.OnCloudServer(url.server!!, url.link) }
     // happy-app's own `happy://settings/…` paths keep their screens: from outside, a settings link opens only in its instance form.
     if (HappyUrls.owns(link.trim()) && !APP_SETTINGS.containsMatchIn(link.trim())) {
         val url = HappyUrls.parse(link.trim()) ?: return null
@@ -127,12 +159,48 @@ fun parseDeepLink(link: String): DeepLink? {
     } catch (_: URISyntaxException) {
         return null
     }
+    parseCloudServerLink(uri)?.let { return it }
+    // A malformed Cloud URL isn't an app-home link.
+    if (uri.scheme.equals("happy", true) && uri.host.equals("cloud", true) && uri.path.orEmpty().startsWith("/servers/")) return null
     val segments = when (uri.scheme?.lowercase()) {
         SCHEME -> listOfNotNull(uri.host) + uri.rawPath.orEmpty().split('/')
         "https" -> if (uri.host?.lowercase() == APP_LINK_HOST) uri.rawPath.orEmpty().split('/') else return null
         else -> return null
     }.filter { it.isNotEmpty() }.map(::decode)
     return route(segments, uri.rawQuery) ?: DeepLink.Home
+}
+
+private val cloudServerPath = Regex("/servers/([a-z0-9][a-z0-9-]{1,30}[a-z0-9])")
+
+/** The exact destinations allowed in a link push. No encoded paths, ports, user info or other payload. */
+internal fun parseCloudServerLink(url: String): DeepLink.CloudServer? = try {
+    parseCloudServerLink(URI(url))
+} catch (_: URISyntaxException) {
+    null
+}
+
+private fun parseCloudServerLink(uri: URI): DeepLink.CloudServer? {
+    val host = uri.host ?: return null
+    if (uri.rawAuthority != host || uri.rawQuery != null || uri.rawFragment != null) return null
+    if (!(uri.scheme.equals("https", true) && host.equals("happybases.com", true)) &&
+        !(uri.scheme.equals("happy", true) && host.equals("cloud", true))) return null
+    return cloudServerPath.matchEntire(uri.rawPath.orEmpty())?.let { DeepLink.CloudServer(it.groupValues[1]) }
+}
+
+/**
+ * Whether [link] is `happy://cloud/servers`, exactly: the scheme and host
+ * in any case, the raw path `/servers` and nothing more (no `/servers/`,
+ * nothing percent-encoded), no user info or port. A query or a fragment is
+ * ignored, and never read: nothing rides on this link.
+ */
+internal fun isCloudServersLink(link: String): Boolean {
+    val uri = try {
+        URI(link.trim().substringBefore('#').substringBefore('?'))
+    } catch (_: URISyntaxException) {
+        return false
+    }
+    val host = uri.host ?: return false
+    return uri.scheme.equals(SCHEME, ignoreCase = true) && host.equals("cloud", ignoreCase = true) && uri.rawAuthority == host && uri.rawPath == "/servers"
 }
 
 /** An unlocked `happy://settings…`, which is happy-app's path before it is a Happy settings link. */
@@ -152,8 +220,8 @@ private fun route(segments: List<String>, rawQuery: String?): DeepLink? {
         listOf("settings", "appearance") -> screen(AppearanceRoute)
         listOf("settings", "agents") -> screen(AgentsRoute)
         listOf("settings", "language") -> screen(LanguageRoute())
-        listOf("settings", "voice") -> screen(VoiceSettingsRoute())
-        listOf("settings", "voice", "language") -> screen(VoiceLanguageRoute)
+        // Voice is a row of Settings (its page needs the account): Settings, at that row.
+        listOf("settings", "voice") -> screen(SettingsRoute(reveal = AgentVoiceTags.ROW))
         listOf("server") -> signedOut(ServerRoute)
         listOf("restore") -> signedOut(RestoreRoute)
         listOf("restore", "manual") -> signedOut(RestoreManualRoute)
@@ -231,9 +299,17 @@ object DeepLinks {
     /** Takes a VIEW intent's link or a notification tap's session. True if it was one the app handles. */
     fun offer(intent: Intent?): Boolean {
         if (intent?.action == ACTION_OPEN_PUSH) {
+            if (intent.hasExtra(com.slopus.happy.push.EXTRA_PUSH_CLOUD_LINK)) {
+                val notice = com.slopus.happy.push.CloudLinkPush.parse(intent.getStringExtra(com.slopus.happy.push.EXTRA_PUSH_CLOUD_LINK)) ?: return false
+                offer(notice.link)
+                return true
+            }
             if (intent.hasExtra(com.slopus.happy.push.EXTRA_PUSH_CLOUD)) {
                 val notice = com.slopus.happy.push.CloudPushNotification.parse(intent.getStringExtra(com.slopus.happy.push.EXTRA_PUSH_CLOUD)) ?: return false
-                offer(DeepLink.Instance(notice.instanceId, HappyLink.Reference(com.slopus.happy.agent.HappyReferenceKind.Agent, notice.agentId), notice.userId))
+                val link = notice.channelId?.let(HappyLink::Channel)
+                    ?: notice.agentId?.let { HappyLink.Reference(com.slopus.happy.agent.HappyReferenceKind.Agent, it) }
+                    ?: return false
+                offer(DeepLink.Instance(notice.instanceId, link, notice.userId))
                 return true
             }
             val sessionId = intent.getStringExtra(EXTRA_PUSH_SESSION_ID) ?: return false
@@ -242,12 +318,32 @@ object DeepLinks {
         }
         if (intent?.action != Intent.ACTION_VIEW) return false
         val link = intent.dataString?.let(::parseDeepLink) ?: return false
+        if (link is DeepLink.PhoneSignIn || link is DeepLink.AgentPairing) {
+            // A one-time code the system kept with the task: opening the app from Recents is not that link again.
+            if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return false
+            intent.data = null
+        }
         offer(link)
         return true
     }
 
     fun offer(link: DeepLink) {
         inbox.value = link
+    }
+
+    /**
+     * A Happy Cloud invite met inside the app (a tap in a chat or in guest
+     * content, a page's navigation in the in-app browser): handed to the
+     * path a link from outside takes, in memory, for its invite screen.
+     * True when [url] is at an invite's address ([CloudInviteLink.of]),
+     * well-formed or not; it then goes nowhere else: no browser, in the app
+     * or out, no navigation route, no page history. Every way the app opens
+     * a link asks this first.
+     */
+    fun offerCloudInvite(url: String): Boolean {
+        val invite = CloudInviteLink.of(url) ?: return false
+        offer(DeepLink.CloudServerInvite(invite))
+        return true
     }
 
     /** Takes [link] off the inbox if it is still the pending one. */

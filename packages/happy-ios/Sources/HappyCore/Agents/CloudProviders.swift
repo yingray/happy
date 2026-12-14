@@ -18,11 +18,17 @@ public struct CloudProvider: Decodable, Equatable, Sendable {
         public var label: String?
         public var enabled: Bool
         public var state: String?
+        /// Until when a `cooling` one is set aside, where the server says.
+        public var coolingUntil: Date?
+        /// A sign-in copied from one of the person's computers (`type: imported_oauth`).
+        public var imported: Bool
 
-        enum CodingKeys: String, CodingKey { case id, credentialId, vendor, kind, label, enabled, state }
+        enum CodingKeys: String, CodingKey { case id, credentialId, vendor, kind, label, enabled, state, coolingUntil, type }
 
-        public init(id: String, vendor: String? = nil, kind: String? = nil, label: String? = nil, enabled: Bool = true, state: String? = nil) {
+        public init(id: String, vendor: String? = nil, kind: String? = nil, label: String? = nil, enabled: Bool = true, state: String? = nil,
+                    coolingUntil: Date? = nil, imported: Bool = false) {
             self.id = id; self.vendor = vendor; self.kind = kind; self.label = label; self.enabled = enabled; self.state = state
+            self.coolingUntil = coolingUntil; self.imported = imported
         }
 
         public init(from decoder: Decoder) throws {
@@ -33,6 +39,8 @@ public struct CloudProvider: Decodable, Equatable, Sendable {
             label = try? c.decodeIfPresent(String.self, forKey: .label)
             enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
             state = try? c.decodeIfPresent(String.self, forKey: .state)
+            coolingUntil = ((try? c.decodeIfPresent(Double.self, forKey: .coolingUntil)) ?? nil).map { Date(timeIntervalSince1970: $0 / 1000) }
+            imported = ((try? c.decodeIfPresent(String.self, forKey: .type)) ?? nil) == "imported_oauth"
         }
 
         /// Refused by its vendor, or turned off: it serves nothing.
@@ -132,17 +140,26 @@ extension ModelCatalog {
     /// the pickers offer the connections, each with the models it serves,
     /// and send its exact ID as `Mode.providerId`. A model the
     /// configuration doesn't define is left out. A list with no connection
-    /// keeps the configuration's own accounts.
+    /// keeps the configuration's own accounts. The team's own endpoints are
+    /// not connections: the configuration's entries for them follow, under
+    /// their own IDs.
     public func connections(_ listed: [CloudProvider]) -> ModelCatalog {
         guard !listed.isEmpty else { return self }
         var catalog = self
         catalog.providers = CloudProvider.sorted(listed).map { connection in
             let offered = connection.models.compactMap { id in models.first { $0.id == id } }
             let vendor = connection.vendors.first ?? connection.id.replacingOccurrences(of: "operator:", with: "")
-            return Provider(id: connection.id, name: connection.displayName, type: vendor, enabled: connection.enabled, hidden: false, models: offered)
+            return Provider(id: connection.id, name: connection.displayName, type: vendor, enabled: connection.enabled, hidden: false, models: offered, cloud: true)
+        }
+        let ids = Set(catalog.providers.map(\.id))
+        catalog.providers += providers.filter {
+            Self.endpointTypes.contains($0.type) && !ids.contains($0.id) && !$0.id.hasPrefix("operator:")
         }
         return catalog
     }
+
+    /// The provider types of an endpoint a team defined itself, which is not a connection.
+    private static let endpointTypes: Set<String> = ["openai_compatible", "anthropic_compatible"]
 }
 
 /// A sign-in the server runs for a subscription (`/v0/provider-clis`,

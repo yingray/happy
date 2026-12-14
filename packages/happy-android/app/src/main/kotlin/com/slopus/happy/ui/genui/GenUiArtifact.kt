@@ -26,6 +26,7 @@ import com.slopus.happy.genui.Action
 import com.slopus.happy.genui.GenUiActions
 import com.slopus.happy.genui.GenUiCapabilities
 import com.slopus.happy.genui.GenUiHostKind
+import com.slopus.happy.genui.GenUiMessage
 import com.slopus.happy.ui.artifacts.ArtifactUi
 import com.slopus.happy.ui.home.copyToClipboard
 import com.slopus.happy.ui.layout.LocalWindowLayout
@@ -37,11 +38,14 @@ object GenUiArtifactTags {
 
 /**
  * Runs what a Gen UI version's controls ask for, as if the person had done
- * it (desktop's `genUiInlineHostCreate`): `open` opens an https address,
+ * it (desktop's `genUiInlineHostCreate`): `open` opens an https address or a Happy link,
  * `copy` copies, `message` goes to [onMessage] where there is a
  * conversation to send it to, `secret` (a Happy Agent computer) and
  * `cluster_secret` (a Happy Cloud one) open [secrets]' form, `plugin`
- * opens [onPlugin]. Which may run at all is [GenUiActions.enabled]: message
+ * opens [onPlugin], with a token from [results] where the tap is to submit
+ * the element once its plugin is set up, `billing` opens [onBilling]
+ * (Billing, or Settings where it isn't offered); [results] also mark the secret
+ * and plugin elements. Which may run at all is [GenUiActions.enabled]: message
  * and the secret actions need the version's origin agent, the secret
  * actions a computer that reports `artifactSecretActions`, `plugin` one
  * that reports `plugins`; `tool` and anything unknown are drawn disabled.
@@ -56,26 +60,38 @@ fun rememberGenUiArtifactHost(
     onView: (items: List<ArtifactMediaItem>, index: Int) -> Unit,
     onMessage: ((String) -> Unit)? = null,
     secrets: GenUiSecretForm? = null,
-    /** Opens a plugin's page; null where the computer doesn't report `capabilities.plugins`. */
-    onPlugin: ((String) -> Unit)? = null,
+    /**
+     * Opens a plugin's page, with the token its page submits the element
+     * with (null: nothing is submitted); null where the computer doesn't
+     * report `capabilities.plugins`.
+     */
+    onPlugin: ((pluginId: String, submit: String?) -> Unit)? = null,
+    /** The version's action results, and where a tapped `plugin` element begins its submission; null where there is no computer. */
+    results: GenUiResults? = null,
+    /** Opens the connection's Billing (or Settings, where it isn't offered); null where there is no connection. */
+    onBilling: (() -> Unit)? = null,
 ): GenUiHost {
     val context = LocalContext.current
     val open by rememberUpdatedState(onOpenWeb)
     val view by rememberUpdatedState(onView)
     val message by rememberUpdatedState(onMessage)
     val plugin by rememberUpdatedState(onPlugin)
+    val billing by rememberUpdatedState(onBilling)
     val sends = onMessage != null
     val plugins = onPlugin != null
-    return remember(ui, media, sends, secrets, plugins) {
+    val bills = onBilling != null
+    return remember(ui, media, sends, secrets, plugins, results, bills) {
         GenUiHost(
             onAction = { key, action ->
                 when (action) {
-                    is Action.Open -> if (isHttps(action.url)) open(action.url)
+                    // A Happy link goes where the screen's links go ([onOpenWeb] tries the app's own first).
+                    is Action.Open -> if (isHttps(action.url) || GenUiMessage.happyLink(action.url)) open(action.url)
                     is Action.Copy -> copyToClipboard(context, action.text)
                     is Action.Message -> message?.invoke(action.text)
                     is Action.Secret -> secrets?.open(key, action)
-                    is Action.Plugin -> plugin?.invoke(action.id)
+                    is Action.Plugin -> plugin?.invoke(action.id, results?.beginPlugin(key, action.id))
                     is Action.ClusterSecret -> secrets?.open(key, action)
+                    is Action.Billing -> billing?.invoke()
                     is Action.Tool, is Action.Unsupported -> Unit
                 }
             },
@@ -89,15 +105,19 @@ fun rememberGenUiArtifactHost(
                 // Read in composition, so the button enables once the computer's health has said.
                 val capabilities = GenUiCapabilities(secretActions = secrets?.served == true, plugins = plugins)
                 GenUiActions.enabled(action, secrets?.host ?: GenUiHostKind.HappyAgent, origin = ui.origin != null, capabilities) && when (action) {
-                    is Action.Open -> isHttps(action.url)
+                    is Action.Open -> isHttps(action.url) || GenUiMessage.happyLink(action.url)
                     is Action.Message -> sends
                     is Action.Secret, is Action.ClusterSecret -> secrets != null
+                    is Action.Billing -> bills
                     else -> true
                 }
             },
             cached = { path -> ui.pictures[path]?.let { media.cached(it.key) } },
             load = { path -> ui.pictures[path]?.let { media.data(it.key) } },
             key = { path -> ui.pictures[path]?.key },
+            mark = { key -> results?.mark(key) },
+            usesLocalSave = { action -> action is Action.Secret || (action is Action.ClusterSecret && results?.on != true) },
+            repeatChoice = { action -> results?.on == true && (action is Action.Plugin || action is Action.ClusterSecret) },
         )
     }
 }

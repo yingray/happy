@@ -2,6 +2,12 @@
   "code": "en",
   "rule": "one-other",
   "entries": {
+    "cloudSettings.secrets": "Secrets",
+    "cloudSettings.noSecrets": "No secrets to show",
+    "cloudSettings.loadFailed": "Couldn’t load this list",
+    "cloudSettings.ownerTeam": "Server",
+    "cloudSettings.ownerMine": "Mine",
+    "cloudSettings.ownerAgent": "Agent",
     "voiceStatusBar.tapToEnd": "tap to end",
     "voiceStatusBar.connecting": "Connecting…",
     "voiceStatusBar.error": "Connection error",
@@ -239,6 +245,12 @@
     "imageUpload.fileTooLargeTitle": "File Too Large",
     "imageUpload.fileTooLargeMessage": {
       "t": "\"${name}\" exceeds the ${maxMb}MB limit and was not added."
+    },
+    "imageUpload.filesAtMost": {
+      "t": "Files can be at most ${maxMb} MB."
+    },
+    "imageUpload.photosAtMost": {
+      "t": "Photos can be at most ${maxMb} MB."
     },
     "imageUpload.uploadFailedTitle": "Upload Failed",
     "imageUpload.uploadFailedMessage": {

@@ -94,16 +94,18 @@ final class BrowserPreviewUITests: XCTestCase {
         XCTAssertTrue(any.waitForExistence(timeout: 90))
     }
 
-    /// A server's code (`PREVIEW_SCAN`) read by Start's scanner, then its
-    /// sign-in page filled with `PREVIEW_USER` and `PREVIEW_PASSWORD`.
+    /// A server's code (`PREVIEW_SCAN`) read by the first screen's
+    /// scanner, then its sign-in page filled with `PREVIEW_USER` and
+    /// `PREVIEW_PASSWORD`.
     private func signIn(until home: XCUIElement) {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let browser = XCUIApplication(bundleIdentifier: "com.apple.SafariViewService")
         let start = app.buttons["start-button"]
-        XCTAssertTrue(start.waitForExistence(timeout: 30), "no Start")
+        XCTAssertTrue(start.waitForExistence(timeout: 30))
         start.tap()
         let scan = app.buttons["install-desktop-scan"]
-        if scan.waitForExistence(timeout: 10) { scan.tap() }
+        XCTAssertTrue(scan.waitForExistence(timeout: 10))
+        scan.tap()
         pause(1)
         for button in ["Allow", "OK"] where springboard.alerts.buttons[button].exists { springboard.alerts.buttons[button].tap() }
         let proceed = app.descendants(matching: .any)["server-sign-in-continue"]

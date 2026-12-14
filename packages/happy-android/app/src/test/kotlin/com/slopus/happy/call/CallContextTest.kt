@@ -1,6 +1,8 @@
 package com.slopus.happy.call
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -709,24 +711,31 @@ class CallContextTest {
         assertEquals(listOf("a"), targets.refreshes.toList())
     }
 
-    /** One the phone keeps nothing of yet answers all the same, as the directory has it with no turns, marked `refreshing`; its turns come with the update, the newest five. */
+    /**
+     * One the phone keeps nothing of yet answers all the same, as the directory has it with no turns, marked `refreshing`;
+     * its turns come with the update, the newest five. The read answers with the refresh still held: it doesn't wait for it.
+     */
     @Test
     fun aConversationThePhoneHasNothingOfAnswersAndItsTurnsFollow() = runBlocking {
         val targets = backend(focus = null)
         targets.stateDelay = 3_000
-        targets.refresh["a"] = FakeCallTargets.Refresh.After(800)
+        targets.refresh["a"] = FakeCallTargets.Refresh.Held
+        // Should the read wait for the refresh after all, it fails rather than hangs.
+        val fallback = launch(Dispatchers.Default) { delay(5_000); targets.releaseRefreshes() }
         val context = CallContext(targets, refreshMillis = 2_000, freshWaitMillis = 100)
         val all = readings(context)
         context.initial()
-        targets.stateDelay = 3_000
-        val started = System.nanoTime()
         val read = obj(context.tool("readConversation", """{"ref":"s1"}""").text)
-        assertTrue((System.nanoTime() - started) / 1_000_000 < 800)
+        waitFor { targets.refreshes.isNotEmpty() }
+        assertEquals(listOf("a"), targets.refreshes.toList())
+        assertTrue("the refresh is still held", all.isEmpty())
         assertEquals(true, read["refreshing"]!!.jsonPrimitive.boolean)
         assertEquals("Backend", read.str("title"))
         assertNull(read["turns"])
         assertNull(read["olderTurns"])
         assertEquals(CallContext.REFRESHING_EMPTY_NOTE, read.str("note"))
+        targets.releaseRefreshes()
+        fallback.cancel()
         waitFor { all.size == 1 }
         val update = line(all.last())
         assertEquals("conversation_update", update.str("event"))
@@ -1705,6 +1714,64 @@ class CallContextTest {
         // Titles from home carry no control characters at all.
         assertEquals("a b c\u200Dd", CallTarget.clean("a\u0001b\nc\u200Dd"))
     }
+
+    // A Happy CLI account
+
+    /** Backend on a Happy CLI account, where [starts] says whether a computer with Happy Agent can start new work. */
+    private fun cli(starts: Boolean = true) = backend().also {
+        it.account = CallAccount.HappyCli
+        it.starts = starts
+    }
+
+    @Test
+    fun aHappyCliCallOffersNewWorkOnlyWhereAComputerCanStartIt() = runBlocking {
+        val able = CallContext(cli()).initial()
+        assertTrue(able.contains(CallContext.CLI_NEW_WORK_BLOCK))
+        assertFalse(able.contains(CallContext.NEW_WORK_TEXT))
+        val unable = CallContext(cli(starts = false)).initial()
+        assertTrue(unable.contains(CallContext.CLI_NEW_WORK_TEXT))
+        assertFalse(unable.contains(CallContext.CLI_NEW_WORK_BLOCK))
+        // An agent connection's call says what it always did.
+        assertTrue(CallContext(backend()).initial().contains(CallContext.NEW_WORK_TEXT))
+    }
+
+    @Test
+    fun newWorkTheAccountRefusesIsNeverDrafted() = runBlocking {
+        val targets = cli()
+        targets.refusal = { kind, name -> if (kind == CallTarget.Kind.Bot && name.isBlank()) CallContext.CLI_BOT_NAME else null }
+        val context = CallContext(targets)
+        context.initial()
+        val unnamed = context.tool("message", """{"to":"new-bot","text":"Watch the release"}""")
+        assertTrue(unnamed.isError)
+        assertEquals(CallContext.CLI_BOT_NAME, obj(unnamed.text).str("reason"))
+        assertTrue(targets.made.isEmpty())
+        assertTrue(targets.sends.isEmpty())
+        // Named, it starts.
+        assertEquals("queued", obj(context.tool("message", """{"to":"new-bot:Release helper","text":"Watch the release"}""").text).str("status"))
+        assertEquals(listOf(CallTarget.Kind.Bot to "Release helper"), targets.made.toList())
+        // No computer can: refused with why, nothing drafted.
+        targets.refusal = { _, _ -> CallContext.CLI_NEW_WORK_REFUSED }
+        val task = context.tool("message", """{"to":"new-task","text":"Find papers"}""")
+        assertEquals(CallContext.CLI_NEW_WORK_REFUSED, obj(task.text).str("reason"))
+        assertEquals(1, targets.made.size)
+    }
+
+    @Test
+    fun aLockedModelOrEffortIsRefusedAndTheRestStillChanges() = runBlocking {
+        val targets = modelled()
+        targets.states["b"] = targets.states.getValue("b").copy(modelLocked = true)
+        val context = CallContext(targets)
+        context.initial()
+        val model = context.tool("message", """{"to":"s2","text":"go","model":"sonnet"}""")
+        assertTrue(model.isError)
+        assertEquals(CallContext.MODEL_LOCKED + " Nothing was sent.", obj(model.text).str("reason"))
+        // The effort isn't locked: it changes.
+        assertEquals("low", obj(context.tool("message", """{"to":"s2","text":"go","effort":"low"}""").text).str("effort"))
+        targets.states["b"] = targets.states.getValue("b").copy(modelLocked = false, effortLocked = true)
+        assertTrue(context.tool("message", """{"to":"s2","text":"again","effort":"max"}""").isError)
+        assertEquals(listOf(FakeCallTargets.Sent("b", "go", targets.sends.single().id, CallModeChange(effort = "low"))), targets.sends.toList())
+    }
+
 }
 
 /** Conversations as a call reaches them, in memory. */
@@ -1713,6 +1780,13 @@ class FakeCallTargets(
     val states: MutableMap<String, CallTargetState>,
     private val focus: String?,
 ) : CallTargets {
+    /** The account the call is on, and what it says of new work there ([CallTargets.newWorkRefusal], [CallTargets.startsWork]). */
+    @Volatile override var account: CallAccount = CallAccount.Agent
+    @Volatile var refusal: (CallTarget.Kind, String) -> String? = { _, _ -> null }
+    @Volatile var starts = true
+    override suspend fun newWorkRefusal(kind: CallTarget.Kind, name: String) = refusal(kind, name)
+    override suspend fun startsWork() = starts
+
     data class Sent(val agentId: String, val text: String, val id: String, val change: CallModeChange? = null)
 
     private val lock = Mutex()
@@ -1739,7 +1813,11 @@ class FakeCallTargets(
         /** Current after [millis], as [state] has it. */
         data class To(val state: CallTargetState, val millis: Long) : Refresh
         data object Never : Refresh
+        /** Current as [state] has it once [releaseRefreshes] lets it go (at once, after that). */
+        data object Held : Refresh
     }
+    private val released = kotlinx.coroutines.CompletableDeferred<Unit>()
+    fun releaseRefreshes() { released.complete(Unit) }
     val refresh = java.util.concurrent.ConcurrentHashMap<String, Refresh>()
     val refreshes = java.util.Collections.synchronizedList(ArrayList<String>())
     override suspend fun refreshed(agentId: String, limitMillis: Long): CallTargetState? {
@@ -1749,6 +1827,7 @@ class FakeCallTargets(
             is Refresh.After -> { delay(how.millis); lock.withLock { states[agentId] }?.copy(fresh = true) }
             is Refresh.To -> { delay(how.millis); how.state.copy(fresh = true).also { lock.withLock { states[agentId] = it } } }
             Refresh.Never -> { delay(limitMillis); lock.withLock { states[agentId] }?.copy(fresh = false) }
+            Refresh.Held -> { released.await(); lock.withLock { states[agentId] }?.copy(fresh = true) }
         }
     }
     override suspend fun focused() = focus

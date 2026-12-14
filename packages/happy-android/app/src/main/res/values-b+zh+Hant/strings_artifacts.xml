@@ -45,7 +45,6 @@
     <string name="artifact_list_previous_7_days">前 7 天</string>
     <string name="artifact_list_previous_30_days">前 30 天</string>
     <string name="artifact_kind_live">即時頁面</string>
-    <string name="artifact_kind_markdown">文件</string>
     <string name="artifact_kind_html">網頁</string>
     <string name="artifact_kind_image">圖片</string>
     <string name="artifact_kind_image_series">圖片組</string>
@@ -87,8 +86,8 @@
     <string name="feed_following">追蹤</string>
     <string name="feed_all">全部</string>
     <string name="feed_highlights">精選</string>
-    <string name="feed_highlights_empty_title">還沒有精選</string>
-    <string name="feed_highlights_empty">成品和新任務會顯示在這裡。</string>
+    <string name="feed_highlights_empty_title">還沒有精選內容</string>
+    <string name="feed_highlights_empty">精選是你參與的任務中帶圖片或摘要的成品。切換到「全部」可查看團隊的所有動態。</string>
     <string name="feed_show_more">顯示更多</string>
     <string name="feed_mark_all_read">全部標為已讀</string>
     <string name="feed_empty">還沒有任何動態。新的任務、機器人、文件、待辦清單和成品會顯示在這裡，連同它們的每一次變更。</string>
@@ -102,7 +101,7 @@
     <string name="feed_clusters_unavailable">無法載入。請檢查你的電腦是否開機。</string>
     <string name="feed_unread_mark">未讀</string>
     <string name="feed_everything">全部</string>
-    <string name="feed_team">團隊</string>
+    <string name="feed_team">伺服器</string>
     <string name="feed_follow">追蹤%1$s</string>
     <string name="feed_mute">靜音%1$s</string>
     <string name="feed_muted">已靜音</string>
@@ -131,4 +130,19 @@
     <plurals name="feed_updates">
         <item quantity="other">%1$d 次更新</item>
     </plurals>
+
+    <string name="artifact_new">新增</string>
+    <string name="artifact_new_document">新增文件</string>
+    <string name="artifact_new_todo">新增待辦清單</string>
+    <string name="artifact_new_calendar">新增行事曆</string>
+    <string name="artifact_name">名稱</string>
+    <string name="artifact_create_failed">無法建立。</string>
+    <string name="artifact_rename_failed">無法重新命名。</string>
+    <string name="artifact_picture_choose">選擇圖片…</string>
+    <string name="artifact_picture_change">更換圖片…</string>
+    <string name="artifact_picture_remove">移除圖片</string>
+    <string name="artifact_picture_failed">無法更改圖片。</string>
+    <string name="feed_team_view">團隊</string>
+    <string name="feed_team_empty_title">團隊暫無動態</string>
+    <string name="feed_team_empty">此伺服器上其他人發起的任務會顯示在這裡。</string>
 </resources>

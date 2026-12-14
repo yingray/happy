@@ -78,12 +78,20 @@ final class HarnessSceneDelegate: UIResponder, UIWindowSceneDelegate {
     private var agentFeed: AgentFeedHarness?
     private var cluster: ClusterHarness?
     private var cloud: CloudHarness?
+    private var waitlist: WaitlistHarness?
     private var people: PeopleHarness?
+    private var members: MembersHarness?
+    private var usageParity: UsageParityHarness?
+    private var viewers: ViewersHarness?
+    private var mentions: MentionsHarness?
+    private var providerSignIn: ProviderSignInHarness?
+    private var customProvider: CustomProviderHarness?
     private var realFeed: RealFeedHarness?
     private var realVault: RealVaultHarness?
     private var agentTools: AgentToolsHarness?
     private var splitApp: SplitAppHarness?
     private var genUI: GenUIHarness?
+    private var fileExport: FileExportHarness?
     #endif
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
@@ -186,6 +194,21 @@ final class HarnessSceneDelegate: UIResponder, UIWindowSceneDelegate {
             window.rootViewController = UsagePreview.make(history: history ?? .year, tapsDay: arguments.contains("-usageTapsDay"))
             return
         }
+        // Connect Agent's pairing screen in one state (`-pairingStage connecting|asking|pairing|failed|expired|rejected|used`).
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "pairing" {
+            let stage = arguments.firstIndex(of: "-pairingStage").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+            let account = AccountController(
+                serverConfig: ServerConfig(storage: InMemoryKeyValueStore()), clientID: "ios/pairing-harness",
+                credentialStore: InMemoryCredentialStore(), storeDirectory: nil,
+                rnServerImport: { .confirmed(ServerConfig.defaultServerURL) })
+            let context = AppContext(account: account, variant: .development, version: "pairing-harness")
+            window.rootViewController = AgentPairingPreview.make(context: context, stage: stage ?? "connecting")
+            return
+        }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "waitlistKeep" {
+            waitlist = WaitlistHarness(window: window, arguments: arguments)
+            return
+        }
         if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "cloud" {
             cloud = CloudHarness(window: window, arguments: arguments)
             return
@@ -198,12 +221,40 @@ final class HarnessSceneDelegate: UIResponder, UIWindowSceneDelegate {
             people = PeopleHarness(window: window, arguments: arguments)
             return
         }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "members" {
+            members = MembersHarness(window: window, arguments: arguments)
+            return
+        }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "usageParity" {
+            usageParity = UsageParityHarness(window: window, arguments: arguments)
+            return
+        }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "viewers" {
+            viewers = ViewersHarness(window: window, arguments: arguments)
+            return
+        }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "mentions" {
+            mentions = MentionsHarness(window: window, arguments: arguments)
+            return
+        }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "customProvider" {
+            customProvider = CustomProviderHarness(window: window, arguments: arguments)
+            return
+        }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "providerSignIn" {
+            providerSignIn = ProviderSignInHarness(window: window, arguments: arguments)
+            return
+        }
         if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "appMode" {
             appMode = AppModeHarness(window: window, arguments: arguments)
             return
         }
         if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "realFeed" {
             realFeed = RealFeedHarness(window: window, arguments: arguments)
+            return
+        }
+        if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "fileExport" {
+            fileExport = FileExportHarness(window: window, arguments: arguments)
             return
         }
         if let index = arguments.firstIndex(of: "-screen"), arguments.indices.contains(index + 1), arguments[index + 1] == "realVault" {

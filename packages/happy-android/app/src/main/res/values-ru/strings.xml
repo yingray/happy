@@ -4,6 +4,13 @@
   packages/happy-i18n/translations/ru.json (ru). Do not edit.
 -->
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation,UnusedQuantity,UnusedResources,Typos,PluralsCandidate,StringFormatCount,ImpliedQuantity">
+    <string name="cloud_settings_secrets">Секреты</string>
+    <string name="cloud_settings_no_secrets">Нет секретов для отображения</string>
+    <string name="cloud_settings_load_failed">Не удалось загрузить список</string>
+    <string name="cloud_settings_owner_team">Сервер</string>
+    <string name="cloud_settings_owner_mine">Мои секреты</string>
+    <string name="cloud_settings_owner_agent">Агент</string>
+
     <string name="voice_status_bar_tap_to_end">нажмите, чтобы завершить</string>
     <string name="voice_status_bar_connecting">Подключение…</string>
     <string name="voice_status_bar_error">Ошибка соединения</string>
@@ -227,6 +234,8 @@
     <string name="image_upload_limit_message">Можно прикрепить не более %1$d изображений на сообщение.</string>
     <string name="image_upload_file_too_large_title">Файл слишком большой</string>
     <string name="image_upload_file_too_large_message">\"%1$s\" превышает лимит %2$dМБ и не был добавлен.</string>
+    <string name="image_upload_files_at_most">Файлы могут быть не больше %1$d МБ.</string>
+    <string name="image_upload_photos_at_most">Фотографии могут быть не больше %1$d МБ.</string>
     <string name="image_upload_upload_failed_title">Ошибка загрузки</string>
     <plurals name="image_upload_upload_failed_message">
         <item quantity="one">%1$d изображений не удалось загрузить — они не были отправлены.</item>

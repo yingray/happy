@@ -1,5 +1,11 @@
 package com.slopus.happy.ui.feed
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -33,7 +39,6 @@ import com.slopus.happy.agent.WireDesktopBootstrap
 import com.slopus.happy.feed.FeedActor
 import com.slopus.happy.feed.FeedActorName
 import com.slopus.happy.artifacts.ArtifactCover
-import com.slopus.happy.feed.FeedCluster
 import com.slopus.happy.feed.FeedCovers
 import com.slopus.happy.feed.FeedFilter
 import com.slopus.happy.feed.FeedItem
@@ -93,18 +98,18 @@ class FeedScreenTest {
 
     private val items = listOf(
         item("9", FeedSubject("artifact", "a1"), now - hour, updates = 2, actors = listOf(FeedActor(agentId = "ab1"))),
-        item("8", FeedSubject("surface", "s1"), now - 2 * hour, updates = 3, actors = listOf(FeedActor(userId = "u1"), FeedActor(agentId = "ab1"), FeedActor(userId = "u7"), FeedActor(userId = "u8")), actorCount = 6, latest = FeedLatest("todo.created", todoId = "td1")),
+        item("8", FeedSubject("artifact", "l1"), now - 2 * hour, updates = 3, actors = listOf(FeedActor(userId = "u1"), FeedActor(agentId = "ab1"), FeedActor(userId = "u7"), FeedActor(userId = "u8")), actorCount = 6, latest = FeedLatest("todo.created", todoId = "td1")),
         item("7", FeedSubject("task", "t1"), now - 3 * hour, seen = true, created = true, updates = 5, actors = listOf(FeedActor(agentId = "at1"))),
-        item("6", FeedSubject("surface", "s2"), now - 26 * hour, seen = true, updates = 1, actors = listOf(FeedActor(userId = "u1"))),
+        item("6", FeedSubject("artifact", "d2"), now - 26 * hour, seen = true, updates = 1, actors = listOf(FeedActor(userId = "u1"))),
         item("5", FeedSubject("bot", "b1"), now - 5 * 24 * hour, seen = true, created = true),
     )
 
     private val found = FeedLookups.Found(
-        artifacts = mapOf("a1" to FeedLookups.Artifact("Release plan", "markdown", 4, deleted = false)),
-        todos = mapOf(FeedLookups.todoKey("s1", "td1") to "Oat milk"),
+        artifacts = mapOf("a1" to FeedLookups.Artifact("Release plan", "markdown", 4, deleted = false), "l1" to FeedLookups.Artifact("Shopping", "todo", 1, deleted = false), "d2" to FeedLookups.Artifact("Launch notes", "rich_document", 1, deleted = false)),
+        todos = mapOf(FeedLookups.todoKey("l1", "td1") to "Oat milk"),
     )
 
-    private val state = FeedLibrary.State(available = true, items = items, unread = 2, loaded = true)
+    private val state = FeedLibrary.State(available = true, items = items, unread = 2, loaded = true, highlights = true, filter = FeedFilter.All, fresh = setOf("9", "8"))
 
     private fun rows(state: FeedLibrary.State): List<FeedRow> = FeedRows.make(state.items, state::isUnread, catalog, found, "conn")
 
@@ -132,8 +137,8 @@ class FeedScreenTest {
         File(dir, "$name.png").outputStream().use { rule.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    private fun show(dark: Boolean = false, state: FeedLibrary.State = this.state, following: FeedFollowingState = FeedFollowingState(), actions: FeedActions = FeedActions(onBack = {})) =
-        rule.setHappyContent(dark) { ProvideWindowLayout { FeedScreen(state, rows(state), catalog, following, actions, clock = { now }) } }
+    private fun show(dark: Boolean = false, state: FeedLibrary.State = this.state, actions: FeedActions = FeedActions(onBack = {})) =
+        rule.setHappyContent(dark) { ProvideWindowLayout { FeedScreen(state, rows(state), catalog, actions, clock = { now }) } }
 
     @Test
     fun entriesSitInDateCardsWithFacesTheirDotAndWhatHappened() {
@@ -168,14 +173,11 @@ class FeedScreenTest {
     }
 
     @Test
-    fun openingAnEntryAndMarkAllReadGoThroughTheirActions() {
+    fun openingAnEntryGoesThroughItsAction() {
         val opened = mutableListOf<String>()
-        var readAll = 0
-        show(actions = FeedActions(onBack = {}, onOpen = { opened += it.title }, onReadAll = { readAll++ }))
+        show(actions = FeedActions(onBack = {}, onOpen = { opened += it.title }))
         rule.onNodeWithText("Release plan").performClick()
-        rule.onNodeWithTag(FeedTags.READ_ALL).performClick()
         assertEquals(listOf("Release plan"), opened)
-        assertEquals(1, readAll)
     }
 
     @Test
@@ -197,71 +199,6 @@ class FeedScreenTest {
         shot("home-feed-row")
         rule.onNodeWithText("Activity").performClick()
         assertEquals(1, opened)
-    }
-
-    @Test
-    fun followingListsEverywhereThenEachPlaceWithItsSwitch() {
-        val follows = mutableListOf<Pair<String, Boolean>>()
-        val peeked = mutableListOf<String>()
-        var read = 0
-        val following = FeedFollowingState(
-            clusters = listOf(
-                FeedCluster("*", "everything", "subscribed"),
-                FeedCluster("team", "team"),
-                FeedCluster("bot:b1", "bot", "muted"),
-                FeedCluster("task:t1", "task"),
-                FeedCluster("project:p1", "project"),
-                FeedCluster("surface:s1", "surface"),
-                FeedCluster("task:gone", "task"),
-            ),
-            pending = setOf("project:p1"),
-            loaded = true,
-        )
-        show(following = following, actions = FeedActions(onBack = {}, onReadFollowing = { read++ }, onFollow = { cluster, on -> follows += cluster to on }, onPeek = { peeked += it.cluster }))
-        rule.onNodeWithTag(FeedTags.tab(following = true)).performClick()
-        rule.waitForIdle()
-        assertEquals(1, read)
-        rule.onNodeWithText("EVERYWHERE").assertExists()
-        rule.onNodeWithText("PLACES").assertExists()
-        rule.onNodeWithText("Everything").assertExists()
-        rule.onNodeWithText("Team").assertExists()
-        rule.onAllNodesWithTag(FeedTags.PLACE).assertCountEquals(6)
-        rule.onNodeWithTag(FeedTags.follow("bot:b1"), useUnmergedTree = true).assertIsOff()
-        // No choice of its own follows Everything.
-        rule.onNodeWithTag(FeedTags.follow("task:t1"), useUnmergedTree = true).assertIsOn()
-        rule.onAllNodesWithTag(FeedTags.READ_ALL).assertCountEquals(0)
-        shot("feed-following")
-        // The switch follows or mutes; the row peeks in.
-        rule.onNodeWithTag(FeedTags.follow("bot:b1"), useUnmergedTree = true).performClick()
-        rule.onNodeWithText("Groceries").performClick()
-        assertEquals(listOf("bot:b1" to true), follows)
-        assertEquals(listOf("surface:s1"), peeked)
-    }
-
-    @Test
-    fun aPeekShowsAPlacesNewestEntriesWithoutTheDot() {
-        val opened = mutableListOf<String>()
-        val peek = FeedPeekState(items.take(2), loaded = true)
-        rule.setHappyContent {
-            ProvideWindowLayout {
-                FeedPeekScreen("Groceries", peek, FeedRows.make(peek.items, { false }, catalog, found, "conn"), catalog, FeedActions(onBack = {}, onOpen = { opened += it.title }), clock = { now })
-            }
-        }
-        rule.onNodeWithText("Oat milk").assertExists()
-        rule.onAllNodesWithTag(FeedTags.DOT, useUnmergedTree = true).assertCountEquals(0)
-        rule.onAllNodesWithTag(FeedTags.READ_ALL).assertCountEquals(0)
-        shot("feed-peek")
-        rule.onNodeWithText("Release plan").performClick()
-        assertEquals(listOf("Release plan"), opened)
-    }
-
-    @Test
-    fun aQuietPlaceSaysSo() {
-        rule.setHappyContent(dark = true) {
-            ProvideWindowLayout { FeedPeekScreen("Groceries", FeedPeekState(loaded = true), emptyList(), catalog, FeedActions(onBack = {}), clock = { now }) }
-        }
-        rule.onNodeWithText("Nothing has happened here in the last 30 days.").assertExists()
-        shot("feed-peek-empty-dark")
     }
 
     /** Feed pictures as the screen reads them: a drawn chart for the cover, through a loader that decodes nothing. */
@@ -316,7 +253,7 @@ class FeedScreenTest {
         rule.setHappyContent(dark) {
             androidx.compose.runtime.CompositionLocalProvider(com.slopus.happy.ui.components.LocalImageLoader provides loader) {
                 ProvideWindowLayout {
-                    FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, found, "conn"), catalog, FeedFollowingState(), actions, clock = { now }, covers = covers)
+                    FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, found, "conn"), catalog, actions, clock = { now }, covers = covers)
                 }
             }
         }
@@ -350,7 +287,7 @@ class FeedScreenTest {
         rule.setHappyContent {
             ProvideWindowLayout {
                 val state = FeedLibrary.State(available = true, items = postItems.take(1), loaded = true)
-                FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, postFound.copy(artifacts = mapOf("a2" to square)), "conn"), catalog, FeedFollowingState(), FeedActions(onBack = {}), clock = { now })
+                FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, postFound.copy(artifacts = mapOf("a2" to square)), "conn"), catalog, FeedActions(onBack = {}), clock = { now })
             }
         }
         val cover = rule.node(FeedTags.COVER).bounds
@@ -368,7 +305,7 @@ class FeedScreenTest {
             androidx.compose.runtime.CompositionLocalProvider(com.slopus.happy.ui.components.LocalImageLoader provides loader) {
                 ProvideWindowLayout {
                     val state = FeedLibrary.State(available = true, items = postItems, loaded = true)
-                    FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, postFound.copy(artifacts = postFound.artifacts + ("a2" to square)), "conn"), catalog, FeedFollowingState(), FeedActions(onBack = {}), clock = { now }, covers = covers)
+                    FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, postFound.copy(artifacts = postFound.artifacts + ("a2" to square)), "conn"), catalog, FeedActions(onBack = {}), clock = { now }, covers = covers)
                 }
             }
         }
@@ -387,7 +324,7 @@ class FeedScreenTest {
             androidx.compose.runtime.CompositionLocalProvider(com.slopus.happy.ui.components.LocalImageLoader provides loader) {
                 ProvideWindowLayout {
                     val state = FeedLibrary.State(available = true, items = postItems.take(2), loaded = true)
-                    FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, postFound.copy(artifacts = postFound.artifacts + ("a2" to artifact)), "conn"), catalog, FeedFollowingState(), FeedActions(onBack = {}, onOpen = { opened += it.title }), clock = { now }, covers = covers)
+                    FeedScreen(state, FeedRows.make(state.items, state::isUnread, catalog, postFound.copy(artifacts = postFound.artifacts + ("a2" to artifact)), "conn"), catalog, FeedActions(onBack = {}, onOpen = { opened += it.title }), clock = { now }, covers = covers)
                 }
             }
         }
@@ -440,19 +377,14 @@ class FeedScreenTest {
     @Test
     fun highlightsShowArtifactsAndTasksAndThePickIsSent() {
         val picked = mutableListOf<FeedFilter>()
-        val highlights = FeedLibrary.State(available = true, items = postItems.filter(FeedFilter.Highlights::admits), unread = 2, loaded = true, filter = FeedFilter.Highlights)
+        val highlights = FeedLibrary.State(available = true, items = postItems.filter { it.subject.type == "artifact" }, unread = 2, loaded = true, highlights = true, filter = FeedFilter.Highlights)
         showPosts(highlights, actions = FeedActions(onBack = {}, onFilter = { picked += it }))
         rule.node(FeedTags.filter(FeedFilter.Highlights)).assertIsSelected()
         rule.onNodeWithText("Q3 revenue").assertExists()
-        rule.onNodeWithText("Fix the login redirect on Safari").assertExists()
-        rule.onNodeWithText("Groceries").assertDoesNotExist()
-        // The filter spans the cards' width, 8 under the bar: its segments 2 inside it.
-        val slot = rule.node(FeedTags.FILTER).bounds
+        // The bot's entry, which is no highlight.
+        rule.onNodeWithText("Created").assertDoesNotExist()
         val all = rule.node(FeedTags.filter(FeedFilter.All)).bounds
         val chosen = rule.node(FeedTags.filter(FeedFilter.Highlights)).bounds
-        assertDp("filter start", 18, all.left)
-        assertDp("filter end", PHONE_WIDTH - 18, chosen.right)
-        assertDp("filter top", slot.top + 10.dp, all.top)
         assertDp("halves", all.width, chosen.width)
         shot("feed-highlights")
         rule.node(FeedTags.filter(FeedFilter.All)).performClick()
@@ -461,7 +393,7 @@ class FeedScreenTest {
 
     @Test
     fun allShowsWideAndSquarePostsBesideRows() {
-        showPosts(FeedLibrary.State(available = true, items = bothItems, unread = 3, loaded = true), found = bothFound)
+        showPosts(FeedLibrary.State(available = true, items = bothItems, unread = 3, loaded = true, highlights = true), found = bothFound)
         rule.node(FeedTags.filter(FeedFilter.All)).assertIsSelected()
         rule.onNodeWithTag(FeedTags.LIST).performScrollToNode(androidx.compose.ui.test.hasText("Pipeline by stage"))
         shot("feed-posts-wide-square")
@@ -475,9 +407,9 @@ class FeedScreenTest {
 
     @Test
     fun anEmptyHighlightsSaysWhatShowsThere() {
-        show(state = FeedLibrary.State(available = true, loaded = true, filter = FeedFilter.Highlights))
+        show(state = FeedLibrary.State(available = true, loaded = true, highlights = true, filter = FeedFilter.Highlights))
         rule.onNodeWithText("No highlights yet").assertExists()
-        rule.onNodeWithText("Artifacts and new tasks appear here.").assertExists()
+        rule.onNodeWithText("Highlights are artifacts with a picture or summary, from tasks you’re in. Switch to All to see everything on your team.").assertExists()
         shot("feed-highlights-empty")
     }
 
@@ -491,11 +423,5 @@ class FeedScreenTest {
         assertEquals(1, more)
     }
 
-    @Test
-    fun followingInTheDarkAndARefusalSaysWhy() {
-        val following = FeedFollowingState(clusters = listOf(FeedCluster("*", "everything"), FeedCluster("bot:b1", "bot", "muted")), loaded = true, refused = "Not allowed.")
-        show(dark = true, following = following)
-        rule.onNodeWithTag(FeedTags.tab(following = true)).performClick()
-        rule.onNodeWithText("Couldn’t change what you follow. Not allowed.").assertExists()
-    }
+
 }

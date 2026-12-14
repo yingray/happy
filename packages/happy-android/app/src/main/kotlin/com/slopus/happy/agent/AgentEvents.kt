@@ -24,14 +24,15 @@ data class AgentEvent(val cursor: String?, val type: String, val data: JsonObjec
     }
 }
 
-/** The `hello` frame's facts. */
-data class AgentHello(val cursor: String?, val gap: Boolean, val resumed: Boolean, val daemonId: String?) {
+/** The `hello` frame's facts; [draining]: the daemon is draining to restart. */
+data class AgentHello(val cursor: String?, val gap: Boolean, val resumed: Boolean, val daemonId: String?, val draining: Boolean = false) {
     companion object {
         fun of(event: AgentEvent) = AgentHello(
             cursor = event.data.string("cursor"),
             gap = event.data["gap"]?.toString() == "true",
             resumed = event.data["resumed"]?.toString() == "true",
             daemonId = event.data.string("daemonId"),
+            draining = event.data["draining"]?.toString() == "true",
         )
     }
 }
@@ -40,6 +41,7 @@ data class AgentHello(val cursor: String?, val gap: Boolean, val resumed: Boolea
  * Server-Sent Events framing (the WHATWG rules the daemon writes to):
  * lines end in LF, CRLF or CR; a blank line ends a frame; `:` lines are
  * comments (heartbeats). Bytes may split anywhere, inside a character too.
+ * A line may be any size: an event with generated pictures in it runs past 8 MiB.
  */
 class ServerSentEventParser {
     class Frame(val id: String?, val event: String, val data: String)
@@ -65,7 +67,6 @@ class ServerSentEventParser {
                 else -> {
                     lastWasCr = false
                     pending.write(byte.toInt())
-                    if (pending.size() > MAX_LINE) throw IllegalStateException("Event line too long")
                 }
             }
         }
@@ -101,7 +102,6 @@ class ServerSentEventParser {
     private companion object {
         const val LF: Byte = '\n'.code.toByte()
         const val CR: Byte = '\r'.code.toByte()
-        const val MAX_LINE = 8 * 1024 * 1024
     }
 }
 
