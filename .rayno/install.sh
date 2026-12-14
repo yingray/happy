@@ -290,11 +290,18 @@ if [ "$LINK_CLI" -eq 1 ]; then
     npm_bin="$(npm prefix -g)/bin"
     cli_dir="$HAPPY_SRC/packages/happy-cli"
 
+    # Happy CLI 1.2.8 and later write daemon.control.json. Older versions write
+    # daemon.state.json. Read both, because the running daemon can be either.
+    # A file that the daemon writes at this moment can fail to parse. Then read the next one.
     daemon_was_running=0
-    if [ -f "$CLI_HOME/daemon.state.json" ]; then
-        pid="$(json get "$CLI_HOME/daemon.state.json" pid)"
-        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && daemon_was_running=1
-    fi
+    for state_file in "$CLI_HOME/daemon.control.json" "$CLI_HOME/daemon.state.json"; do
+        [ -f "$state_file" ] || continue
+        pid="$(json get "$state_file" pid 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            daemon_was_running=1
+            break
+        fi
+    done
 
     # record_link <manifest key> <path>: remember what was at <path> before.
     record_link() {
