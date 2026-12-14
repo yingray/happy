@@ -87,7 +87,8 @@ privacy_blob_at_ref_is() {
 
 # Run Codex on a diff, a commit message, or both.
 # $1 is the git command that shows the diff, without the path list, or "".
-# $2 is the shell command that prints the commit message, or "".
+# $2 is the shell command that prints the commit message, or "". The hook
+# runs it and puts the text in the prompt.
 # The other arguments are the files of the diff.
 # Return 0 when the review is clean. Print the findings on stderr otherwise.
 privacy_run_review() {
@@ -101,7 +102,18 @@ $(printf '  %s\n' "$@")
         count="$# file(s)"
     fi
     if [ -n "$message_cmd" ]; then
-        items="$items- The commit message. Run this command to see it: $message_cmd
+        # Put the message text in the prompt. In headless mode, agy denies
+        # read_file for paths under .git, also with an allow rule. After a
+        # denied tool call, agy prints nothing and the review fails.
+        local message_text
+        message_text="$(eval "$message_cmd")" || {
+            echo "privacy review: cannot read the commit message." >&2
+            return 1
+        }
+        items="$items- The commit message, between the two marker lines below:
+----- BEGIN COMMIT MESSAGE -----
+$message_text
+----- END COMMIT MESSAGE -----
 "
         count="${count:+$count and }the commit message"
     fi
@@ -121,6 +133,8 @@ $(printf '  %s\n' "$@")
 
     local prompt="This repo is public. Review these items only for privacy leaks:
 $items
+Use only the items above and the commands named in them. Do not read files
+under .git, and do not open other files: you cannot get permission for them.
 Check for secrets, tokens, keys, credentials, personal data (names, emails,
 phone numbers), local paths such as /Users/<name>, hostnames, Tailscale names
 or IPs, internal company names, ticket keys, private repo names, private URLs,
